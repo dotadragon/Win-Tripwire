@@ -1,0 +1,30 @@
+[package]
+name = "win-tripwire-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Win-Tripwire native desktop security console"
+license = "MIT"
+
+[lib]
+name = "win_tripwire_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "Win-Tripwire"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+webview2-com = "0.39"
+windows-core = "0.62"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

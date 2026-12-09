@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="normal">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#060911" />
+  <title>Win-Tripwire — Decoy Perimeter</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23060911'/%3E%3Cpath d='M16 4L27 9V17C27 22.8 22.1 27.1 16 28.5C9.9 27.1 5 22.8 5 17V9L16 4Z' fill='none' stroke='%233b82f6' stroke-width='2.2'/%3E%3Cpolygon points='16,10 21,16 16,22 11,16' fill='%230ea5e9'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/app.css" />
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <canvas id="webglCanvas" aria-hidden="true"></canvas>
+  <div id="baitPillsLayer" class="bait-pills-layer" aria-label="3D decoy perimeter nodes"></div>
+
+  <div class="app-shell">
+    <aside class="rail-sidebar" aria-label="Primary navigation">
+      <div class="rail-logo" title="Win-Tripwire Perimeter">
+        <svg class="ih-icon ih-shield" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path class="ih-shield-frame" d="M12 2.5l8 3.6v5.7c0 4.9-3.4 8.7-8 9.7-4.6-1-8-4.8-8-9.7V6.1l8-3.6z" />
+          <path class="ih-shield-core" d="M12 8.2l3.4 3.4L12 15l-3.4-3.4L12 8.2z" />
+        </svg>
+      </div>
+
+      <nav class="rail-nav">
+        <button type="button" class="rail-btn active" data-view="home" aria-label="Home" title="Home">
+          <svg class="ih-icon ih-home" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path class="ih-roof" d="M3 10.5L12 3l9 7.5" />
+            <path d="M5.5 9.8V20a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.8" />
+            <path class="ih-door" d="M9.8 21v-6h4.4v6" />
+          </svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="history" aria-label="History" title="History">
+          <svg class="ih-icon ih-clock" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.8" />
+            <path class="ih-hand-hour" d="M12 12V7.2" />
+            <path class="ih-hand-min" d="M12 12l3.4 2.1" />
+          </svg>
+          <span>History</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="baits" aria-label="Baits" title="Baits">
+          <svg class="ih-icon ih-target" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle class="ih-ring" cx="12" cy="12" r="8.5" stroke-dasharray="4 3" />
+            <circle cx="12" cy="12" r="4.2" />
+            <circle class="ih-dot" cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+          </svg>
+          <span>Baits</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="trusted" aria-label="Trusted" title="Trusted">
+          <svg class="ih-icon ih-checkshield" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l7.8 3.6v5.5c0 4.7-3.3 8.3-7.8 9.4-4.5-1.1-7.8-4.7-7.8-9.4V6.6L12 3z" />
+            <path class="ih-check" d="M8.8 12.1l2.3 2.3 4.4-4.6" />
+          </svg>
+          <span>Trusted</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="settings" aria-label="Settings" title="Settings">
+          <svg class="ih-icon ih-gear" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.1" />
+            <path class="ih-gear-teeth" d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.6 1.6 0 0 0-1.5 1z" />
+          </svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <span class="mono muted" id="sidebarWsState">…</span>
+      </div>
+    </aside>
+
+    <main class="stage" id="mainStage" data-loading="true">
+      <div class="top-utility-bar">
+        <div class="toast-banner" id="toastBanner" role="status" aria-live="polite"></div>
+        <div class="theme-mode-switch" role="group" aria-label="Console theme">
+          <button type="button" class="mode-btn active" id="modeNormalBtn" data-mode-switch="normal">Normal</button>
+          <button type="button" class="mode-btn" id="modeCyberBtn" data-mode-switch="cyberpunk">Cyberpunk</button>
+        </div>
+      </div>
+
+      <div class="glass-card self-repair-banner hidden" id="selfRepairBanner" role="region" aria-label="Protection health notice">
+        <div class="critical-alert-copy">
+          <strong id="selfRepairTitle">Protection setup needs attention</strong>
+          <span class="mono muted" id="selfRepairDetail">Checking WinTripwire service and ONLOGON tray task…</span>
+        </div>
+        <div class="drawer-actions">
+          <button type="button" class="btn-primary" id="selfRepairBtn">Self-repair</button>
+          <button type="button" class="btn-secondary" id="selfRepairDismissBtn">Dismiss</button>
+        </div>
+      </div>
+
+      <div class="glass-card critical-alert-banner hidden" id="criticalAlertBanner" role="alert" aria-live="assertive">
+        <div class="critical-alert-copy">
+          <strong id="criticalAlertTitle">Decoy Trap Triggered</strong>
+          <span class="mono" id="criticalAlertDetail">—</span>
+        </div>
+        <div class="drawer-actions">
+          <button type="button" class="btn-primary" id="criticalInspectBtn">Inspect</button>
+          <button type="button" class="btn-secondary" id="criticalLetGoBtn">Let go once</button>
+          <button type="button" class="btn-secondary" id="criticalDismissBtn">Dismiss</button>
+        </div>
+      </div>
+
+      <section id="view-home" class="view active" aria-labelledby="homeTitle">
+        <div class="home-grid">
+          <div class="home-hero-col">
+            <div class="hero-copy">
+              <p class="status-line mono" id="homeStatusLine">
+                <strong id="homeStatusLabel">Checking…</strong>
+              </p>
+              <h1 id="homeTitle">Protected</h1>
+              <p class="subtitle" id="homeSubtitle">Checking baits, audit policy, oplocks, and Event 4663 telemetry…</p>
+              <p class="muted learning-line" id="homeLearningLine">Learning mode is off</p>
+              <div class="hero-metrics">
+                <span class="metric-chip mono" id="homeCaughtChip">0 caught</span>
+                <span class="metric-chip mono" id="homeTrustedChip">0 trusted</span>
+                <span class="metric-chip mono" id="homeRamChip">0 MB RAM</span>
+                <span class="metric-chip mono" id="sidebarFps">60 fps</span>
+              </div>
+            </div>
+            <div class="radar-spacer" aria-hidden="true"></div>
+          </div>
+
+          <aside class="home-right-col">
+            <article class="glass-card beam-card dial-card">
+              <div class="card-head">
+                <h2>Protection level</h2>
+                <span class="mono muted" id="homeTierBadge">Alert only</span>
+              </div>
+              <div class="segmented-shell">
+                <div class="segmented-control dial-stops" id="homeTierControl" role="radiogroup" aria-label="Protection level">
+                  <span class="segmented-thumb" id="homeTierThumb" aria-hidden="true"></span>
+                  <button type="button" role="radio" aria-checked="true" class="dial-stop-btn seg-btn active" data-tier="alert_only">Alert only</button>
+                  <button type="button" role="radio" aria-checked="false" class="dial-stop-btn seg-btn" data-tier="balanced">Balanced</button>
+                  <button type="button" role="radio" aria-checked="false" class="dial-stop-btn seg-btn" data-tier="strict">Strict</button>
+                </div>
+                <p class="muted tier-summary-line" id="homeTierSummary">Log Event 4663, oplock hits &amp; alerts without interrupting processes.</p>
+              </div>
+            </article>
+
+            <article class="glass-card traps-mini-card">
+              <div class="card-head">
+                <h2>Traps</h2>
+                <span class="mono muted" id="homeBaitsMeterLabel">0/0 armed</span>
+              </div>
+              <div class="baits-linear-track" aria-hidden="true">
+                <div class="baits-linear-fill" id="homeBaitsBar"></div>
+              </div>
+              <div class="traps-mini-toggles">
+                <button type="button" class="mini-trap-btn sb-switch" id="homeClipToggle">
+                  <span>Clipboard</span>
+                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="homeClipState">Off</strong></span>
+                </button>
+                <button type="button" class="mini-trap-btn sb-switch" id="homeMinerToggle">
+                  <span>Miner trap</span>
+                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="homeMinerState">Off</strong></span>
+                </button>
+              </div>
+            </article>
+
+            <article class="glass-card beam-card safe-test-card">
+              <div class="safe-test-copy">
+                <h2>Run the safe test</h2>
+                <p class="muted">Verifies isolated Event 4663 read auditing.</p>
+                <div class="safe-test-row">
+                  <button type="button" class="btn-primary" id="homeSafeTestBtn">Run safe test</button>
+                  <span class="mono muted safe-test-inline" id="homeSafeTestResult">Ready</span>
+                </div>
+              </div>
+              <svg class="ih-icon ih-radar" viewBox="0 0 64 64" width="52" height="52" fill="none" stroke="var(--accent-bright)" stroke-width="1.6" aria-hidden="true">
+                <circle cx="32" cy="32" r="24" opacity="0.28"/>
+                <circle cx="32" cy="32" r="14" opacity="0.55" stroke="var(--accent)"/>
+                <circle cx="32" cy="32" r="4" fill="var(--accent)" stroke="none"/>
+                <path class="ih-radar-sweep" d="M32 32L50 18"/>
+              </svg>
+            </article>
+          </aside>
+        </div>
+
+        <section class="glass-card sparkline-card">
+          <div class="card-head">
+            <h2>Bait touches, last 30 days</h2>
+            <button type="button" class="link-btn" id="seeAllHistoryBtn">
+              <span>View full history</span>
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.5 3.5L13 8l-4.5 4.5"/></svg>
+            </button>
+          </div>
+          <div class="sparkline-wrap">
+            <svg id="sparklineSvg" class="sparkline-svg" viewBox="0 0 900 120" preserveAspectRatio="none" aria-label="30-day bait touches chart"></svg>
+            <div id="sparklineTooltip" class="chart-tooltip" aria-hidden="true"></div>
+          </div>
+        </section>
+      </section>
+
+      <section id="view-incident" class="view" aria-labelledby="incidentTitle">
+        <header class="view-header">
+          <div>
+            <span class="status-tag" id="incidentBadge">Caught</span>
+            <h1 id="incidentTitle">Caught.</h1>
+            <p class="subtitle" id="incidentSummary">Inspecting forensic attribution and heuristic TTPs.</p>
+          </div>
+          <div class="drawer-actions">
+            <span class="mono muted" id="incidentLatencyBadge">+0.05s</span>
+            <button type="button" class="btn-secondary" id="incidentBackBtn">Back to Home</button>
+          </div>
+        </header>
+
+        <div class="glass-card peak-end-banner hidden" id="incidentPeakEndNote" role="status">
+          <strong id="incidentPeakEndTitle">All clear.</strong>
+          <span id="incidentPeakEndDetail">Resolved. Back to protected perimeter.</span>
+        </div>
+
+        <article class="glass-card timeline-bar">
+          <div class="card-head">
+            <h2>Execution timeline</h2>
+            <span class="mono muted" id="incidentTimelineMeta">Event 4663 / Oplock</span>
+          </div>
+          <div class="timeline-steps" id="incidentTimeline"></div>
+        </article>
+
+        <div class="incident-grid">
+          <article class="glass-card panel">
+            <div class="card-head">
+              <h2>Do these now</h2>
+              <button type="button" class="btn-secondary" id="checkVtBtn">Check hash on VirusTotal</button>
+            </div>
+            <div class="checklist-steps" id="incidentChecklist"></div>
+          </article>
+
+          <article class="glass-card panel">
+            <div class="card-head">
+              <h2 id="incidentProcName">—</h2>
+              <span class="mono muted" id="incidentRiskBadge">Risk 0/100</span>
+            </div>
+            <dl class="kv-list">
+              <div><dt>Executable Path</dt><dd class="mono break-all" id="incidentProcPath">—</dd></div>
+              <div><dt>Decoy Touched</dt><dd class="mono break-all" id="incidentDecoyPath">—</dd></div>
+              <div><dt>PID / Start Time</dt><dd class="mono" id="incidentPidInfo">—</dd></div>
+              <div><dt>Parent Process</dt><dd class="mono break-all" id="incidentParentInfo">—</dd></div>
+              <div><dt>Command Line</dt><dd class="mono break-all" id="incidentCmdLine">—</dd></div>
+              <div><dt>Signature Status</dt><dd class="mono" id="incidentSignature">—</dd></div>
+              <div>
+                <dt>SHA-256</dt>
+                <dd class="sha-row">
+                  <span class="mono break-all" id="incidentSha256">—</span>
+                  <button type="button" class="btn-secondary btn-compact" id="copyShaBtn">Copy SHA-256</button>
+                </dd>
+              </div>
+              <div><dt>Matched TTPs</dt><dd class="mono" id="incidentTtps">—</dd></div>
+            </dl>
+          </article>
+        </div>
+
+        <div class="incident-grid">
+          <article class="glass-card panel">
+            <h2>Files it touched</h2>
+            <ul class="forensic-list mono" id="incidentTouchedFiles"></ul>
+            <h2 class="subhead-gap">Addresses found in it</h2>
+            <ul class="forensic-list mono" id="incidentIndicators"></ul>
+          </article>
+
+          <article class="glass-card panel">
+            <div class="card-head">
+              <h2>What happened</h2>
+              <div class="drawer-actions">
+                <button type="button" class="btn-secondary btn-compact" id="saveReportBtn">Save shareable file</button>
+                <button type="button" class="btn-secondary btn-compact" id="copyRawReportBtn">Copy raw</button>
+                <button type="button" class="btn-secondary btn-compact" id="toggleFullReportBtn">See the full report</button>
+              </div>
+            </div>
+            <p id="incidentPlainText" class="muted">No incident selected.</p>
+            <div class="surface-chips" id="incidentWatchedSurfaces"></div>
+            <pre id="incidentRawReport" class="mono preview-code hidden"></pre>
+          </article>
+        </div>
+
+        <footer class="glass-card incident-action-bar" aria-label="Incident response actions">
+          <button type="button" class="btn-danger" id="killProcessBtn">Kill process</button>
+          <button type="button" class="btn-secondary" id="letGoOnceBtn">Let go once</button>
+          <button type="button" class="btn-secondary" id="trustIncidentProcBtn">Trust process</button>
+          <button type="button" class="btn-primary" id="releaseNetworkBtn">Restore network / Release</button>
+        </footer>
+      </section>
+
+      <section id="view-history" class="view" aria-labelledby="historyTitle">
+        <header class="view-header">
+          <div>
+            <h1 id="historyTitle">History</h1>
+            <p class="subtitle">12-week calendar activity and Event 4663 / Oplock forensic log.</p>
+          </div>
+          <div class="kpi-row">
+            <div class="glass-card kpi-chip"><span>Caught</span><strong class="mono" id="histCaught">0</strong></div>
+            <div class="glass-card kpi-chip"><span>Trusted</span><strong class="mono" id="histTrusted">0</strong></div>
+            <div class="glass-card kpi-chip"><span>Noted quietly</span><strong class="mono" id="histNoted">0</strong></div>
+          </div>
+        </header>
+
+        <div class="history-layout">
+          <section class="glass-card panel heatmap-card">
+            <div class="card-head">
+              <h2>12-week activity</h2>
+              <span class="mono muted">Mon–Sun</span>
+            </div>
+            <div class="heatmap-wrapper">
+              <div class="heatmap-grid" id="heatmapGrid" aria-label="12 week calendar heatmap"></div>
+              <div id="heatmapTooltip" class="chart-tooltip" aria-hidden="true"></div>
+            </div>
+          </section>
+
+          <section class="glass-card panel">
+            <div class="card-head">
+              <h2>Event feed</h2>
+              <span class="mono muted" id="histFeedCount">0 items</span>
+            </div>
+            <div class="feed-list" id="historyFeed"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-baits" class="view" aria-labelledby="baitsTitle">
+        <header class="view-header">
+          <div>
+            <h1 id="baitsTitle">Baits</h1>
+            <p class="subtitle">Inspect planted decoy folder locations, live SACL/Oplock checks, and realistic inert honeypot templates.</p>
+          </div>
+          <form class="add-bait-form" id="addBaitForm">
+            <label for="newBaitInput" class="sr-only">Custom bait filename</label>
+            <input id="newBaitInput" name="filename" type="text" placeholder="seed-backup-2026.txt…" autocomplete="off" spellcheck="false" />
+            <button type="submit" class="btn-primary">+ Add a bait</button>
+          </form>
+        </header>
+
+        <div class="baits-layout">
+          <section class="glass-card panel">
+            <div class="card-head">
+              <h2>Planted decoy locations</h2>
+              <span class="mono muted" id="baitsCountLabel">0 armed</span>
+            </div>
+            <p class="mono muted init-cmd-hint hidden" id="baitsInitHint">Run in Administrator PowerShell to plant &amp; arm baits: node bin/cli.js init</p>
+            <div class="bait-list" id="baitList"></div>
+          </section>
+
+          <aside class="glass-card panel inspector-drawer" aria-label="Bait inspector">
+            <div class="card-head">
+              <h2 id="inspectorName">Select a bait</h2>
+              <span class="status-tag" id="inspectorState">Armed</span>
+            </div>
+            <p class="muted" id="inspectorBanner">Only thieves open it.</p>
+            <dl class="kv-list">
+              <div><dt>Folder Path</dt><dd class="mono break-all" id="inspectorDir">—</dd></div>
+              <div><dt>Full File Path</dt><dd class="mono break-all" id="inspectorPath">—</dd></div>
+              <div><dt>Touch Count</dt><dd class="mono" id="inspectorTouches">Touched 0 times</dd></div>
+              <div><dt>Metadata</dt><dd class="mono" id="inspectorMeta">1 file · Planted —</dd></div>
+            </dl>
+            <div class="drawer-actions">
+              <button type="button" class="btn-primary" id="seeInsideBtn">See what's inside</button>
+              <button type="button" class="btn-secondary" id="replantBaitBtn">Replant</button>
+              <button type="button" class="btn-danger" id="removeBaitBtn">Remove</button>
+            </div>
+          </aside>
+        </div>
+
+        <footer class="glass-card health-strip">
+          <div class="health-ring-wrap">
+            <svg viewBox="0 0 44 44" width="44" height="44" aria-hidden="true">
+              <circle cx="22" cy="22" r="18" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="4"/>
+              <circle id="healthRingCircle" cx="22" cy="22" r="18" fill="none" stroke="var(--accent)" stroke-width="4" stroke-dasharray="113.1" stroke-dashoffset="0" transform="rotate(-90 22 22)"/>
+            </svg>
+            <strong id="healthSummaryText">All 0 in place</strong>
+          </div>
+          <div class="health-items">
+            <div class="health-item"><span>File auditing</span><strong id="healthAudit">—</strong></div>
+            <div class="health-item"><span>Flight recorder</span><strong id="healthFlight">—</strong></div>
+            <div class="health-item"><span>Kernel guard</span><strong id="healthEvt">—</strong></div>
+            <div class="health-item"><span>Oplock watches</span><strong class="mono" id="healthOplock">0</strong></div>
+            <div class="health-item"><span>Baits</span><strong class="mono" id="healthBaits">0/0</strong></div>
+          </div>
+          <div class="drawer-actions">
+            <button type="button" class="btn-secondary" id="healthRefreshBtn">Refresh</button>
+            <button type="button" class="btn-secondary" id="rotateNamesBtn">New names</button>
+          </div>
+        </footer>
+      </section>
+
+      <section id="view-trusted" class="view" aria-labelledby="trustedTitle">
+        <header class="view-header">
+          <div>
+            <h1 id="trustedTitle">Trusted</h1>
+            <p class="subtitle">Exempt verified processes from alert escalation.</p>
+          </div>
+          <div class="header-actions">
+            <form class="add-bait-form" id="addRuleForm">
+              <label for="newRulePathInput" class="sr-only">Process executable path</label>
+              <input id="newRulePathInput" type="text" placeholder="C:\Program Files\App\backup.exe…" autocomplete="off" spellcheck="false" />
+              <button type="submit" class="btn-primary">+ Add a rule</button>
+            </form>
+            <button type="button" class="glass-card learning-pill-btn" id="trustedLearningBtn">
+              <span id="trustedLearningText">Learning mode is off</span>
+              <span class="accent-text">Change</span>
+            </button>
+          </div>
+        </header>
+
+        <div class="trusted-layout">
+          <section class="glass-card panel">
+            <div class="card-head">
+              <h2>Left alone</h2>
+              <span class="mono muted" id="trustedRulesCount">0 rules</span>
+            </div>
+            <div class="allowlist-grid" id="allowlistGrid"></div>
+          </section>
+
+          <section class="glass-card panel">
+            <div class="card-head">
+              <h2>Seen at the baits</h2>
+              <span class="mono muted" id="seenCountLabel">0 seen</span>
+            </div>
+            <div class="feed-list" id="seenProcessList"></div>
+            <button type="button" class="btn-primary" id="trustSelectedBtn">Trust these 0</button>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-settings" class="view" aria-labelledby="settingsTitle">
+        <header class="settings-sticky-bar glass-card">
+          <div>
+            <h1 id="settingsTitle">Settings</h1>
+            <p class="subtitle">Continuous scroll configuration across posture, traps, alerts, and console optics.</p>
+          </div>
+          <nav class="subnav-pills" aria-label="Settings sections">
+            <button type="button" class="subnav-btn active" data-sub="protection">Protection</button>
+            <button type="button" class="subnav-btn" data-sub="traps">Traps</button>
+            <button type="button" class="subnav-btn" data-sub="netshield">NetShield</button>
+            <button type="button" class="subnav-btn" data-sub="urls">Urls</button>
+            <button type="button" class="subnav-btn" data-sub="alerts">Phone alerts</button>
+            <button type="button" class="subnav-btn" data-sub="updates">Updates</button>
+            <button type="button" class="subnav-btn" data-sub="upkeep">Upkeep</button>
+            <button type="button" class="subnav-btn" data-sub="display">Display</button>
+          </nav>
+        </header>
+
+        <div class="settings-stream">
+          <section id="sub-protection" class="settings-section" data-section="protection">
+            <div class="settings-prot-grid">
+              <div class="prot-left">
+                <div class="tier-grid">
+                  <button type="button" class="glass-card tier-card" data-tier="alert_only">
+                    <strong>Alert only</strong>
+                    <span>Log Event 4663 / oplock hits and webhooks without interrupting processes.</span>
+                  </button>
+                  <button type="button" class="glass-card tier-card" data-tier="balanced">
+                    <strong>Balanced</strong>
+                    <span>PID+CreateTime verification + heuristic TTP risk scoring.</span>
+                  </button>
+                  <button type="button" class="glass-card tier-card" data-tier="strict">
+                    <strong>Strict</strong>
+                    <span>High-sensitivity alerting across all decoys &amp; ghost-open checks.</span>
+                  </button>
+                </div>
+
+                <article class="glass-card panel">
+                  <div class="card-head">
+                    <h2>Your own response</h2>
+                    <span class="mono muted" id="enforcementModeLabel">Advisory / telemetry matrix</span>
+                  </div>
+                  <div class="matrix-row">
+                    <span class="matrix-label">Suspicious</span>
+                    <div class="matrix-tiles" data-matrix-row="suspicious">
+                      <button type="button" class="matrix-tile" data-action="freeze">Freeze</button>
+                      <button type="button" class="matrix-tile" data-action="cut_internet">Cut internet</button>
+                      <button type="button" class="matrix-tile" data-action="offline">Offline</button>
+                      <button type="button" class="matrix-tile" data-action="off_network">Off network</button>
+                    </div>
+                  </div>
+                  <div class="matrix-row">
+                    <span class="matrix-label">Likely stealer</span>
+                    <div class="matrix-tiles" data-matrix-row="likely_stealer">
+                      <button type="button" class="matrix-tile" data-action="freeze">Freeze</button>
+                      <button type="button" class="matrix-tile" data-action="cut_internet">Cut internet</button>
+                      <button type="button" class="matrix-tile" data-action="offline">Offline</button>
+                      <button type="button" class="matrix-tile" data-action="off_network">Off network</button>
+                    </div>
+                  </div>
+                  <div>
+                    <button type="button" class="btn-primary" id="saveMatrixBtn">Use these</button>
+                  </div>
+                </article>
+              </div>
+
+              <div class="prot-right">
+                <article class="glass-card panel learning-ring-card">
+                  <h2>Learning mode</h2>
+                  <div class="learning-ring-wrap">
+                    <svg viewBox="0 0 96 96" width="96" height="96" aria-hidden="true">
+                      <circle cx="48" cy="48" r="40" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="6"/>
+                      <circle id="learningRingArc" cx="48" cy="48" r="40" fill="none" stroke="var(--accent)" stroke-width="6" stroke-dasharray="251.3" stroke-dashoffset="251.3" transform="rotate(-90 48 48)"/>
+                    </svg>
+                    <div class="learning-ring-center">
+                      <strong class="mono" id="learningDaysNum">0</strong>
+                      <span class="muted">days</span>
+                    </div>
+                  </div>
+                  <div class="dial-stops">
+                    <button type="button" class="btn-secondary" id="learnMinusBtn" aria-label="Decrease learning days">−</button>
+                    <span class="mono" id="learnDraftDays">3d</span>
+                    <button type="button" class="btn-secondary" id="learnPlusBtn" aria-label="Increase learning days">+</button>
+                  </div>
+                  <div class="drawer-actions">
+                    <button type="button" class="btn-primary" id="learnSetBtn">Set</button>
+                    <button type="button" class="btn-secondary" id="learnEndBtn">End it now</button>
+                  </div>
+                </article>
+
+                <article class="glass-card panel">
+                  <h2>Run the safe test</h2>
+                  <p class="muted" id="safeTestResultText">Tests an isolated Event 4663 read audit roundtrip.</p>
+                  <button type="button" class="btn-primary" id="settingsSafeTestBtn">Run safe test</button>
+                </article>
+              </div>
+            </div>
+          </section>
+
+          <section id="sub-traps" class="settings-section" data-section="traps">
+            <h2 class="section-heading">Traps &amp; Detectors</h2>
+            <div class="traps-grid" id="trapsGrid"></div>
+          </section>
+
+          <section id="sub-netshield" class="settings-section" data-section="netshield">
+            <div class="glass-card panel">
+              <h2>NetShield &amp; Loopback Stratum Trap</h2>
+              <p class="muted">Loopback Stratum listener binds locally on demand and attributes connecting PIDs via GetExtendedTcpTable.</p>
+              <dl class="kv-list">
+                <div><dt>Active Loopback Socket</dt><dd class="mono" id="netshieldAddr">Inactive</dd></div>
+                <div><dt>Outbound Network Guard</dt><dd class="mono">Telemetry-only (no kernel WFP filter driver)</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section id="sub-urls" class="settings-section" data-section="urls">
+            <div class="glass-card panel">
+              <h2>Configured Endpoints</h2>
+              <dl class="kv-list">
+                <div><dt>Webhook Target</dt><dd class="mono break-all" id="urlsWebhookVal">None</dd></div>
+                <div><dt>Canary Endpoint</dt><dd class="mono break-all" id="urlsCanaryVal">None</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section id="sub-alerts" class="settings-section" data-section="alerts">
+            <div class="alerts-settings-grid">
+              <form class="glass-card panel settings-form" id="alertsForm">
+                <h2>Phone &amp; Webhook Alerts</h2>
+                <div class="field-group">
+                  <label for="webhookInput">Webhook URL (HTTPS or loopback)</label>
+                  <input id="webhookInput" type="url" placeholder="https://alerts.example.com/tripwire…" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="field-group">
+                  <label for="canaryInput">Canary Endpoint URL (validation only)</label>
+                  <input id="canaryInput" type="url" placeholder="https://canary.example.com/token…" autocomplete="off" spellcheck="false" />
+                </div>
+                <button type="submit" class="btn-primary">Save alert endpoints</button>
+              </form>
+
+              <div class="glass-card panel">
+                <div class="card-head">
+                  <h2>Desktop Alarm &amp; Foreground Focus</h2>
+                  <span class="status-tag" id="alertSoundStatusTag">Audio Armed</span>
+                </div>
+                <p class="muted">Native Win32 PCM alarm buzzes immediately and steals foreground focus directly into the Incident screen on decoy detection.</p>
+                <div class="traps-mini-toggles">
+                  <button type="button" class="mini-trap-btn sb-switch active" id="alertSoundToggle">
+                    <span>Alert sound siren</span>
+                    <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="alertSoundState">On</strong></span>
+                  </button>
+                </div>
+                <div class="drawer-actions">
+                  <button type="button" class="btn-secondary" id="testAlertSoundBtn">Test alert sound</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section id="sub-updates" class="settings-section" data-section="updates">
+            <div class="glass-card panel">
+              <h2>Agent Build &amp; Integrity</h2>
+              <dl class="kv-list">
+                <div><dt>Version</dt><dd class="mono">win-tripwire 0.1.0</dd></div>
+                <div><dt>Architecture</dt><dd class="mono">x86_64 Windows (Rust service + Condvar/EvtQuery 4663 + FSCTL_REQUEST_OPLOCK + Tauri v2)</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section id="sub-upkeep" class="settings-section" data-section="upkeep">
+            <div class="glass-card panel">
+              <div class="card-head">
+                <h2>Agent Telemetry &amp; Auto-Start Health</h2>
+                <button type="button" class="btn-secondary btn-compact" id="upkeepRepairBtn">Repair Auto-Start</button>
+              </div>
+              <dl class="kv-list">
+                <div><dt>Windows Service Auto-Start</dt><dd class="mono" id="upkeepServiceState">Checking…</dd></div>
+                <div><dt>Login Tray Task</dt><dd class="mono" id="upkeepTrayTaskState">Checking…</dd></div>
+                <div><dt>Service PID</dt><dd class="mono" id="upkeepPid">—</dd></div>
+                <div><dt>Private Memory</dt><dd class="mono" id="upkeepPrivateMem">—</dd></div>
+                <div><dt>Working Set</dt><dd class="mono" id="upkeepWorkingSet">—</dd></div>
+                <div><dt>Miner Trap Socket</dt><dd class="mono" id="upkeepMinerAddr">Inactive</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section id="sub-display" class="settings-section" data-section="display">
+            <h2 class="section-heading">Display &amp; Theme</h2>
+            <div class="themes-grid">
+              <button type="button" class="glass-card theme-card" data-theme-card="normal">
+                <span class="swatch swatch-blue" aria-hidden="true"></span>
+                <strong>Normal (Obsidian)</strong>
+                <span>Crisp Electric Blue dark security console</span>
+              </button>
+              <button type="button" class="glass-card theme-card" data-theme-card="edgerunners">
+                <span class="swatch swatch-edge" aria-hidden="true"></span>
+                <strong>Cyberpunk (Edgerunners)</strong>
+                <span>Cyber yellow, electric cyan &amp; chromatic telemetry</span>
+              </button>
+              <button type="button" class="glass-card theme-card" data-theme-card="chromatic_prism">
+                <span class="swatch swatch-prism" aria-hidden="true"></span>
+                <strong>Chromatic Prism</strong>
+                <span>Ice-cyan telemetry accent</span>
+              </button>
+              <button type="button" class="glass-card theme-card" data-theme-card="crimson_ice">
+                <span class="swatch swatch-crimson" aria-hidden="true"></span>
+                <strong>Crimson ICE</strong>
+                <span>Sharp rose-crimson perimeter signal</span>
+              </button>
+            </div>
+
+            <article class="glass-card panel">
+              <div class="card-head">
+                <h2>Scene Glow</h2>
+                <span class="mono muted" id="brightnessLabel">Balanced</span>
+              </div>
+              <div class="dial-stops">
+                <button type="button" class="btn-secondary brightness-btn" data-brightness="low">Low</button>
+                <button type="button" class="btn-secondary brightness-btn" data-brightness="balanced">Balanced</button>
+                <button type="button" class="btn-secondary brightness-btn" data-brightness="vivid">Vivid</button>
+              </div>
+            </article>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="previewModal" class="glass-card modal-dialog" aria-labelledby="previewModalTitle">
+    <div class="card-head">
+      <div>
+        <h2 id="previewModalTitle">Safe Bait Inspection</h2>
+        <span class="mono muted" id="previewModalMeta">—</span>
+      </div>
+      <button type="button" class="btn-secondary" id="closePreviewBtn">Close</button>
+    </div>
+    <pre id="previewModalCode" class="mono preview-code"></pre>
+  </dialog>
+</body>
+</html>

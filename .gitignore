@@ -1,0 +1,13 @@
+cd C:\Users\karth\Desktop\T3-WintripWire
+
+@"
+node_modules/
+target/
+agent/target/
+app/src-tauri/target/
+dist/
+dev/ui-harness/.venv/
+__pycache__/
+*.log
+*.tmp
+"@ | Set-Content -Path .gitignore -Encoding UTF8

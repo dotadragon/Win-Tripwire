@@ -1,0 +1,42 @@
+{
+  "name": "win-tripwire",
+  "version": "0.1.0",
+  "description": "Lightweight Windows-native anti-infostealer decoy tripwire using NTFS SACLs and Security Event 4663",
+  "os": [
+    "win32"
+  ],
+  "bin": {
+    "tripwire": "bin/cli.js"
+  },
+  "files": [
+    "bin/cli.js",
+    "bin/tripwire-agent.exe",
+    "Win-Tripwire.exe",
+    "dist/Win-Tripwire.exe",
+    "ui/server.js",
+    "ui/dist/",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:ui": "esbuild ui/src/app.js --bundle --minify --format=iife --outfile=ui/dist/app.js && node -e \"const fs=require('fs');fs.mkdirSync('ui/dist',{recursive:true});fs.copyFileSync('ui/src/index.html','ui/dist/index.html');fs.copyFileSync('ui/src/app.css','ui/dist/app.css');\"",
+    "build:app": "node app/build-tauri.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "security",
+    "windows",
+    "infostealer",
+    "tripwire",
+    "decoy",
+    "sacl",
+    "event-4663"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "lenis": "^1.3.30",
+    "three": "^0.187.0"
+  }
+}
