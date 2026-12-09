@@ -10,6 +10,12 @@ __pycache__/
 AGENTS.md
 context.md
 OVERNIGHT_REPORT.md
+OVERNIGHT_FINAL_REPORT.md
 skills-lock.json
 package-lock.json
 SHA256SUMS.txt
+Win-Tripwire.exe
+.agents/
+.aider-desk/
+.claude/
+bin/*.exe

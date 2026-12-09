@@ -257,6 +257,23 @@ const els = {
   previewModal: document.getElementById("previewModal"),
   previewModalMeta: document.getElementById("previewModalMeta"),
   previewModalCode: document.getElementById("previewModalCode"),
+  incidentActionModal: document.getElementById("incidentActionModal"),
+  incidentModalSeverity: document.getElementById("incidentModalSeverity"),
+  incidentModalTitle: document.getElementById("incidentModalTitle"),
+  incidentModalFreezeBadge: document.getElementById("incidentModalFreezeBadge"),
+  incidentModalNetBadge: document.getElementById("incidentModalNetBadge"),
+  incidentModalLatency: document.getElementById("incidentModalLatency"),
+  incidentModalProc: document.getElementById("incidentModalProc"),
+  incidentModalPid: document.getElementById("incidentModalPid"),
+  incidentModalExePath: document.getElementById("incidentModalExePath"),
+  incidentModalBaitPath: document.getElementById("incidentModalBaitPath"),
+  modalKillProcessBtn: document.getElementById("modalKillProcessBtn"),
+  modalKeepFrozenBtn: document.getElementById("modalKeepFrozenBtn"),
+  modalToggleNetworkBtn: document.getElementById("modalToggleNetworkBtn"),
+  modalAllowOnceBtn: document.getElementById("modalAllowOnceBtn"),
+  modalTrustProcBtn: document.getElementById("modalTrustProcBtn"),
+  modalInspectFullBtn: document.getElementById("modalInspectFullBtn"),
+  incidentModalCloseBtn: document.getElementById("incidentModalCloseBtn"),
 };
 
 const sceneCtrl = initTripwireScene(els.canvas, els.pillsLayer, (baitPath) => {
@@ -635,6 +652,83 @@ function renderSelfRepairState(check) {
     check.detail || "Run 1-click self-repair or execute `tripwire init` as Administrator."
   );
   els.selfRepairBanner.classList.remove("hidden");
+}
+
+function lockBodyForModal() {
+  state.previewReturnScrollY = window.scrollY;
+  document.body.classList.add("modal-open");
+  lenis.stop();
+}
+
+function unlockBodyAfterModal() {
+  document.body.classList.remove("modal-open");
+  lenis.start();
+  window.scrollTo(0, state.previewReturnScrollY || 0);
+  if (state.previewReturnFocus && typeof state.previewReturnFocus.focus === "function") {
+    state.previewReturnFocus.focus();
+  }
+}
+
+function closeIncidentActionModal() {
+  if (!els.incidentActionModal) return;
+  if (typeof els.incidentActionModal.close === "function") {
+    if (els.incidentActionModal.open) els.incidentActionModal.close();
+  } else {
+    els.incidentActionModal.removeAttribute("open");
+  }
+  unlockBodyAfterModal();
+}
+
+function syncIncidentActionModalContent(alert) {
+  if (!alert || !els.incidentActionModal) return;
+  const p = alert.process || {};
+  const procPath = p.verified_exe_path || p.event_process_name || "Unknown process";
+  const procName = procPath.split("\\").pop() || procPath;
+  const isFrozen = alert.verdict === "frozen";
+  const isKilled = alert.verdict === "killed";
+  const isLetGo = alert.verdict === "let_go";
+  const netCut = Boolean(alert.network_cut);
+  const sev = String(alert.threat?.severity || "alert").toUpperCase();
+
+  setText(els.incidentModalSeverity, `${sev} CONTAINMENT ALERT`);
+  setText(
+    els.incidentModalTitle,
+    isKilled ? `${procName} Terminated` : isFrozen ? `${procName} Frozen` : `Decoy Triggered: ${procName}`
+  );
+  setText(
+    els.incidentModalFreezeBadge,
+    isKilled ? "KILLED" : isFrozen ? "FROZEN" : isLetGo ? "ALLOWED ONCE" : "ALERT"
+  );
+  setClass(els.incidentModalFreezeBadge, "frozen", isFrozen);
+  setText(els.incidentModalNetBadge, netCut ? "NETWORK CUT (WFP)" : "NETWORK ACTIVE");
+  setClass(els.incidentModalNetBadge, "netcut", netCut);
+  setText(els.incidentModalLatency, `Detected in ${alert.detection_latency_ms ?? 12} ms`);
+  setText(els.incidentModalProc, procName);
+  setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "exited"}`);
+  setText(els.incidentModalExePath, procPath);
+  setText(els.incidentModalBaitPath, alert.decoy_path || "—");
+
+  els.modalKillProcessBtn.disabled = isKilled;
+  els.modalKeepFrozenBtn.disabled = isKilled || isLetGo;
+  setText(els.modalKeepFrozenBtn, isFrozen ? "Keep Frozen" : "Freeze Process");
+  setText(els.modalToggleNetworkBtn, netCut ? "Release Network (WFP)" : "Cut Network (WFP)");
+}
+
+function openIncidentActionModal(alert) {
+  if (!alert || !els.incidentActionModal) return;
+  state.selectedIncident = alert;
+  state.liveBannerAlert = alert;
+  syncIncidentActionModalContent(alert);
+  if (!els.incidentActionModal.open) {
+    state.previewReturnFocus = document.activeElement;
+    lockBodyForModal();
+    if (typeof els.incidentActionModal.showModal === "function") {
+      els.incidentActionModal.showModal();
+    } else {
+      els.incidentActionModal.setAttribute("open", "");
+    }
+  }
+  sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
 }
 
 function openIncidentDetail(alert) {
@@ -1328,37 +1422,76 @@ function wireControls() {
     els.incidentRawReport.classList.toggle("hidden");
   });
 
-  document.getElementById("letGoOnceBtn").addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    state.selectedIncident.verdict = "let_go";
-    state.selectedIncident.network_cut = false;
-    openIncidentDetail(state.selectedIncident);
+  async function runKillIncident(alert) {
+    if (!alert) return;
+    alert.verdict = "killed";
+    alert.network_cut = false;
+    syncIncidentActionModalContent(alert);
+    if (state.activeView === "incident") openIncidentDetail(alert);
     try {
-      await sendIpc({ op: "let_go_once", alert_id: state.selectedIncident.alert_id });
-      await refreshNow();
-      showToast("Process released once and temporary network blocks cleared.");
-    } catch (err) {
-      showToast(err.message, true);
-    }
-  });
-
-  els.killProcessBtn.addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    state.selectedIncident.verdict = "killed";
-    state.selectedIncident.network_cut = false;
-    openIncidentDetail(state.selectedIncident);
-    try {
-      await sendIpc({ op: "kill_process", alert_id: state.selectedIncident.alert_id });
+      await sendIpc({ op: "kill_process", alert_id: alert.alert_id });
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
       await refreshNow();
       showToast("Process terminated and incident resolved.");
     } catch (err) {
       showToast(err.message, true);
     }
-  });
+  }
 
-  els.trustIncidentProcBtn.addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    const p = state.selectedIncident.process || {};
+  async function runLetGoIncident(alert) {
+    if (!alert) return;
+    alert.verdict = "let_go";
+    alert.network_cut = false;
+    syncIncidentActionModalContent(alert);
+    if (state.activeView === "incident") openIncidentDetail(alert);
+    try {
+      await sendIpc({ op: "let_go_once", alert_id: alert.alert_id });
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      await refreshNow();
+      showToast("Process released once and temporary network blocks cleared.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function runKeepFrozenIncident(alert) {
+    if (!alert) return;
+    try {
+      if (alert.verdict !== "frozen") {
+        await sendIpc({ op: "freeze_process", alert_id: alert.alert_id });
+        alert.verdict = "frozen";
+      }
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      syncIncidentActionModalContent(alert);
+      await refreshNow();
+      closeIncidentActionModal();
+      showToast("Process remains frozen via NtSuspendProcess.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function runToggleNetworkIncident(alert) {
+    if (!alert) return;
+    const cutting = !alert.network_cut;
+    try {
+      await sendIpc({
+        op: cutting ? "cut_network" : "release_network",
+        alert_id: alert.alert_id,
+      });
+      alert.network_cut = cutting;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      await refreshNow();
+      showToast(cutting ? "Blocked outbound network via WFP." : "Released WFP network isolation filters.");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  async function runTrustIncident(alert) {
+    if (!alert) return;
+    const p = alert.process || {};
     const exePath = p.verified_exe_path || p.event_process_name;
     if (!exePath) {
       showToast("Executable path unavailable for trust rule.", true);
@@ -1372,17 +1505,23 @@ function wireControls() {
         process_name: pname,
         note: "Trusted from forensic report",
       });
-      await sendIpc({ op: "let_go_once", alert_id: state.selectedIncident.alert_id }).catch(() => {});
-      state.selectedIncident.verdict = "let_go";
-      state.selectedIncident.network_cut = false;
+      await sendIpc({ op: "let_go_once", alert_id: alert.alert_id }).catch(() => {});
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "let_go";
+      alert.network_cut = false;
       if (res.config && state.snapshot) state.snapshot.config = res.config;
-      openIncidentDetail(state.selectedIncident);
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
       await refreshNow();
       showToast(`Trusted ${pname} and released process.`);
     } catch (err) {
       showToast(err.message, true);
     }
-  });
+  }
+
+  document.getElementById("letGoOnceBtn").addEventListener("click", () => runLetGoIncident(state.selectedIncident));
+  els.killProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident));
+  els.trustIncidentProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident));
 
   els.releaseNetworkBtn.addEventListener("click", async () => {
     const alertId = state.selectedIncident?.alert_id || null;
@@ -1398,6 +1537,23 @@ function wireControls() {
       showToast(err.message, true);
     }
   });
+
+  if (els.incidentActionModal) {
+    els.incidentModalCloseBtn.addEventListener("click", closeIncidentActionModal);
+    els.incidentActionModal.addEventListener("close", unlockBodyAfterModal);
+    els.incidentActionModal.addEventListener("click", (e) => {
+      if (e.target === els.incidentActionModal) closeIncidentActionModal();
+    });
+    els.modalKillProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident));
+    els.modalKeepFrozenBtn.addEventListener("click", () => runKeepFrozenIncident(state.selectedIncident));
+    els.modalToggleNetworkBtn.addEventListener("click", () => runToggleNetworkIncident(state.selectedIncident));
+    els.modalAllowOnceBtn.addEventListener("click", () => runLetGoIncident(state.selectedIncident));
+    els.modalTrustProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident));
+    els.modalInspectFullBtn.addEventListener("click", () => {
+      closeIncidentActionModal();
+      if (state.selectedIncident) openIncidentDetail(state.selectedIncident);
+    });
+  }
 
   els.copyShaBtn.addEventListener("click", async () => {
     const sha = state.selectedIncident?.process?.exe_sha256;
@@ -1537,18 +1693,24 @@ function wireControls() {
       els.homeSafeTestBtn.textContent = "Testing…";
     }
     if (els.homeSafeTestResult) {
-      els.homeSafeTestResult.textContent = "Running Event 4663 read probe…";
+      els.homeSafeTestResult.textContent = "Probing kernel Oplock & 4663…";
       els.homeSafeTestResult.classList.remove("accent-text");
     }
-    els.safeTestResultText.textContent = "Running Event 4663 read probe…";
+    els.safeTestResultText.textContent = "Probing kernel Oplock & Event 4663…";
     try {
       const res = IS_TAURI
         ? await window.__TAURI__.core.invoke("tripwire_run_safe_test")
         : await sendIpc({ op: "safe_test" });
-      const msg = res.detail || (res.ok ? `Confirmed in ${res.latency_ms || 0} ms.` : "Safe test returned no Event 4663 confirmation.");
+      const totalMs = res.total_ms ?? res.latency_ms ?? 0;
+      const opMs = res.oplock_ms !== null && res.oplock_ms !== undefined ? `${res.oplock_ms} ms` : "n/a";
+      const evMs = res.evt4663_ms !== null && res.evt4663_ms !== undefined ? `${res.evt4663_ms} ms` : "async";
+      const inlineSummary = res.ok
+        ? `Oplock ${opMs} · 4663 ${evMs} · Total ${totalMs} ms`
+        : (res.detail || "Safe test failed.");
+      const msg = res.detail || inlineSummary;
       els.safeTestResultText.textContent = msg;
       if (els.homeSafeTestResult) {
-        els.homeSafeTestResult.textContent = res.ok ? `Confirmed in ${res.latency_ms ?? 0} ms` : msg;
+        els.homeSafeTestResult.textContent = inlineSummary;
         els.homeSafeTestResult.classList.toggle("accent-text", Boolean(res.ok));
       }
       showToast(msg, !res.ok);
@@ -1574,7 +1736,13 @@ function wireControls() {
     try {
       await sendIpc({ op: "refresh_health" });
     } catch {
-      // Fall back to snapshot refresh
+    }
+    if (IS_TAURI) {
+      try {
+        const check = await window.__TAURI__.core.invoke("tripwire_self_check");
+        renderSelfRepairState(check);
+      } catch {
+      }
     }
     await refreshNow();
     showToast("Telemetry health refreshed.");
@@ -1706,21 +1874,6 @@ function wireControls() {
       showToast(err.message, true);
     }
   });
-
-  function lockBodyForModal() {
-    state.previewReturnScrollY = window.scrollY;
-    document.body.classList.add("modal-open");
-    lenis.stop();
-  }
-
-  function unlockBodyAfterModal() {
-    document.body.classList.remove("modal-open");
-    lenis.start();
-    window.scrollTo(0, state.previewReturnScrollY || 0);
-    if (state.previewReturnFocus && typeof state.previewReturnFocus.focus === "function") {
-      state.previewReturnFocus.focus();
-    }
-  }
 
   document.getElementById("seeInsideBtn").addEventListener("click", async () => {
     const decoys = (state.snapshot?.decoys?.length ? state.snapshot.decoys : state.snapshot?.decoy_items) || [];
@@ -1892,7 +2045,7 @@ function playAlertChime(force = false) {
   }
 }
 
-function showCriticalAlertBanner(alert) {
+function showCriticalAlertBanner(alert, playSound = true) {
   if (!alert || !alert.alert_id) return;
   state.liveBannerAlert = alert;
   const proc = alert.process?.verified_exe_path || alert.process?.event_process_name || "Unknown process";
@@ -1903,7 +2056,7 @@ function showCriticalAlertBanner(alert) {
   els.criticalAlertDetail.textContent = `${alert.decoy_path} · Risk ${risk}/100`;
   els.criticalAlertBanner.classList.remove("hidden");
   sceneCtrl.triggerChromaPulse(4.0);
-  playAlertChime();
+  if (playSound) playAlertChime();
 }
 
 function connectWebSocket() {
@@ -1927,12 +2080,14 @@ function connectWebSocket() {
       if (msg.type === "alert" && msg.data) {
         state.lastSeenAlertId = msg.data.alert_id;
         showCriticalAlertBanner(msg.data);
+        openIncidentActionModal(msg.data);
       } else if (msg.type === "snapshot" && msg.data) {
         const list = Array.isArray(msg.data.alerts) ? msg.data.alerts : [];
         const tail = list.length > 0 ? list[list.length - 1] : null;
         if (tail && tail.alert_id) {
           if (state.lastSeenAlertId !== null && tail.alert_id !== state.lastSeenAlertId) {
             showCriticalAlertBanner(tail);
+            openIncidentActionModal(tail);
           }
           state.lastSeenAlertId = tail.alert_id;
         }
@@ -1955,6 +2110,25 @@ function connectWebSocket() {
   });
 }
 
+async function resolveAndOpenModal(payloadOrAlert) {
+  if (!payloadOrAlert) return;
+  let match = payloadOrAlert.decoy_path ? payloadOrAlert : null;
+  if (!match) {
+    const snap = await apiFetch("/api/snapshot");
+    renderSnapshot(snap);
+    const list = Array.isArray(snap.alerts) ? snap.alerts : [];
+    const targetId = typeof payloadOrAlert === "string" ? payloadOrAlert : payloadOrAlert.alert_id;
+    match = list.find((a) => a.alert_id === targetId) || list[list.length - 1];
+  } else {
+    apiFetch("/api/snapshot").then(renderSnapshot).catch(() => {});
+  }
+  if (match) {
+    state.lastSeenAlertId = match.alert_id;
+    showCriticalAlertBanner(match, false);
+    openIncidentActionModal(match);
+  }
+}
+
 async function startNativeBridge() {
   els.sidebarWsState.textContent = "Native IPC";
   if (window.__TAURI__?.event?.listen) {
@@ -1962,16 +2136,7 @@ async function startNativeBridge() {
       "tripwire://foreground-alert",
       async (ev) => {
         try {
-          const snap = await apiFetch("/api/snapshot");
-          renderSnapshot(snap);
-          const list = Array.isArray(snap.alerts) ? snap.alerts : [];
-          const targetId = ev?.payload?.alert_id;
-          const match = list.find((a) => a.alert_id === targetId) || list[list.length - 1];
-          if (match) {
-            state.lastSeenAlertId = match.alert_id;
-            showCriticalAlertBanner(match);
-            openIncidentDetail(match);
-          }
+          await resolveAndOpenModal(ev?.payload);
         } catch (err) {
           showToast(String(err), true);
         }
@@ -1979,17 +2144,9 @@ async function startNativeBridge() {
     );
   }
   try {
-    const pendingId = await window.__TAURI__.core.invoke("tripwire_take_pending_alert");
-    if (pendingId) {
-      const snap = await apiFetch("/api/snapshot");
-      renderSnapshot(snap);
-      const list = Array.isArray(snap.alerts) ? snap.alerts : [];
-      const match = list.find((a) => a.alert_id === pendingId) || list[list.length - 1];
-      if (match) {
-        state.lastSeenAlertId = match.alert_id;
-        showCriticalAlertBanner(match);
-        openIncidentDetail(match);
-      }
+    const pendingPayload = await window.__TAURI__.core.invoke("tripwire_take_pending_alert");
+    if (pendingPayload) {
+      await resolveAndOpenModal(pendingPayload);
     }
   } catch {
   }
@@ -2012,8 +2169,8 @@ async function startNativeBridge() {
       const tail = list.length > 0 ? list[list.length - 1] : null;
       if (tail && tail.alert_id) {
         if (state.lastSeenAlertId !== null && tail.alert_id !== state.lastSeenAlertId) {
-          showCriticalAlertBanner(tail);
-          openIncidentDetail(tail);
+          showCriticalAlertBanner(tail, false);
+          openIncidentActionModal(tail);
         }
         state.lastSeenAlertId = tail.alert_id;
       }
@@ -2042,6 +2199,12 @@ apiFetch("/api/snapshot")
     const tail = list.length > 0 ? list[list.length - 1] : null;
     if (tail && tail.alert_id) state.lastSeenAlertId = tail.alert_id;
     renderSnapshot(snap);
+    const pending = Array.isArray(snap.pending_incidents) ? snap.pending_incidents : [];
+    if (pending.length > 0 && !els.incidentActionModal?.open) {
+      const latestPending = pending[pending.length - 1];
+      showCriticalAlertBanner(latestPending, false);
+      openIncidentActionModal(latestPending);
+    }
     if (!IS_TAURI && snap.service_offline && snap.status?.overall !== "ARMED") {
       renderSelfRepairState({
         ok: false,

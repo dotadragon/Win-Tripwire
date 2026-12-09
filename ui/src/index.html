@@ -530,7 +530,7 @@
               <p class="muted">Loopback Stratum listener binds locally on demand and attributes connecting PIDs via GetExtendedTcpTable.</p>
               <dl class="kv-list">
                 <div><dt>Active Loopback Socket</dt><dd class="mono" id="netshieldAddr">Inactive</dd></div>
-                <div><dt>Outbound Network Guard</dt><dd class="mono">Telemetry-only (no kernel WFP filter driver)</dd></div>
+                <div><dt>Outbound Network Guard</dt><dd class="mono">WFP ALE_AUTH_CONNECT V4/V6 per-app block (Strict / matrix, failsafe Release)</dd></div>
               </dl>
             </div>
           </section>
@@ -657,6 +657,41 @@
       <button type="button" class="btn-secondary" id="closePreviewBtn">Close</button>
     </div>
     <pre id="previewModalCode" class="mono preview-code"></pre>
+  </dialog>
+
+  <dialog id="incidentActionModal" class="glass-card modal-dialog incident-modal" aria-labelledby="incidentModalTitle">
+    <div class="card-head">
+      <div>
+        <span class="status-tag degraded" id="incidentModalSeverity">CRITICAL CONTAINMENT ALERT</span>
+        <h2 id="incidentModalTitle">Decoy Trap Triggered</h2>
+      </div>
+      <button type="button" class="btn-secondary btn-compact" id="incidentModalCloseBtn">Close</button>
+    </div>
+
+    <div class="incident-modal-state-row">
+      <span class="incident-state-badge mono" id="incidentModalFreezeBadge">ALERT</span>
+      <span class="incident-state-badge mono" id="incidentModalNetBadge">NETWORK ACTIVE</span>
+      <span class="mono muted" id="incidentModalLatency">Latency —</span>
+    </div>
+
+    <dl class="kv-list">
+      <div><dt>Offending Process</dt><dd class="mono" id="incidentModalProc">—</dd></div>
+      <div><dt>PID / Start Time</dt><dd class="mono" id="incidentModalPid">—</dd></div>
+      <div><dt>Full Executable Path</dt><dd class="mono break-all" id="incidentModalExePath">—</dd></div>
+      <div><dt>Bait Touched</dt><dd class="mono break-all" id="incidentModalBaitPath">—</dd></div>
+    </dl>
+
+    <div class="incident-modal-actions">
+      <button type="button" class="btn-danger btn-lg" id="modalKillProcessBtn">Kill Process</button>
+      <button type="button" class="btn-secondary btn-lg" id="modalKeepFrozenBtn">Keep Frozen</button>
+      <button type="button" class="btn-primary btn-lg" id="modalToggleNetworkBtn">Cut Network (WFP)</button>
+      <button type="button" class="btn-secondary btn-lg" id="modalAllowOnceBtn">Allow Once</button>
+    </div>
+
+    <div class="incident-modal-footer">
+      <button type="button" class="btn-secondary btn-compact" id="modalTrustProcBtn">Trust Process</button>
+      <button type="button" class="btn-secondary btn-compact" id="modalInspectFullBtn">Inspect Full Forensics</button>
+    </div>
   </dialog>
 </body>
 </html>

@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use windows::core::PWSTR;
+use std::sync::OnceLock;
+use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, SYSTEMTIME};
 use windows::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
@@ -30,11 +32,74 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(lplibfilename: *const i8) -> isize;
+    fn GetProcAddress(hmodule: isize, lpprocname: *const i8) -> isize;
+}
+
+type WinVerifyTrustFn =
+    unsafe extern "system" fn(isize, *const GUID, *mut core::ffi::c_void) -> i32;
+
+#[repr(C)]
+struct WinTrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: isize,
+    pg_known_subject: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct WinTrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut core::ffi::c_void,
+    p_sip_client_data: *mut core::ffi::c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WinTrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: isize,
+    pwsz_url_reference: *const u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut core::ffi::c_void,
+}
+
+const WINTRUST_ACTION_GENERIC_VERIFY_V2: GUID =
+    GUID::from_u128(0x00aac56b_cd44_11d0_8cc2_00c04fc295ee);
+
+fn get_win_verify_trust() -> Option<WinVerifyTrustFn> {
+    static FN: OnceLock<Option<WinVerifyTrustFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let hmod = LoadLibraryA(c"wintrust.dll".as_ptr());
+        if hmod == 0 {
+            return None;
+        }
+        let addr = GetProcAddress(hmod, c"WinVerifyTrust".as_ptr());
+        if addr == 0 {
+            return None;
+        }
+        Some(std::mem::transmute::<isize, WinVerifyTrustFn>(addr))
+    })
+}
+
 #[repr(C)]
 struct UnicodeString {
     length: u16,
     maximum_length: u16,
     buffer: *const u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +149,17 @@ pub fn attribute_process(
     event_process_name: &str,
     event_time_ticks: Option<u64>,
 ) -> ProcessAttribution {
+    let mut attr = attribute_process_fast(pid, event_process_name, event_time_ticks);
+    enrich_process_forensics(&mut attr);
+    attr
+}
+
+/// Fast-path attribution (no disk SHA-256 or 512 KB indicator scan) for benign-reader filtering.
+pub fn attribute_process_fast(
+    pid: u32,
+    event_process_name: &str,
+    event_time_ticks: Option<u64>,
+) -> ProcessAttribution {
     if pid == 0 {
         return ProcessAttribution {
             pid,
@@ -112,6 +188,7 @@ pub fn attribute_process(
     let create_time_ticks = query_handle_create_time(handle);
     let verified_exe_path = query_handle_exe_path(handle);
     let command_line = query_process_command_line(handle);
+    let fast_ppid = query_handle_parent_pid(handle);
 
     unsafe {
         let _ = CloseHandle(handle);
@@ -125,16 +202,10 @@ pub fn attribute_process(
         verified_exe_path.as_deref(),
     );
 
-    let (parent_pid, parent_name, parent_exe_path) = query_parent_process(pid);
-    let inspect_path = verified_exe_path
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or((!event_process_name.is_empty()).then_some(event_process_name));
-    let exe_sha256 = inspect_path.and_then(|p| compute_file_sha256(Path::new(p)));
-    let signature_status = infer_signature_status(inspect_path);
-    let extracted_indicators = inspect_path
-        .map(|p| extract_binary_indicators(Path::new(p)))
-        .unwrap_or_default();
+    let (parent_pid, parent_name, parent_exe_path) = match fast_ppid {
+        Some(ppid) => resolve_parent_details(ppid),
+        None => query_parent_process(pid),
+    };
 
     ProcessAttribution {
         pid,
@@ -148,13 +219,36 @@ pub fn attribute_process(
         parent_name,
         parent_exe_path,
         command_line,
-        exe_sha256,
-        signature_status,
-        extracted_indicators,
+        exe_sha256: None,
+        signature_status: String::new(),
+        extracted_indicators: Vec::new(),
     }
 }
 
-fn query_handle_exe_path(handle: HANDLE) -> Option<String> {
+/// Computes SHA-256, Authenticode status, and embedded network indicators only for confirmed alerts.
+pub fn enrich_process_forensics(attr: &mut ProcessAttribution) {
+    let inspect_path = attr
+        .verified_exe_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or((!attr.event_process_name.is_empty()).then_some(attr.event_process_name.as_str()));
+    if attr.signature_status.is_empty() {
+        attr.signature_status = infer_signature_status(inspect_path);
+    }
+    if !attr.process_exited {
+        if let Some(p) = inspect_path {
+            let path = Path::new(p);
+            if attr.exe_sha256.is_none() {
+                attr.exe_sha256 = compute_file_sha256(path);
+            }
+            if attr.extracted_indicators.is_empty() {
+                attr.extracted_indicators = extract_binary_indicators(path);
+            }
+        }
+    }
+}
+
+pub fn query_handle_exe_path(handle: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut size = buf.len() as u32;
     let ok = unsafe {
@@ -200,6 +294,42 @@ fn query_process_command_line(handle: HANDLE) -> Option<String> {
     let slice = unsafe { std::slice::from_raw_parts(us.buffer, u16_len) };
     let text = String::from_utf16_lossy(slice).trim().to_string();
     (!text.is_empty()).then_some(text)
+}
+
+fn query_handle_parent_pid(handle: HANDLE) -> Option<u32> {
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+    let mut pbi = ProcessBasicInformation::default();
+    let mut ret_len = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            PROCESS_BASIC_INFORMATION_CLASS,
+            (&mut pbi as *mut ProcessBasicInformation).cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    (status >= 0 && pbi.inherited_from_unique_process_id > 0)
+        .then_some(pbi.inherited_from_unique_process_id as u32)
+}
+
+fn resolve_parent_details(parent_id: u32) -> (Option<u32>, Option<String>, Option<String>) {
+    if parent_id <= 4 {
+        return (Some(parent_id), None, None);
+    }
+    if let Ok(ph) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_id) } {
+        let p = query_handle_exe_path(ph);
+        unsafe {
+            let _ = CloseHandle(ph);
+        }
+        let name = p
+            .as_deref()
+            .and_then(|s| s.rsplit('\\').next())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        return (Some(parent_id), name, p);
+    }
+    (Some(parent_id), None, None)
 }
 
 fn query_parent_process(pid: u32) -> (Option<u32>, Option<String>, Option<String>) {
@@ -359,6 +489,59 @@ fn has_pe_authenticode_dir(path: &Path) -> bool {
     cert_va > 0 && cert_sz > 0
 }
 
+/// Verifies Authenticode signature chain / Windows catalog membership via `WinVerifyTrust`.
+pub fn verify_authenticode_signature(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(wvt) = get_win_verify_trust() else {
+        return false;
+    };
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: wide_path.as_ptr(),
+        h_file: 0,
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut trust_data = WinTrustData {
+        cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+        p_policy_callback_data: std::ptr::null_mut(),
+        p_sip_client_data: std::ptr::null_mut(),
+        dw_ui_choice: 2,          // WTD_UI_NONE
+        fdw_revocation_checks: 0, // WTD_REVOKE_NONE
+        dw_union_choice: 1,       // WTD_CHOICE_FILE
+        p_file: &mut file_info,
+        dw_state_action: 1, // WTD_STATEACTION_VERIFY
+        h_wvt_state_data: 0,
+        pwsz_url_reference: std::ptr::null(),
+        dw_prov_flags: 0x1010, // WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
+        dw_ui_context: 0,
+        p_signature_settings: std::ptr::null_mut(),
+    };
+    let action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe {
+        wvt(
+            -1isize,
+            &action,
+            (&mut trust_data as *mut WinTrustData).cast(),
+        )
+    };
+    trust_data.dw_state_action = 2; // WTD_STATEACTION_CLOSE
+    unsafe {
+        let _ = wvt(
+            -1isize,
+            &action,
+            (&mut trust_data as *mut WinTrustData).cast(),
+        );
+    }
+    status == 0
+}
+
 pub fn infer_signature_status(exe_path: Option<&str>) -> String {
     let Some(raw) = exe_path else {
         return "Unknown / Exited".to_string();
@@ -367,18 +550,16 @@ pub fn infer_signature_status(exe_path: Option<&str>) -> String {
     if norm.is_empty() {
         return "Unknown / Exited".to_string();
     }
-    let has_cert = has_pe_authenticode_dir(Path::new(raw));
-    let in_windows = norm.contains(r"\windows\system32\")
-        || norm.contains(r"\windows\syswow64\")
-        || norm.contains(r"\program files\windowsapps\");
+    let path = Path::new(raw);
+    if verify_authenticode_signature(path) {
+        return "Signed (Verified Authenticode)".to_string();
+    }
+    let has_cert = has_pe_authenticode_dir(path);
     let in_suspect = norm.contains(r"\appdata\local\temp\")
         || norm.contains(r"\downloads\")
         || norm.contains(r"\users\public\");
-    if in_windows {
-        return "Signed (Windows / System Catalog)".to_string();
-    }
     if has_cert {
-        return "Signed (PE Authenticode Present)".to_string();
+        return "Signed (Unverified / Untrusted Cert)".to_string();
     }
     if in_suspect {
         return "Unsigned (Suspect User Drop Location)".to_string();
@@ -434,19 +615,22 @@ pub fn scan_indicators_slice(data: &[u8]) -> Vec<String> {
 }
 
 fn is_candidate_public_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 {
-        return false;
-    }
+    let mut parts = s.split('.');
     let mut octets = [0u8; 4];
-    for (idx, part) in parts.iter().enumerate() {
+    for slot in &mut octets {
+        let Some(part) = parts.next() else {
+            return false;
+        };
         if part.is_empty() || part.len() > 3 {
             return false;
         }
         let Ok(v) = part.parse::<u8>() else {
             return false;
         };
-        octets[idx] = v;
+        *slot = v;
+    }
+    if parts.next().is_some() {
+        return false;
     }
     !(octets[0] == 0 || octets[0] == 127 || (octets[0] == 10 && octets[1] == 0 && octets[2] == 0))
 }
@@ -543,5 +727,20 @@ mod tests {
             b"\x00https://api.telegram.org/bot123/sendMessage\x00185.220.101.4\x00stratum+tcp://pool.example:3333\x00",
         );
         assert_eq!(indicators.len(), 3);
+    }
+
+    #[test]
+    fn verifies_authenticode_signature_on_windows_system_binary_and_rejects_unsigned() {
+        let sys_bin = Path::new(r"C:\Windows\System32\kernel32.dll");
+        if sys_bin.is_file() {
+            assert!(verify_authenticode_signature(sys_bin));
+        }
+        let temp_unsigned = std::env::temp_dir().join(format!(
+            "win_tripwire_unsigned_{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&temp_unsigned, b"MZ-unsigned-fixture").unwrap();
+        assert!(!verify_authenticode_signature(&temp_unsigned));
+        let _ = std::fs::remove_file(&temp_unsigned);
     }
 }

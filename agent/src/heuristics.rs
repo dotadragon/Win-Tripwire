@@ -177,12 +177,17 @@ pub fn is_lolbin_exe(file_name_lower: &str) -> bool {
         file_name_lower,
         "powershell.exe"
             | "pwsh.exe"
+            | "cmd.exe"
             | "mshta.exe"
             | "wscript.exe"
             | "cscript.exe"
             | "rundll32.exe"
             | "regsvr32.exe"
             | "certutil.exe"
+            | "bitsadmin.exe"
+            | "python.exe"
+            | "pythonw.exe"
+            | "node.exe"
     )
 }
 

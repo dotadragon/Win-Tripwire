@@ -208,7 +208,9 @@ function readProtectedIpcToken() {
   return null;
 }
 
-function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
+const pipeQueues = new Map();
+
+function sendPipeRequestOnce(pipePath, payloadObj, timeoutMs) {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(pipePath);
     const chunks = [];
@@ -262,11 +264,47 @@ function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
 
     client.on("error", (err) => {
       if (settled) return;
+      if (err && err.code === "EPIPE" && chunks.length > 0) {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            settled = true;
+            clearTimeout(timer);
+            resolve(parsed);
+            return;
+          } catch {
+            // Fall through to reject
+          }
+        }
+      }
       settled = true;
       clearTimeout(timer);
       reject(err);
     });
   });
+}
+
+function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
+  const prev = pipeQueues.get(pipePath) || Promise.resolve();
+  const task = prev.catch(() => {}).then(async () => {
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const rem = Math.max(200, deadline - Date.now());
+      try {
+        return await sendPipeRequestOnce(pipePath, payloadObj, rem);
+      } catch (err) {
+        const retryable =
+          err && (err.code === "EBUSY" || err.code === "ENOENT" || err.code === "EAGAIN");
+        if (!retryable || attempt === 5 || Date.now() + 40 >= deadline) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 35));
+      }
+    }
+  });
+  pipeQueues.set(pipePath, task);
+  return task;
 }
 
 function resolveAgentExe() {
@@ -446,6 +484,7 @@ function normalizeSnapshot(raw, offline) {
     seen_processes: Array.isArray(raw.seen_processes) ? raw.seen_processes : [],
     learning_days_remaining: raw.learning_days_remaining || 0,
     enforcement_mode: raw.enforcement_mode || "alert_only_telemetry",
+    pending_incidents: Array.isArray(raw.pending_incidents) ? raw.pending_incidents : [],
     host_user: os.userInfo().username || "OPERATOR",
     host_name: os.hostname() || "CYBERDECK",
     service_offline: Boolean(offline),
@@ -649,6 +688,9 @@ function startUiServer({ openBrowser = true } = {}) {
             "let_go_once",
             "kill_process",
             "release_network",
+            "freeze_process",
+            "cut_network",
+            "ack_incident",
           ]);
           if (writeOps.has(payload.op) && !payload.auth_token) {
             const diskTok = readProtectedIpcToken();

@@ -1,4 +1,6 @@
+use crate::response::now_unix_secs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -275,15 +277,63 @@ pub fn init_decoys_in_dir(paths: &UserPaths, data_dir: &Path) -> Result<InitRepo
     init_decoys_with_manifest(paths, &manifest_path)
 }
 
-fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<InitReport, String> {
+/// Resolves a safe decoy path that never collides with a real pre-existing user file.
+/// If `preferred` exists on disk and is not already tracked as a Win-Tripwire-created canary,
+/// shifts to a sibling `.tripwire-canary` filename in the same folder.
+pub fn resolve_non_colliding_decoy_path(
+    preferred: &Path,
+    existing_created: &HashSet<String>,
+) -> Option<PathBuf> {
+    let pref_norm = preferred.to_string_lossy().to_ascii_lowercase();
+    if !preferred.exists() || existing_created.contains(&pref_norm) {
+        return Some(preferred.to_path_buf());
+    }
+    let parent = preferred.parent()?;
+    let file_name = preferred.file_name()?.to_string_lossy();
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name.as_ref(), None),
+    };
+    for idx in 0..10u8 {
+        let candidate_name = match (idx, ext) {
+            (0, Some(e)) => format!("{stem}.tripwire-canary.{e}"),
+            (0, None) => format!("{stem}.tripwire-canary"),
+            (n, Some(e)) => format!("{stem}.tripwire-canary-{n}.{e}"),
+            (n, None) => format!("{stem}.tripwire-canary-{n}"),
+        };
+        let candidate = parent.join(candidate_name);
+        let norm = candidate.to_string_lossy().to_ascii_lowercase();
+        if !candidate.exists() || existing_created.contains(&norm) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<InitReport, String> {
     let mut manifest = load_or_empty_manifest(manifest_path)?;
+    // Never retain, replant, or attach SACLs to pre-existing non-decoy user files.
+    manifest.entries.retain(|e| e.created);
+    let existing_created: HashSet<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.created)
+        .map(|e| e.path.to_ascii_lowercase())
+        .collect();
     manifest.user_profile = Some(paths.user_profile.to_string_lossy().into_owned());
     manifest.appdata = Some(paths.appdata.to_string_lossy().into_owned());
     manifest.local_appdata = Some(paths.local_appdata.to_string_lossy().into_owned());
 
     let user_sid_guard = TokenUserSid::current()?;
-    let owner_sid_str = query_path_owner_sid_string(&paths.user_profile)
-        .or_else(|| user_sid_guard.sid_string());
+    let owner_sid_str = user_sid_guard
+        .sid_string()
+        .filter(|s| s.starts_with("S-1-5-21-"))
+        .or_else(|| {
+            query_path_owner_sid_string(&paths.user_profile)
+                .filter(|s| s.starts_with("S-1-5-21-"))
+        })
+        .or_else(|| user_sid_guard.sid_string())
+        .or_else(|| query_path_owner_sid_string(&paths.user_profile));
 
     let specs = build_decoy_specs(paths);
     let now_ticks = current_filetime_ticks();
@@ -292,7 +342,10 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
     let mut skipped_existing = 0usize;
 
     for (idx, spec) in specs.into_iter().enumerate() {
-        let target = spec.rel_path;
+        let Some(target) = resolve_non_colliding_decoy_path(&spec.rel_path, &existing_created) else {
+            skipped_existing += 1;
+            continue;
+        };
         let target_str = target.to_string_lossy().into_owned();
         if target.exists() {
             verify_no_reparse_in_chain(&target, None)?;
@@ -300,7 +353,7 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
             if let Some(existing) = manifest
                 .entries
                 .iter_mut()
-                .find(|e| e.path.eq_ignore_ascii_case(&target_str))
+                .find(|e| e.created && e.path.eq_ignore_ascii_case(&target_str))
             {
                 if existing.dir_path.is_none() {
                     existing.dir_path = Some(dir_path);
@@ -308,25 +361,14 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
                 if existing.file_path.is_none() {
                     existing.file_path = Some(file_path);
                 }
-                if existing.owner_sid.is_none() {
+                if existing.owner_sid.is_none()
+                    || existing.owner_sid.as_deref() == Some("S-1-5-32-544")
+                {
                     existing.owner_sid = owner_sid_str.clone();
                 }
                 if existing.display_label.is_none() {
                     existing.display_label = Some(default_display_label(spec.category).to_string());
                 }
-            } else {
-                manifest.entries.push(DecoyEntry {
-                    path: target_str,
-                    dir_path: Some(dir_path),
-                    file_path: Some(file_path),
-                    category: spec.category.to_string(),
-                    created: false,
-                    top_missing_dir: None,
-                    owner_sid: owner_sid_str.clone(),
-                    planted_at_unix: Some(now_unix_secs()),
-                    file_count: 1,
-                    display_label: Some(default_display_label(spec.category).to_string()),
-                });
             }
             skipped_existing += 1;
             continue;
@@ -353,25 +395,7 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
         let file = match open_no_reparse_create_new(&target) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let (dir_path, file_path) = split_dir_and_file(&target_str);
-                if !manifest
-                    .entries
-                    .iter()
-                    .any(|e| e.path.eq_ignore_ascii_case(&target_str))
-                {
-                    manifest.entries.push(DecoyEntry {
-                        path: target_str,
-                        dir_path: Some(dir_path),
-                        file_path: Some(file_path),
-                        category: spec.category.to_string(),
-                        created: false,
-                        top_missing_dir: None,
-                        owner_sid: owner_sid_str.clone(),
-                        planted_at_unix: Some(now_unix_secs()),
-                        file_count: 1,
-                        display_label: Some(default_display_label(spec.category).to_string()),
-                    });
-                }
+                // Race with an external file write: never overwrite or claim non-decoy user files.
                 skipped_existing += 1;
                 continue;
             }
@@ -653,8 +677,8 @@ pub fn replant_bait(data_dir: &Path, target_path: &str) -> Result<DecoyEntry, St
     let entry = manifest
         .entries
         .into_iter()
-        .find(|e| e.path.eq_ignore_ascii_case(target_path))
-        .ok_or_else(|| format!("Decoy not found in manifest: {target_path}"))?;
+        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
+        .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
 
     let target = Path::new(&entry.path);
     validate_managed_decoy_path(target, &allowed_roots)?;
@@ -720,8 +744,8 @@ pub fn preview_bait_content(data_dir: &Path, target_path: &str) -> Result<BaitPr
     let entry = manifest
         .entries
         .into_iter()
-        .find(|e| e.path.eq_ignore_ascii_case(target_path))
-        .ok_or_else(|| format!("Decoy not found in manifest: {target_path}"))?;
+        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
+        .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
 
     let target = Path::new(&entry.path);
     validate_managed_decoy_path(target, &allowed_roots)?;
@@ -849,13 +873,6 @@ fn format_binary_preview(bytes: &[u8]) -> String {
     format!("Binary header ({} bytes read):\nASCII: {ascii}\nHEX:   {hex}", bytes.len())
 }
 
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn default_display_label(category: &str) -> &'static str {
     match category {
         "browser-chrome" => "Chrome profile",
@@ -977,7 +994,7 @@ fn apply_ownership_and_times_for_tree_sid(
     Ok(())
 }
 
-fn query_path_owner_sid_string(path: &Path) -> Option<String> {
+pub(crate) fn query_path_owner_sid_string(path: &Path) -> Option<String> {
     if !path.exists() {
         return None;
     }
@@ -1563,7 +1580,10 @@ mod tests {
         let data_dir = local_appdata.join("win-tripwire");
         let report = init_decoys_in_dir(&paths, &data_dir)?;
         assert!(report.planted >= 16);
-        assert_eq!(report.skipped_existing, 1);
+        // Existing user file must NEVER be overwritten or claimed; canary relocates cleanly.
+        assert_eq!(report.skipped_existing, 0);
+        let relocated_env = docs.join(".env.tripwire-canary.backup");
+        assert!(relocated_env.exists());
 
         assert!(paths.appdata.join("discord").join("Local Storage").join("leveldb").join("000005.ldb").exists());
         assert!(paths.local_appdata.join("WinTripwireBaits").join("Steam").join("loginusers.vdf").exists());
@@ -1572,11 +1592,15 @@ mod tests {
         assert!(paths.appdata.join("Telegram Desktop").join("tdata").join("key_datas_backup").exists());
         assert!(paths.local_appdata.join("Roblox").join("LocalStorage").join("robloxcookies_backup.dat").exists());
 
-        // Pre-existing file must remain untouched
+        // Pre-existing user file must remain untouched and NOT tracked in manifest.json
         assert_eq!(
             fs::read(&existing_env).map_err(|e| format!("read existing_env failed: {e}"))?,
             b"REAL_USER_DATA=keep_me"
         );
+        let manifest_after_init = load_or_empty_manifest(&data_dir.join("manifest.json"))?;
+        assert!(!manifest_after_init.entries.iter().any(|e| {
+            e.path.eq_ignore_ascii_case(&existing_env.to_string_lossy())
+        }));
 
         // Verify distinct historical timestamps on a planted decoy
         let ssh_decoy = user_profile.join(".ssh").join("id_ed25519_backup");
@@ -1586,10 +1610,11 @@ mod tests {
         assert!(ct < mt && mt < at);
         drop(f);
 
-        // Uninstall must remove planted decoys and newly created dirs (.ssh),
+        // Uninstall must remove planted decoys (including relocated canary) and newly created dirs (.ssh),
         // while keeping Documents, pre-existing .env.backup, and taxes.txt intact.
         let un_report = uninstall_decoys_in_dir(&data_dir)?;
         assert_eq!(un_report.removed_files, report.planted);
+        assert!(!relocated_env.exists());
         assert!(!ssh_decoy.exists());
         assert!(!user_profile.join(".ssh").exists());
         assert!(chrome_user_data.exists());

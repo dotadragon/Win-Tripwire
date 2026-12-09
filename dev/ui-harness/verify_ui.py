@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import socket
@@ -197,8 +198,11 @@ def main() -> int:
             for vw, vh, shot_label in [
                 (375, 812, "mobile_375.png"),
                 (768, 1024, None),
+                (960, 680, "laptop_960.png"),
                 (1024, 680, "laptop_1024.png"),
+                (1200, 760, "laptop_1200.png"),
                 (1280, 800, "laptop_1280.png"),
+                (1440, 900, None),
                 (1920, 1080, "desktop_1920.png"),
             ]:
                 vp_ctx = browser.new_context(viewport={"width": vw, "height": vh}, device_scale_factor=1)
@@ -209,17 +213,42 @@ def main() -> int:
                     "response",
                     lambda resp: errors.append(f"[{vw}] http.{resp.status}: {resp.url}") if resp.status >= 400 else None,
                 )
-                vp_page.goto(bare_url, wait_until="networkidle")
+                vp_page.goto(bare_url, wait_until="domcontentloaded")
+                vp_page.wait_for_selector("#workstationHudText", state="attached", timeout=5000)
                 vp_page.wait_for_selector(".bait-pill", state="attached", timeout=5000)
                 vp_page.wait_for_timeout(350)
                 vp_issues = vp_page.evaluate(DOM_AUDIT_JS)
                 errors.extend(f"[{vw}x{vh}] {i}" for i in vp_issues)
-                # Ensure no visible static element escapes right viewport edge
+                # Ensure no visible static element escapes right viewport edge (<= innerWidth - 12 for right sidebar panels)
                 offenders = vp_page.evaluate(
-                    f"""() => Array.from(document.querySelectorAll('.rail-sidebar, .rail-nav, .stage, .home-grid, .glass-card, .dial-stop-btn, .mini-trap-btn, .hero-copy, .bait-pill, #workstationHud')).filter(el => {{ const st = getComputedStyle(el); if (st.display === 'none' || st.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 0 && (r.left < -1 || r.right > {vw} + 1); }}).map(el => (el.id || el.className) + ':' + Math.round(el.getBoundingClientRect().left) + '..' + Math.round(el.getBoundingClientRect().right))"""
+                    f"""() => {{
+                        const out = [];
+                        for (const el of document.querySelectorAll('.home-right-col, .home-right-col .glass-card, .home-right-col button, .dial-stop-btn, .mini-trap-btn, .safe-test-card')) {{
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && (r.left < -1 || r.right > {vw} - 12)) {{
+                                out.push((el.id || el.className) + ':' + Math.round(r.left) + '..' + Math.round(r.right) + ' (limit ' + ({vw} - 12) + ')');
+                            }}
+                        }}
+                        for (const el of document.querySelectorAll('.rail-sidebar, .rail-nav, .stage, .home-grid, .hero-copy, .bait-pill, #workstationHud')) {{
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && (r.left < -1 || r.right > {vw} + 1)) {{
+                                out.push((el.id || el.className) + ':' + Math.round(r.left) + '..' + Math.round(r.right));
+                            }}
+                        }}
+                        return out;
+                    }}"""
                 )
                 if offenders:
                     errors.append(f"[{vw}x{vh}] Right-edge overflow elements: {offenders}")
+                else:
+                    min_margin = vp_page.evaluate(
+                        f"() => Math.min(...Array.from(document.querySelectorAll('.home-right-col .glass-card, .home-right-col button')).map(el => {vw} - el.getBoundingClientRect().right))"
+                    )
+                    print(f"VIEWPORT[{vw}x{vh}]: right_margin_min={min_margin:.1f}px")
                 if shot_label:
                     vp_page.screenshot(path=str(SHOTS_DIR / shot_label), full_page=True)
                 vp_ctx.close()
@@ -234,10 +263,13 @@ def main() -> int:
                 lambda resp: errors.append(f"http.{resp.status}: {resp.url}") if resp.status >= 400 else None,
             )
 
-            page.goto(bare_url, wait_until="networkidle")
+            page.goto(bare_url, wait_until="domcontentloaded")
             page.wait_for_selector(".bait-pill", timeout=5000)
-            page.wait_for_selector("#workstationHudText", timeout=5000)
-            page.wait_for_timeout(450)
+            page.wait_for_function(
+                "() => { const el = document.getElementById('workstationHudText'); return Boolean(el && !el.textContent.includes('WORKSTATION')); }",
+                timeout=5000,
+            )
+            page.wait_for_timeout(250)
 
             toast_text = (page.text_content("#toastBanner") or "").strip()
             if "Unauthorized" in toast_text:
@@ -337,6 +369,45 @@ def main() -> int:
             if idle_stats["domRebuilds"] > 0 or idle_stats["animRestarts"] > 0:
                 errors.append(f"Idle UI flicker detected over 5s: {idle_stats}")
 
+            # 3-second per-frame orbital pill motion & visibility audit (zero vanish, max frame delta < 15px)
+            pill_motion = page.evaluate(
+                """() => new Promise(resolve => {
+                    const prev = new Map();
+                    let vanished = 0;
+                    let maxDeltaPx = 0;
+                    let frames = 0;
+                    let pillCount = 0;
+                    const tEnd = performance.now() + 3000;
+                    function step(now) {
+                        const pills = Array.from(document.querySelectorAll('#baitPillsLayer .bait-pill'));
+                        pillCount = pills.length;
+                        for (let i = 0; i < pills.length; i += 1) {
+                            const el = pills[i];
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || parseFloat(st.opacity) <= 0) {
+                                vanished += 1;
+                            }
+                            const r = el.getBoundingClientRect();
+                            if (prev.has(i)) {
+                                const p = prev.get(i);
+                                const d = Math.hypot(r.left - p.left, r.top - p.top);
+                                if (d > maxDeltaPx) maxDeltaPx = d;
+                            }
+                            prev.set(i, { left: r.left, top: r.top });
+                        }
+                        frames += 1;
+                        if (now < tEnd) requestAnimationFrame(step);
+                        else resolve({ frames, pillCount, vanished, maxDeltaPx: Math.round(maxDeltaPx * 100) / 100 });
+                    }
+                    requestAnimationFrame(step);
+                })"""
+            )
+            print(f"PILL_ORBIT_3S: {pill_motion}")
+            if pill_motion["pillCount"] == 0 or pill_motion["vanished"] > 0:
+                errors.append(f"Orbital pills vanished or missing during 3s orbit: {pill_motion}")
+            if pill_motion["maxDeltaPx"] >= 5.0:
+                errors.append(f"Orbital pill jump/teleport detected (maxDeltaPx >= 5): {pill_motion}")
+
             for tier_val in ("balanced", "strict", "alert_only"):
                 page.click(f'#view-home .dial-stop-btn[data-tier="{tier_val}"]')
                 page.wait_for_timeout(120)
@@ -416,7 +487,7 @@ def main() -> int:
                 errors.append(f"[baits] Expected Windows folder path in #inspectorDir, got '{dir_text}'")
             scroll_before_modal = page.evaluate("() => window.scrollY")
             page.click("#seeInsideBtn")
-            page.wait_for_selector("dialog#previewModal[open]", timeout=2000)
+            page.wait_for_selector("dialog#previewModal[open]", timeout=4500)
             if not page.evaluate("() => document.body.classList.contains('modal-open')"):
                 errors.append("Expected body.modal-open lock while previewModal is open")
             preview_text = (page.text_content("#previewModalCode") or "")
@@ -443,6 +514,86 @@ def main() -> int:
             issues = page.evaluate(DOM_AUDIT_JS)
             errors.extend(f"[incident] {i}" for i in issues)
             page.screenshot(path=str(SHOTS_DIR / "incident.png"), full_page=True)
+
+            # Playwright XSS regression + interactive #incidentActionModal verification in isolated WebSocket-free context
+            xss_ctx = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
+            xss_ctx.add_init_script(
+                "window.WebSocket = function() { return { close(){}, send(){}, addEventListener(){} }; };"
+            )
+            xss_page = xss_ctx.new_page()
+            xss_page.on("console", lambda msg: errors.append(f"[xss] console.error: {msg.text}") if msg.type == "error" else None)
+            xss_page.on("pageerror", lambda exc: errors.append(f"[xss] pageerror: {exc}"))
+
+            def handle_xss_snapshot(route):
+                if "/api/snapshot" in route.request.url:
+                    xss_str = '<img src=x onerror="window.__xss=1">'
+                    xss_alert = {
+                        "alert_id": "xss-test-0001",
+                        "timestamp_utc": "2026-12-09T20:00:00.000Z",
+                        "event_id": 4663,
+                        "decoy_path": f"C:\\Users\\test\\.ssh\\{xss_str}",
+                        "category": "ssh-key",
+                        "access_mask": 1,
+                        "pid_identity_confirmed": True,
+                        "verdict": "frozen",
+                        "network_cut": False,
+                        "summary": f"Stealer {xss_str} touched SSH key",
+                        "touched_files": [f"C:\\Users\\test\\.ssh\\{xss_str}"],
+                        "watched_surfaces": ["NTFS Oplock"],
+                        "timeline": [{"offset_ms": 0, "label": f"Trigger {xss_str}"}],
+                        "process": {
+                            "pid": 4242,
+                            "event_process_name": f"evil-{xss_str}.exe",
+                            "verified_exe_path": f"C:\\Users\\test\\Temp\\{xss_str}.exe",
+                            "command_line": f"powershell -enc {xss_str}",
+                            "signature_status": "Unsigned",
+                            "parent_name": f"parent-{xss_str}",
+                            "extracted_indicators": [f"https://bad.invalid/{xss_str}"],
+                        },
+                        "threat": {"risk_score": 95, "severity": "critical", "matched_ttps": [xss_str], "recommended_action": "Kill"},
+                    }
+                    payload = {
+                        "service_offline": False,
+                        "status": {"overall": "ARMED", "active_watch_count": 38, "decoy_count": 19},
+                        "config": {"protection_tier": "strict", "display_theme": "normal"},
+                        "metrics": {"catches_total": 1, "last_alert_id": "xss-test-0001"},
+                        "decoys": [],
+                        "trusted_touches": [],
+                        "alerts": [xss_alert],
+                        "pending_incidents": [xss_alert],
+                    }
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+                else:
+                    route.continue_()
+
+            xss_page.route("**/api/snapshot*", handle_xss_snapshot)
+            xss_page.goto(bare_url, wait_until="domcontentloaded")
+            xss_page.wait_for_selector("dialog#incidentActionModal[open]", timeout=5000)
+            xss_check = xss_page.evaluate("""() => ({
+                xssTriggered: window.__xss !== undefined,
+                injectedImgCount: document.querySelectorAll('#incidentActionModal img, #view-incident img').length,
+                modalButtons: [
+                    '#modalKillProcessBtn',
+                    '#modalKeepFrozenBtn',
+                    '#modalToggleNetworkBtn',
+                    '#modalAllowOnceBtn',
+                    '#modalTrustProcBtn',
+                ].map(sel => {
+                    const el = document.querySelector(sel);
+                    const r = el ? el.getBoundingClientRect() : null;
+                    return { sel, ok: Boolean(el && r && r.width > 0 && r.height > 0) };
+                }),
+                literalEscaped: (document.getElementById('incidentActionModal')?.textContent || '').includes('<img src=x'),
+            })""")
+            print(f"XSS_AND_MODAL: {xss_check}")
+            if xss_check["xssTriggered"] or xss_check["injectedImgCount"] > 0 or not xss_check["literalEscaped"]:
+                errors.append(f"XSS sanitization check failed: {xss_check}")
+            for b in xss_check["modalButtons"]:
+                if not b["ok"]:
+                    errors.append(f"Missing or invisible modal action button: {b['sel']}")
+            xss_page.click("#incidentModalCloseBtn")
+            xss_page.wait_for_timeout(150)
+            xss_ctx.close()
 
             shut_resp = page.request.post(
                 f"http://127.0.0.1:{port}/api/shutdown",

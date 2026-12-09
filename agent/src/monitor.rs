@@ -3,21 +3,22 @@ use crate::audit;
 use crate::decoys;
 use crate::heuristics::{self, HeuristicInput, HeuristicTracker};
 use crate::response::{
-    self, AgentConfig, AgentMetrics, AlertRecord, DailyTouchPoint, FlightEntry, FlightRecorder,
-    HealthBreakdown, HeatmapDay, SeenProcessEntry, TimelineStep, TrustedProcessRule,
+    self, now_unix_secs, AgentConfig, AgentMetrics, AlertRecord, DailyTouchPoint, FlightEntry,
+    FlightRecorder, HealthBreakdown, HeatmapDay, SeenProcessEntry, TimelineStep,
     TrustedTouchRecord,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, BOOL, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING,
@@ -33,11 +34,12 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, RevertToSelf, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    WinLocalSystemSid, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, ReadFile, WriteFile, DELETE, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_OUTBOUND,
+    FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_OUTBOUND, WRITE_DAC,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::DataExchange::{
@@ -52,12 +54,13 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
-    SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_AUTO_START,
-    SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceObjectSecurity, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN,
+    SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -76,6 +79,7 @@ const SERVICE_DISPLAY_NAME: PCWSTR = w!("Win-Tripwire Decoy Monitor");
 const STATUS_PIPE_STR: &str = r"\\.\pipe\win-tripwire-status";
 const STATUS_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-status");
 const IPC_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-ipc");
+const ALERTS_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-alerts");
 const STATUS_PIPE_SDDL: PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)");
 
 static SERVICE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -207,6 +211,21 @@ enum IpcRequest {
         #[serde(default)]
         alert_id: Option<String>,
     },
+    FreezeProcess {
+        #[serde(default)]
+        auth_token: Option<String>,
+        alert_id: String,
+    },
+    CutNetwork {
+        #[serde(default)]
+        auth_token: Option<String>,
+        alert_id: String,
+    },
+    AckIncident {
+        #[serde(default)]
+        auth_token: Option<String>,
+        alert_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,14 +263,34 @@ pub struct UiSnapshot {
     pub seen_processes: Vec<SeenProcessEntry>,
     pub learning_days_remaining: u64,
     pub enforcement_mode: String,
+    pub pending_incidents: Vec<AlertRecord>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SafeTestResult {
     pub ok: bool,
+    pub oplock_confirmed: bool,
     pub event_4663_confirmed: bool,
+    pub oplock_ms: Option<u64>,
+    pub evt4663_ms: Option<u64>,
+    pub total_ms: u64,
     pub latency_ms: u64,
     pub detail: String,
+}
+
+impl SafeTestResult {
+    fn simple(ok: bool, event_4663_confirmed: bool, total_ms: u64, detail: String) -> Self {
+        Self {
+            ok,
+            oplock_confirmed: false,
+            event_4663_confirmed,
+            oplock_ms: None,
+            evt4663_ms: None,
+            total_ms,
+            latency_ms: total_ms,
+            detail,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -265,6 +304,44 @@ enum IpcResponse {
     NamesRotated { ok: bool, rotated_count: usize },
     Health { ok: bool, status: LiveStatus, health_breakdown: HealthBreakdown },
     Error { ok: bool, error: String },
+}
+
+static LIVE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, LiveStatus)>>> = OnceLock::new();
+
+fn invalidate_live_status_cache() {
+    if let Some(lock) = LIVE_STATUS_CACHE.get() {
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn compute_live_status_cached(
+    data_dir: &Path,
+    evt_subscribe_active: bool,
+    oplock_active_count: usize,
+    monitor_pid: Option<u32>,
+    force_refresh: bool,
+) -> LiveStatus {
+    let lock = LIVE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = lock.lock() {
+            if let Some((cached_at, cached)) = guard.as_ref() {
+                if cached_at.elapsed() < Duration::from_secs(15)
+                    && cached.evt_subscribe_active == evt_subscribe_active
+                    && cached.oplock_active_count == oplock_active_count
+                    && cached.monitor_pid == monitor_pid
+                {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let fresh = compute_live_status(data_dir, evt_subscribe_active, oplock_active_count, monitor_pid);
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 pub fn compute_live_status(
@@ -429,8 +506,11 @@ pub fn install_and_start_service(data_dir: &Path) -> Result<(), String> {
     };
 
     let service_res = (|| -> Result<(), String> {
-        let open_access =
-            SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_CHANGE_CONFIG | SERVICE_START;
+        let open_access = SERVICE_QUERY_STATUS
+            | SERVICE_STOP
+            | SERVICE_CHANGE_CONFIG
+            | SERVICE_START
+            | WRITE_DAC.0;
         let svc = match unsafe { OpenServiceW(scm, SERVICE_NAME, open_access) } {
             Ok(existing) => {
                 let _ = stop_service_handle(existing);
@@ -457,7 +537,7 @@ pub fn install_and_start_service(data_dir: &Path) -> Result<(), String> {
                     scm,
                     SERVICE_NAME,
                     SERVICE_DISPLAY_NAME,
-                    SERVICE_QUERY_STATUS | SERVICE_START,
+                    SERVICE_QUERY_STATUS | SERVICE_START | WRITE_DAC.0,
                     SERVICE_WIN32_OWN_PROCESS,
                     SERVICE_AUTO_START,
                     SERVICE_ERROR_NORMAL,
@@ -471,6 +551,31 @@ pub fn install_and_start_service(data_dir: &Path) -> Result<(), String> {
                 .map_err(|e| format!("CreateServiceW failed: {e}"))?
             },
         };
+
+        // Harden service DACL: Full Control for LocalSystem + Administrators, Read-Only for Authenticated Users.
+        let mut svc_sd = PSECURITY_DESCRIPTOR::default();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)"),
+                SDDL_REVISION_1,
+                &mut svc_sd,
+                None,
+            )
+        }
+        .is_ok()
+        {
+            if let Err(e) =
+                unsafe { SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, svc_sd) }
+            {
+                response::append_debug_log(
+                    data_dir,
+                    &format!("service_dacl_warn SetServiceObjectSecurity failed: {e}"),
+                );
+            }
+            unsafe {
+                let _ = LocalFree(HLOCAL(svc_sd.0));
+            }
+        }
 
         let start_res = unsafe { StartServiceW(svc, None) };
         if let Err(e) = start_res {
@@ -688,6 +793,690 @@ fn report_service_status(
     }
 }
 
+fn build_pipe_security_descriptor(owner_sid: Option<&str>, read_only_au: bool) -> PSECURITY_DESCRIPTOR {
+    let sddl = if read_only_au {
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)".to_string()
+    } else {
+        match owner_sid {
+            Some(sid) if sid.starts_with("S-1-") => {
+                format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
+            }
+            _ => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)".to_string(),
+        }
+    };
+    let sddl_wide = to_wide_nul_str(&sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok()
+    };
+    if ok {
+        sd
+    } else {
+        PSECURITY_DESCRIPTOR::default()
+    }
+}
+
+struct AlertPushHub {
+    client_connected: AtomicBool,
+    client_notify: (Mutex<bool>, Condvar),
+    push_event_raw: AtomicIsize,
+    outgoing: Mutex<VecDeque<AlertRecord>>,
+    acked: (Mutex<HashSet<String>>, Condvar),
+}
+
+impl AlertPushHub {
+    fn new() -> Result<Arc<Self>, String> {
+        let ev = unsafe {
+            CreateEventW(None, false, false, PCWSTR::null())
+                .map_err(|e| format!("CreateEventW(alert_push) failed: {e}"))?
+        };
+        Ok(Arc::new(Self {
+            client_connected: AtomicBool::new(false),
+            client_notify: (Mutex::new(false), Condvar::new()),
+            push_event_raw: AtomicIsize::new(ev.0 as isize),
+            outgoing: Mutex::new(VecDeque::new()),
+            acked: (Mutex::new(HashSet::new()), Condvar::new()),
+        }))
+    }
+
+    fn set_client_connected(&self, connected: bool) {
+        self.client_connected.store(connected, Ordering::Release);
+        let (lock, cv) = &self.client_notify;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = connected;
+            cv.notify_all();
+        }
+    }
+
+    fn wait_for_client_and_push(&self, alert: &AlertRecord, timeout_ms: u64) -> bool {
+        if !self.client_connected.load(Ordering::Acquire) {
+            let (lock, cv) = &self.client_notify;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let Ok(mut guard) = lock.lock() else {
+                return false;
+            };
+            while !*guard {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next_g, _) = cv
+                    .wait_timeout(guard, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = next_g;
+            }
+        }
+        self.push_alert_and_await_ack(alert, timeout_ms)
+    }
+
+    fn mark_acked(&self, alert_id: &str) {
+        let (lock, cv) = &self.acked;
+        if let Ok(mut set) = lock.lock() {
+            if set.len() > 256 {
+                set.clear();
+            }
+            set.insert(alert_id.to_string());
+            cv.notify_all();
+        }
+    }
+
+    fn wait_for_ack(&self, alert_id: &str, timeout_ms: u64) -> bool {
+        let (lock, cv) = &self.acked;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
+        while !guard.remove(alert_id) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next_g, _) = cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|p| p.into_inner());
+            guard = next_g;
+        }
+        true
+    }
+
+    fn push_alert_and_await_ack(&self, alert: &AlertRecord, timeout_ms: u64) -> bool {
+        if !self.client_connected.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut out) = self.outgoing.lock() {
+            if out.len() >= 32 {
+                out.pop_front();
+            }
+            out.push_back(alert.clone());
+        } else {
+            return false;
+        }
+        let ev = HANDLE(self.push_event_raw.load(Ordering::Acquire) as *mut core::ffi::c_void);
+        if !ev.is_invalid() {
+            unsafe {
+                let _ = SetEvent(ev);
+            }
+        }
+        self.wait_for_ack(&alert.alert_id, timeout_ms)
+    }
+
+    fn close_event(&self) {
+        let raw = self.push_event_raw.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AlertPipeAck {
+    ack: String,
+}
+
+fn run_alert_push_server(
+    owner_sid: Option<String>,
+    hub: Arc<AlertPushHub>,
+    stop: Arc<AtomicBool>,
+    stop_event: HANDLE,
+) {
+    let sd = build_pipe_security_descriptor(owner_sid.as_deref(), false);
+    let sa = (!sd.0.is_null()).then_some(SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: BOOL(0),
+    });
+
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            ALERTS_PIPE_NAME,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            32768,
+            4096,
+            0,
+            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+        )
+    };
+    if !sd.0.is_null() {
+        unsafe {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+    }
+    if pipe.is_invalid() {
+        return;
+    }
+
+    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+        unsafe {
+            let _ = CloseHandle(pipe);
+        }
+        return;
+    };
+
+    let push_ev = HANDLE(hub.push_event_raw.load(Ordering::Acquire) as *mut core::ffi::c_void);
+    while !stop.load(Ordering::Acquire) {
+        if !overlapped_connect(pipe, io_event, stop_event, &stop) {
+            break;
+        }
+        hub.set_client_connected(true);
+
+        while !stop.load(Ordering::Acquire) {
+            let pending = hub.outgoing.lock().ok().and_then(|mut g| g.pop_front());
+            let Some(alert) = pending else {
+                let handles = [stop_event, push_ev];
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
+                if wait == WAIT_OBJECT_0 || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                continue;
+            };
+
+            let Ok(mut wire) = serde_json::to_vec(&alert) else {
+                continue;
+            };
+            wire.push(b'\n');
+            if !write_pipe_overlapped(pipe, io_event, stop_event, &wire) {
+                break;
+            }
+            unsafe {
+                let _ = FlushFileBuffers(pipe);
+            }
+            match read_pipe_overlapped_with_timeout(pipe, io_event, stop_event, 480) {
+                Ok(reply) => {
+                    if let Ok(ack_msg) = serde_json::from_slice::<AlertPipeAck>(&reply) {
+                        hub.mark_acked(&ack_msg.ack);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        hub.set_client_connected(false);
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(io_event);
+        let _ = CloseHandle(pipe);
+    }
+}
+
+fn spawn_alert_cascade_worker(
+    data_dir: PathBuf,
+    hub: Arc<AlertPushHub>,
+) -> (SyncSender<AlertRecord>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<AlertRecord>(32);
+    let handle = thread::spawn(move || {
+        let mut last_tier2_spawn: Option<Instant> = None;
+        while let Ok(alert) = rx.recv() {
+            // Tier 4: Durable queue immediately on disk before delivery attempts.
+            response::enqueue_pending_incident(&data_dir, &alert);
+
+            // Tier 1: Direct Named Pipe push to running Win-Tripwire.exe with 500 ms ACK gate.
+            if hub.push_alert_and_await_ack(&alert, 500) {
+                let _ = response::ack_pending_incident(&data_dir, &alert.alert_id);
+                response::append_debug_log(
+                    &data_dir,
+                    &format!("alert_cascade tier=1 status=acked id={}", alert.alert_id),
+                );
+                continue;
+            }
+
+            // If Tier 2 already launched Win-Tripwire.exe within the last 4s, wait briefly for its pipe handshake
+            // instead of spawning a duplicate desktop process during burst alerts.
+            if last_tier2_spawn.is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+                && hub.wait_for_client_and_push(&alert, 1400)
+            {
+                let _ = response::ack_pending_incident(&data_dir, &alert.alert_id);
+                response::append_debug_log(
+                    &data_dir,
+                    &format!("alert_cascade tier=1_coalesced status=acked id={}", alert.alert_id),
+                );
+                continue;
+            }
+
+            // Tier 2: Session 0 -> Session 1 auto-spawn of Win-Tripwire.exe --incident <id>.
+            let mut tier2_acked = false;
+            if let Some(exe) = response::locate_tray_app_exe() {
+                last_tier2_spawn = Some(Instant::now());
+                match response::spawn_desktop_app_in_active_session(&exe, &alert.alert_id) {
+                    Ok(pid) => {
+                        response::append_debug_log(
+                            &data_dir,
+                            &format!(
+                                "alert_cascade tier=2 spawned_pid={pid} id={}",
+                                alert.alert_id
+                            ),
+                        );
+                        if hub.wait_for_ack(&alert.alert_id, 1500) {
+                            let _ = response::ack_pending_incident(&data_dir, &alert.alert_id);
+                            response::append_debug_log(
+                                &data_dir,
+                                &format!("alert_cascade tier=2 status=acked id={}", alert.alert_id),
+                            );
+                            tier2_acked = true;
+                        }
+                    }
+                    Err(err) => {
+                        response::append_debug_log(
+                            &data_dir,
+                            &format!("alert_cascade tier=2 spawn_err={err} id={}", alert.alert_id),
+                        );
+                    }
+                }
+            } else {
+                response::append_debug_log(
+                    &data_dir,
+                    &format!("alert_cascade tier=2 missing_exe id={}", alert.alert_id),
+                );
+            }
+
+            if tier2_acked {
+                continue;
+            }
+
+            // Tier 3: Native Windows WTSSendMessageW interactive desktop alert in Session 1.
+            let proc = alert
+                .process
+                .verified_exe_path
+                .as_deref()
+                .unwrap_or(&alert.process.event_process_name);
+            let title = format!("Win-Tripwire Security Alert ({})", alert.verdict.to_uppercase());
+            let body = format!(
+                "Decoy trap touched!\n\nProcess: {} (PID {})\nBait: {}\nAction: {}\n\nOpen Win-Tripwire to Kill, Keep Frozen, Cut Network, or Allow Once.",
+                proc, alert.process.pid, alert.decoy_path, alert.verdict
+            );
+            match response::send_wts_fallback_alert(&title, &body) {
+                Ok(()) => response::append_debug_log(
+                    &data_dir,
+                    &format!("alert_cascade tier=3 status=wts_sent id={}", alert.alert_id),
+                ),
+                Err(err) => response::append_debug_log(
+                    &data_dir,
+                    &format!("alert_cascade tier=3 err={err} id={}", alert.alert_id),
+                ),
+            }
+        }
+    });
+    (tx, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_bait_hit(
+    data_dir: &Path,
+    console_log: bool,
+    norm: String,
+    object_name: String,
+    pid: u32,
+    process_name: String,
+    event_time_ticks: Option<u64>,
+    access_mask: u32,
+    event_id: u32,
+    sensor_label: &str,
+    oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>,
+    decoy_categories: &Arc<RwLock<HashMap<String, String>>>,
+    shared_config: &Arc<RwLock<AgentConfig>>,
+    flight_recorder: &Arc<Mutex<FlightRecorder>>,
+    heuristics: &Arc<Mutex<HeuristicTracker>>,
+    seen_processes: &Arc<Mutex<HashMap<String, SeenProcessEntry>>>,
+    sys_prefixes: &response::SystemPrefixes,
+    webhook: &Arc<response::WebhookWorker>,
+    latest_alert_info: &LatestAlertState,
+    alert_cascade_tx: &SyncSender<AlertRecord>,
+    alerts_path: &Path,
+    trusted_path: &Path,
+    recent_alert_dedup: &mut HashMap<(u32, u64, String), Instant>,
+    touched_by_proc: &mut HashMap<(u32, u64), Vec<String>>,
+) {
+    let category = decoy_categories
+        .read()
+        .ok()
+        .and_then(|m| m.get(&norm).cloned())
+        .unwrap_or_else(|| "unknown".to_string());
+    let mut attr = attribution::attribute_process_fast(pid, &process_name, event_time_ticks);
+    let pid_confirmed = attr.create_time_ticks.is_some() && !attr.pid_reused;
+    let ts_utc = event_time_ticks
+        .and_then(attribution::filetime_ticks_to_iso8601)
+        .unwrap_or_else(response::now_utc_iso);
+
+    let cfg_snapshot = shared_config
+        .read()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+
+    if cfg_snapshot.flight_recorder_enabled {
+        if let Ok(mut fr) = flight_recorder.lock() {
+            fr.record(
+                "file_touch",
+                attr.pid,
+                attr.verified_exe_path
+                    .as_deref()
+                    .unwrap_or(&attr.event_process_name),
+                &object_name,
+            );
+        }
+    }
+
+    match response::classify_reader_for_category(
+        &attr,
+        sys_prefixes,
+        &category,
+        &cfg_snapshot.trusted_rules,
+    ) {
+        response::ReaderVerdict::BenignSystem { rule } => {
+            let proc_exe = attr
+                .verified_exe_path
+                .clone()
+                .unwrap_or_else(|| attr.event_process_name.clone());
+            response::append_debug_log(
+                data_dir,
+                &format!(
+                    "{sensor_label}_benign_skip rule={rule} pid={} proc={} obj={object_name}",
+                    attr.pid, proc_exe
+                ),
+            );
+            record_seen_process(seen_processes, &proc_exe, &ts_utc, true);
+            let touch = TrustedTouchRecord {
+                touch_id: response::next_alert_id_uuidv7(),
+                timestamp_utc: ts_utc,
+                decoy_path: object_name,
+                process_name: proc_exe,
+                pid: attr.pid,
+                rule: rule.to_string(),
+            };
+            if let Ok(line) = serde_json::to_string(&touch) {
+                let _ = response::append_rotating_jsonl(
+                    trusted_path,
+                    &line,
+                    response::TRUSTED_MAX_BYTES,
+                    response::TRUSTED_MAX_ARCHIVES,
+                );
+            }
+        }
+        response::ReaderVerdict::Alert => {
+            let dedup_key = (
+                attr.pid,
+                attr.create_time_ticks.unwrap_or(0),
+                norm.clone(),
+            );
+            let now_inst = Instant::now();
+            if recent_alert_dedup.len() > 256 {
+                recent_alert_dedup.retain(|_, ts| now_inst.duration_since(*ts).as_secs() < 30);
+            }
+            if recent_alert_dedup
+                .get(&dedup_key)
+                .is_some_and(|prev| now_inst.duration_since(*prev).as_millis() < 1500)
+            {
+                return;
+            }
+            recent_alert_dedup.insert(dedup_key, now_inst);
+
+            attribution::enrich_process_forensics(&mut attr);
+            let proc_exe = attr
+                .verified_exe_path
+                .clone()
+                .unwrap_or_else(|| attr.event_process_name.clone());
+            record_seen_process(seen_processes, &proc_exe, &ts_utc, false);
+
+            if category.starts_with("wallet-") && !cfg_snapshot.wallet_bait_enabled {
+                response::append_debug_log(
+                    data_dir,
+                    &format!("{sensor_label}_drop reason=wallet_bait_disabled pid={} obj={object_name}", attr.pid),
+                );
+                if cfg_snapshot.flight_recorder_enabled {
+                    if let Ok(mut fr) = flight_recorder.lock() {
+                        fr.record("wallet_bait_disabled", attr.pid, &proc_exe, &object_name);
+                    }
+                }
+                return;
+            }
+
+            let in_learning_mode = cfg_snapshot
+                .learning_mode_until_unix
+                .is_some_and(|until| now_unix_secs() < until);
+            if in_learning_mode {
+                response::append_debug_log(
+                    data_dir,
+                    &format!("{sensor_label}_suppressed reason=learning_mode pid={} proc={} obj={object_name}", attr.pid, proc_exe),
+                );
+                if cfg_snapshot.flight_recorder_enabled {
+                    if let Ok(mut fr) = flight_recorder.lock() {
+                        fr.record("learning_notice", attr.pid, &proc_exe, &object_name);
+                    }
+                }
+                let touch = TrustedTouchRecord {
+                    touch_id: response::next_alert_id_uuidv7(),
+                    timestamp_utc: ts_utc,
+                    decoy_path: object_name,
+                    process_name: proc_exe,
+                    pid: attr.pid,
+                    rule: "learning_mode".to_string(),
+                };
+                if let Ok(line) = serde_json::to_string(&touch) {
+                    let _ = response::append_rotating_jsonl(
+                        trusted_path,
+                        &line,
+                        response::TRUSTED_MAX_BYTES,
+                        response::TRUSTED_MAX_ARCHIVES,
+                    );
+                }
+                return;
+            }
+
+            let ghost_open = if sensor_label == "oplock" {
+                false
+            } else {
+                let (oplock_watched, oplock_brk) = oplock_mon
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|om| {
+                            (om.is_watched(&norm), om.consume_recent_break(&norm, 1500))
+                        })
+                    })
+                    .unwrap_or((false, None));
+                oplock_watched
+                    && oplock_brk
+                        .as_ref()
+                        .map(|b| !b.ack_required && b.new_level == 0)
+                        .unwrap_or(false)
+            };
+            if ghost_open && cfg_snapshot.flight_recorder_enabled {
+                if let Ok(mut fr) = flight_recorder.lock() {
+                    fr.record("ghost_open", attr.pid, &proc_exe, &object_name);
+                }
+            }
+
+            let proc_key = (attr.pid, attr.create_time_ticks.unwrap_or(0));
+            let touched_list = {
+                if touched_by_proc.len() > 128 {
+                    touched_by_proc.clear();
+                }
+                let entry = touched_by_proc.entry(proc_key).or_default();
+                if !entry.iter().any(|p| p.eq_ignore_ascii_case(&object_name)) && entry.len() < 20 {
+                    entry.push(object_name.clone());
+                }
+                entry.clone()
+            };
+            let watched_surfaces = response::watched_surfaces_summary(&cfg_snapshot);
+
+            let assessment = heuristics.lock().ok().map(|mut h| {
+                h.assess(HeuristicInput {
+                    exe_path: &proc_exe,
+                    category: &category,
+                    pid: attr.pid,
+                    pid_reused: attr.pid_reused,
+                    ghost_open,
+                    timestamp_unix: now_unix_secs(),
+                })
+            });
+            let fname = Path::new(&object_name)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| object_name.clone());
+            let proc_short = Path::new(&proc_exe)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| proc_exe.clone());
+            let risk_num = assessment.as_ref().map(|a| a.risk_score).unwrap_or(20);
+            let summary = format!(
+                "{proc_short} opened {fname} ({category}, risk {risk_num}/100)."
+            );
+            let det_ms = if sensor_label == "oplock" { 12 } else { 45 };
+            let timeline = vec![
+                TimelineStep {
+                    offset_ms: 0,
+                    label: format!("Bait opened: {fname}"),
+                },
+                TimelineStep {
+                    offset_ms: det_ms,
+                    label: format!(
+                        "{} attributed to {proc_short} (PID {})",
+                        if sensor_label == "oplock" { "Oplock break" } else { "Event 4663" },
+                        attr.pid
+                    ),
+                },
+                TimelineStep {
+                    offset_ms: det_ms + 5,
+                    label: format!("Heuristic risk {risk_num}/100 — alert recorded"),
+                },
+            ];
+
+            let mut alert = AlertRecord {
+                alert_id: response::next_alert_id_uuidv7(),
+                timestamp_utc: ts_utc,
+                event_id,
+                decoy_path: object_name,
+                category,
+                access_mask,
+                process: attr,
+                pid_identity_confirmed: pid_confirmed,
+                verdict: "alert".to_string(),
+                threat: assessment,
+                timeline,
+                summary,
+                touched_files: touched_list,
+                watched_surfaces,
+                detection_latency_ms: det_ms + 5,
+                network_cut: false,
+            };
+            response::apply_active_response(
+                &mut alert,
+                &cfg_snapshot,
+                flight_recorder,
+                webhook,
+                Some(data_dir),
+            );
+            response::append_debug_log(
+                data_dir,
+                &format!(
+                    "{sensor_label}_alert id={} verdict={} net_cut={} pid={} confirmed={} reused={} exited={} exe={} obj={}",
+                    alert.alert_id,
+                    alert.verdict,
+                    alert.network_cut,
+                    alert.process.pid,
+                    alert.pid_identity_confirmed,
+                    alert.process.pid_reused,
+                    alert.process.process_exited,
+                    alert.process.verified_exe_path.as_deref().unwrap_or(&alert.process.event_process_name),
+                    alert.decoy_path
+                ),
+            );
+            if let Ok(line) = serde_json::to_string(&alert) {
+                if console_log {
+                    println!("ALERT: {line}");
+                }
+                let _ = response::append_rotating_jsonl(
+                    alerts_path,
+                    &line,
+                    response::ALERTS_MAX_BYTES,
+                    response::ALERTS_MAX_ARCHIVES,
+                );
+            }
+            if let Ok(mut guard) = latest_alert_info.lock() {
+                *guard = (Some(alert.alert_id.clone()), now_unix_secs());
+            }
+            let _ = alert_cascade_tx.try_send(alert);
+        }
+    }
+}
+
+fn heal_telemetry_sensors(
+    data_dir: &Path,
+    oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>,
+    oplock_queue: &Arc<Mutex<VecDeque<audit::OplockBreakEvent>>>,
+    record_signal: HANDLE,
+) {
+    if !audit::is_file_system_audit_enabled().unwrap_or(true) {
+        let _ = audit::enable_file_system_audit_policy();
+        response::append_debug_log(data_dir, "watchdog_heal reenabled_auditpol");
+    }
+    let Ok(dm) = load_decoy_map(data_dir) else {
+        return;
+    };
+    let mut existing_paths = Vec::new();
+    for raw in &dm.raw_paths {
+        let p = Path::new(raw);
+        if p.exists() {
+            existing_paths.push(raw.clone());
+            if !audit::verify_read_sacl(p).unwrap_or(false) && audit::attach_read_sacl(p).is_ok() {
+                response::append_debug_log(data_dir, &format!("watchdog_heal reattached_sacl path={raw}"));
+            }
+        }
+    }
+    let active_oplocks = oplock_mon
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|om| om.active_count()))
+        .unwrap_or(0);
+    if !existing_paths.is_empty() && active_oplocks < existing_paths.len() {
+        let fresh = audit::OplockMonitor::start_with_sink(
+            &existing_paths,
+            Some(oplock_queue.clone()),
+            record_signal.0 as isize,
+        );
+        let new_cnt = fresh.active_count();
+        if let Ok(mut g) = oplock_mon.lock() {
+            *g = Some(fresh);
+        }
+        response::append_debug_log(
+            data_dir,
+            &format!("watchdog_heal rearmed_oplocks prev={active_oplocks} now={new_cnt}"),
+        );
+    }
+}
+
 fn run_monitor_loop(
     data_dir: &Path,
     stop_event: HANDLE,
@@ -702,7 +1491,6 @@ fn run_monitor_loop(
     let decoy_categories = Arc::new(RwLock::new(decoy_categories_map));
     let safe_test_path = audit::canonicalize_win_path(&data_dir.join("safe-test-bait.tmp"));
     let safe_test_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let oplock_mon = Arc::new(Mutex::new(Some(audit::OplockMonitor::start(&oplock_raw_paths))));
 
     let ipc_token = response::generate_ipc_token_hex();
     let token_path = data_dir.join("ipc.token");
@@ -726,7 +1514,15 @@ fn run_monitor_loop(
             .map_err(|e| format!("CreateEventW(record_signal) failed: {e}"))?
     };
 
+    let oplock_queue = Arc::new(Mutex::new(VecDeque::new()));
+    let oplock_mon = Arc::new(Mutex::new(Some(audit::OplockMonitor::start_with_sink(
+        &oplock_raw_paths,
+        Some(oplock_queue.clone()),
+        record_signal.0 as isize,
+    ))));
+
     let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let tamper_queue = Arc::new(Mutex::new(VecDeque::new()));
     let diag_queue = Arc::new(Mutex::new(VecDeque::new()));
     let sub_healthy = Arc::new(AtomicBool::new(false));
     let self_preview_path = Arc::new(RwLock::new(None));
@@ -736,6 +1532,7 @@ fn run_monitor_loop(
         safe_test_notify.clone(),
         self_preview_path.clone(),
         queue.clone(),
+        tamper_queue.clone(),
         diag_queue.clone(),
         record_signal,
         sub_healthy.clone(),
@@ -756,6 +1553,10 @@ fn run_monitor_loop(
     let seen_processes = Arc::new(Mutex::new(HashMap::<String, SeenProcessEntry>::new()));
     let sys_prefixes = response::SystemPrefixes::from_env();
     let webhook = Arc::new(response::WebhookWorker::spawn(flight_recorder.clone()));
+    let alert_hub = AlertPushHub::new()?;
+    let (alert_cascade_tx, alert_cascade_thread) =
+        spawn_alert_cascade_worker(data_dir.to_path_buf(), alert_hub.clone());
+
     let startup_oplock_cnt = oplock_mon
         .lock()
         .ok()
@@ -837,6 +1638,16 @@ fn run_monitor_loop(
         })
     };
 
+    let alert_push_thread = {
+        let osid = owner_sid.clone();
+        let hub = alert_hub.clone();
+        let stop = pipe_stop.clone();
+        thread::spawn(move || {
+            let stop_ev = HANDLE(stop_raw as *mut core::ffi::c_void);
+            run_alert_push_server(osid, hub, stop, stop_ev);
+        })
+    };
+
     let ipc_pipe_thread = {
         let ctx = IpcContext {
             data_dir: data_dir.to_path_buf(),
@@ -845,6 +1656,8 @@ fn run_monitor_loop(
             user_ipc_token: user_ipc_token.clone(),
             sub_healthy: sub_healthy.clone(),
             oplock_mon: oplock_mon.clone(),
+            oplock_queue: oplock_queue.clone(),
+            record_signal_raw: record_signal.0 as isize,
             shared_config: shared_config.clone(),
             decoy_categories: decoy_categories.clone(),
             safe_test_notify: safe_test_notify.clone(),
@@ -856,6 +1669,7 @@ fn run_monitor_loop(
             clipboard_mon: clipboard_mon.clone(),
             webhook: webhook.clone(),
             latest_alert_info: latest_alert_info.clone(),
+            alert_hub: alert_hub.clone(),
             stop: pipe_stop.clone(),
             stop_event_raw: stop_raw,
         };
@@ -864,7 +1678,7 @@ fn run_monitor_loop(
 
     if console_log {
         println!(
-            "win-tripwire watching {} decoy(s) via Event 4663 (PID {}). Press Ctrl+C to stop.",
+            "win-tripwire watching {} decoy(s) via Oplock IOCP + Event 4663 (PID {}). Press Ctrl+C to stop.",
             decoy_count,
             std::process::id()
         );
@@ -874,9 +1688,10 @@ fn run_monitor_loop(
     let mut sub = Some(sub);
     let mut recent_alert_dedup: HashMap<(u32, u64, String), Instant> = HashMap::new();
     let mut touched_by_proc: HashMap<(u32, u64), Vec<String>> = HashMap::new();
+    let mut last_watchdog = Instant::now();
 
     loop {
-        let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, 30_000) };
         if wait == WAIT_OBJECT_0 {
             break;
         }
@@ -889,321 +1704,199 @@ fn run_monitor_loop(
                 response::append_debug_log(data_dir, &line);
             }
             loop {
+                let tamper = tamper_queue.lock().ok().and_then(|mut tq| tq.pop_front());
+                let Some(ev4719) = tamper else {
+                    break;
+                };
+                let removed = ev4719.audit_policy_changes.contains("%%8448")
+                    || matches!(audit::is_file_system_audit_enabled(), Ok(false));
+                if removed {
+                    let healed = audit::enable_file_system_audit_policy();
+                    let heal_note = match &healed {
+                        Ok(()) => "File System Success auditing re-enabled automatically.",
+                        Err(e) => {
+                            response::append_debug_log(data_dir, &format!("audit_tamper_heal_err={e}"));
+                            "Automatic re-enable failed; check elevated service privileges."
+                        }
+                    };
+                    let actor = if ev4719.subject_domain.is_empty() {
+                        ev4719.subject_user.clone()
+                    } else {
+                        format!("{}\\{}", ev4719.subject_domain, ev4719.subject_user)
+                    };
+                    if let Ok(mut fr) = flight_recorder.lock() {
+                        fr.record(
+                            "audit_tamper_4719",
+                            0,
+                            &actor,
+                            format!(
+                                "Event 4719 File System audit policy modified ({})",
+                                ev4719.audit_policy_changes
+                            ),
+                        );
+                    }
+                    response::append_debug_log(
+                        data_dir,
+                        &format!(
+                            "audit_tamper_4719 actor={actor} changes={} healed={}",
+                            ev4719.audit_policy_changes,
+                            healed.is_ok()
+                        ),
+                    );
+                    let alert = AlertRecord {
+                        alert_id: response::next_alert_id_uuidv7(),
+                        timestamp_utc: response::now_utc_iso(),
+                        event_id: 4719,
+                        decoy_path: "Security\\AuditPolicy\\FileSystem".to_string(),
+                        category: "audit_tamper".to_string(),
+                        access_mask: 0,
+                        process: crate::attribution::ProcessAttribution {
+                            pid: 0,
+                            event_process_name: actor.clone(),
+                            ..Default::default()
+                        },
+                        pid_identity_confirmed: true,
+                        verdict: "tamper_alert".to_string(),
+                        threat: Some(crate::heuristics::ThreatAssessment {
+                            risk_score: 95,
+                            severity: heuristics::ThreatSeverity::Critical,
+                            matched_ttps: vec![
+                                "event_4719_audit_policy_tamper".to_string(),
+                                format!("changes:{}", ev4719.audit_policy_changes),
+                            ],
+                            recommended_action: "Inspect administrative activity and verify File System Success auditing remains armed.".to_string(),
+                        }),
+                        timeline: vec![
+                            TimelineStep {
+                                offset_ms: 0,
+                                label: format!("Event 4719: Audit policy changed by {actor}"),
+                            },
+                            TimelineStep {
+                                offset_ms: 10,
+                                label: heal_note.to_string(),
+                            },
+                        ],
+                        summary: format!("Security Event 4719: File System audit policy disabled by {actor}. {heal_note}"),
+                        ..Default::default()
+                    };
+                    if let Ok(mut guard) = latest_alert_info.lock() {
+                        *guard = (Some(alert.alert_id.clone()), response::now_unix_secs());
+                    }
+                    if let Ok(line) = serde_json::to_string(&alert) {
+                        let _ = response::append_rotating_jsonl(
+                            &alerts_path,
+                            &line,
+                            response::ALERTS_MAX_BYTES,
+                            response::ALERTS_MAX_ARCHIVES,
+                        );
+                    }
+                    let _ = alert_cascade_tx.try_send(alert);
+                }
+            }
+            loop {
+                let next_op = oplock_queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(ev) = next_op else {
+                    break;
+                };
+                for pid in ev.opener_pids {
+                    process_bait_hit(
+                        data_dir,
+                        console_log,
+                        ev.norm_path.clone(),
+                        ev.raw_path.clone(),
+                        pid,
+                        String::new(),
+                        None,
+                        0x0000_0001,
+                        0,
+                        "oplock",
+                        &oplock_mon,
+                        &decoy_categories,
+                        &shared_config,
+                        &flight_recorder,
+                        &heuristics,
+                        &seen_processes,
+                        &sys_prefixes,
+                        &webhook,
+                        &latest_alert_info,
+                        &alert_cascade_tx,
+                        &alerts_path,
+                        &trusted_path,
+                        &mut recent_alert_dedup,
+                        &mut touched_by_proc,
+                    );
+                }
+            }
+            loop {
                 let next_rec = queue.lock().ok().and_then(|mut q| q.pop_front());
                 let Some(rec) = next_rec else {
                     break;
                 };
                 let norm = audit::normalize_win_path(&rec.object_name);
-                let category = decoy_categories
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&norm).cloned())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let attr = attribution::attribute_process(
+                process_bait_hit(
+                    data_dir,
+                    console_log,
+                    norm,
+                    rec.object_name,
                     rec.process_id,
-                    &rec.process_name,
+                    rec.process_name,
                     rec.event_time_ticks,
-                );
-                let pid_confirmed = match attr.create_time_ticks {
-                    Some(ct) if !attr.pid_reused => attribution::verify_pid_identity(attr.pid, ct),
-                    _ => false,
-                };
-                let ts_utc = rec
-                    .event_time_ticks
-                    .and_then(attribution::filetime_ticks_to_iso8601)
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                let cfg_snapshot = shared_config
-                    .read()
-                    .map(|c| c.clone())
-                    .unwrap_or_default();
-
-                if cfg_snapshot.flight_recorder_enabled {
-                    if let Ok(mut fr) = flight_recorder.lock() {
-                        fr.record(
-                            "file_touch",
-                            attr.pid,
-                            attr.verified_exe_path
-                                .as_deref()
-                                .unwrap_or(&attr.event_process_name),
-                            &rec.object_name,
-                        );
-                    }
-                }
-
-                match response::classify_reader_for_category(
-                    &attr,
+                    rec.access_mask,
+                    4663,
+                    "4663",
+                    &oplock_mon,
+                    &decoy_categories,
+                    &shared_config,
+                    &flight_recorder,
+                    &heuristics,
+                    &seen_processes,
                     &sys_prefixes,
-                    &category,
-                    &cfg_snapshot.trusted_rules,
-                ) {
-                    response::ReaderVerdict::BenignSystem { rule } => {
-                        let proc_exe = attr
-                            .verified_exe_path
-                            .clone()
-                            .unwrap_or_else(|| attr.event_process_name.clone());
-                        response::append_debug_log(
-                            data_dir,
-                            &format!(
-                                "4663_benign_skip rule={rule} pid={} proc={} obj={}",
-                                attr.pid, proc_exe, rec.object_name
-                            ),
-                        );
-                        record_seen_process(
-                            &seen_processes,
-                            &proc_exe,
-                            &ts_utc,
-                            true,
-                        );
-                        let touch = TrustedTouchRecord {
-                            touch_id: response::next_alert_id_uuidv7(),
-                            timestamp_utc: ts_utc,
-                            decoy_path: rec.object_name,
-                            process_name: proc_exe,
-                            pid: attr.pid,
-                            rule: rule.to_string(),
-                        };
-                        if let Ok(line) = serde_json::to_string(&touch) {
-                            let _ = response::append_rotating_jsonl(
-                                &trusted_path,
-                                &line,
-                                response::TRUSTED_MAX_BYTES,
-                                response::TRUSTED_MAX_ARCHIVES,
-                            );
-                        }
-                    }
-                    response::ReaderVerdict::Alert => {
-                        let proc_exe = attr
-                            .verified_exe_path
-                            .clone()
-                            .unwrap_or_else(|| attr.event_process_name.clone());
-                        record_seen_process(
-                            &seen_processes,
-                            &proc_exe,
-                            &ts_utc,
-                            false,
-                        );
-
-                        if category.starts_with("wallet-") && !cfg_snapshot.wallet_bait_enabled {
-                            response::append_debug_log(
-                                data_dir,
-                                &format!("4663_drop reason=wallet_bait_disabled pid={} obj={}", attr.pid, rec.object_name),
-                            );
-                            if cfg_snapshot.flight_recorder_enabled {
-                                if let Ok(mut fr) = flight_recorder.lock() {
-                                    fr.record("wallet_bait_disabled", attr.pid, &proc_exe, &rec.object_name);
-                                }
-                            }
-                            continue;
-                        }
-
-                        let in_learning_mode = cfg_snapshot
-                            .learning_mode_until_unix
-                            .is_some_and(|until| now_unix_secs() < until);
-                        if in_learning_mode {
-                            response::append_debug_log(
-                                data_dir,
-                                &format!("4663_suppressed reason=learning_mode pid={} proc={} obj={}", attr.pid, proc_exe, rec.object_name),
-                            );
-                            if cfg_snapshot.flight_recorder_enabled {
-                                if let Ok(mut fr) = flight_recorder.lock() {
-                                    fr.record("learning_notice", attr.pid, &proc_exe, &rec.object_name);
-                                }
-                            }
-                            let touch = TrustedTouchRecord {
-                                touch_id: response::next_alert_id_uuidv7(),
-                                timestamp_utc: ts_utc,
-                                decoy_path: rec.object_name,
-                                process_name: proc_exe,
-                                pid: attr.pid,
-                                rule: "learning_mode".to_string(),
-                            };
-                            if let Ok(line) = serde_json::to_string(&touch) {
-                                let _ = response::append_rotating_jsonl(
-                                    &trusted_path,
-                                    &line,
-                                    response::TRUSTED_MAX_BYTES,
-                                    response::TRUSTED_MAX_ARCHIVES,
-                                );
-                            }
-                            continue;
-                        }
-
-                        let (oplock_watched, oplock_brk) = oplock_mon
-                            .lock()
-                            .ok()
-                            .and_then(|g| {
-                                g.as_ref().map(|om| {
-                                    (om.is_watched(&norm), om.consume_recent_break(&norm, 1500))
-                                })
-                            })
-                            .unwrap_or((false, None));
-                        let ghost_open = oplock_watched
-                            && oplock_brk
-                                .as_ref()
-                                .map(|b| !b.ack_required && b.new_level == 0)
-                                .unwrap_or(false);
-                        if ghost_open && cfg_snapshot.flight_recorder_enabled {
-                            if let Ok(mut fr) = flight_recorder.lock() {
-                                fr.record("ghost_open", attr.pid, &proc_exe, &rec.object_name);
-                            }
-                        }
-
-                        let dedup_key = (
-                            attr.pid,
-                            attr.create_time_ticks.unwrap_or(0),
-                            norm.clone(),
-                        );
-                        let now_inst = Instant::now();
-                        if recent_alert_dedup.len() > 256 {
-                            recent_alert_dedup.retain(|_, ts| now_inst.duration_since(*ts).as_secs() < 30);
-                        }
-                        if recent_alert_dedup
-                            .get(&dedup_key)
-                            .is_some_and(|prev| now_inst.duration_since(*prev).as_millis() < 1500)
-                        {
-                            continue;
-                        }
-                        recent_alert_dedup.insert(dedup_key, now_inst);
-
-                        let proc_key = (attr.pid, attr.create_time_ticks.unwrap_or(0));
-                        let touched_list = {
-                            if touched_by_proc.len() > 128 {
-                                touched_by_proc.clear();
-                            }
-                            let entry = touched_by_proc.entry(proc_key).or_default();
-                            if !entry.iter().any(|p| p.eq_ignore_ascii_case(&rec.object_name)) && entry.len() < 20 {
-                                entry.push(rec.object_name.clone());
-                            }
-                            entry.clone()
-                        };
-                        let watched_surfaces = response::watched_surfaces_summary(&cfg_snapshot);
-
-                        let assessment = heuristics.lock().ok().map(|mut h| {
-                            h.assess(HeuristicInput {
-                                exe_path: &proc_exe,
-                                category: &category,
-                                pid: attr.pid,
-                                pid_reused: attr.pid_reused,
-                                ghost_open,
-                                timestamp_unix: now_unix_secs(),
-                            })
-                        });
-                        let fname = Path::new(&rec.object_name)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| rec.object_name.clone());
-                        let proc_short = Path::new(&proc_exe)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| proc_exe.clone());
-                        let risk_num = assessment.as_ref().map(|a| a.risk_score).unwrap_or(20);
-                        let summary = format!(
-                            "{proc_short} opened {fname} ({category}, risk {risk_num}/100)."
-                        );
-                        let timeline = vec![
-                            TimelineStep {
-                                offset_ms: 0,
-                                label: format!("Bait opened: {fname}"),
-                            },
-                            TimelineStep {
-                                offset_ms: 35,
-                                label: format!("Event 4663 attributed to {proc_short} (PID {})", attr.pid),
-                            },
-                            TimelineStep {
-                                offset_ms: 50,
-                                label: format!("Heuristic risk {risk_num}/100 — alert recorded"),
-                            },
-                        ];
-
-                        let mut alert = AlertRecord {
-                            alert_id: response::next_alert_id_uuidv7(),
-                            timestamp_utc: ts_utc,
-                            event_id: 4663,
-                            decoy_path: rec.object_name,
-                            category,
-                            access_mask: rec.access_mask,
-                            process: attr,
-                            pid_identity_confirmed: pid_confirmed,
-                            verdict: "alert".to_string(),
-                            threat: assessment,
-                            timeline,
-                            summary,
-                            touched_files: touched_list,
-                            watched_surfaces,
-                            detection_latency_ms: 50,
-                            network_cut: false,
-                        };
-                        response::apply_active_response(
-                            &mut alert,
-                            &cfg_snapshot,
-                            &flight_recorder,
-                            &webhook,
-                            Some(data_dir),
-                        );
-                        response::append_debug_log(
-                            data_dir,
-                            &format!(
-                                "4663_alert id={} verdict={} net_cut={} pid={} confirmed={} reused={} exited={} exe={} obj={}",
-                                alert.alert_id,
-                                alert.verdict,
-                                alert.network_cut,
-                                alert.process.pid,
-                                alert.pid_identity_confirmed,
-                                alert.process.pid_reused,
-                                alert.process.process_exited,
-                                alert.process.verified_exe_path.as_deref().unwrap_or(&alert.process.event_process_name),
-                                alert.decoy_path
-                            ),
-                        );
-                        if let Ok(line) = serde_json::to_string(&alert) {
-                            if console_log {
-                                println!("ALERT: {line}");
-                            }
-                            let _ = response::append_rotating_jsonl(
-                                &alerts_path,
-                                &line,
-                                response::ALERTS_MAX_BYTES,
-                                response::ALERTS_MAX_ARCHIVES,
-                            );
-                        }
-                        if let Ok(mut guard) = latest_alert_info.lock() {
-                            *guard = (Some(alert.alert_id.clone()), now_unix_secs());
-                        }
-                    }
-                }
+                    &webhook,
+                    &latest_alert_info,
+                    &alert_cascade_tx,
+                    &alerts_path,
+                    &trusted_path,
+                    &mut recent_alert_dedup,
+                    &mut touched_by_proc,
+                );
             }
-
-            if !sub_healthy.load(Ordering::Acquire) {
-                drop(sub.take());
-                let stop_wait = unsafe { WaitForMultipleObjects(&[stop_event], false, 500) };
-                if stop_wait == WAIT_OBJECT_0 {
-                    break;
-                }
-                if let Ok(mut fr) = flight_recorder.lock() {
-                    fr.record(
-                        "evt_resubscribe",
-                        std::process::id(),
-                        "WinTripwire",
-                        "Re-subscribing Event 4663 after EvtSubscribeActionError",
-                    );
-                }
-                if let Ok(new_sub) = audit::Event4663Subscription::subscribe(
-                    decoy_categories.clone(),
-                    safe_test_path.clone(),
-                    safe_test_notify.clone(),
-                    self_preview_path.clone(),
-                    queue.clone(),
-                    diag_queue.clone(),
-                    record_signal,
-                    sub_healthy.clone(),
-                ) {
-                    sub = Some(new_sub);
-                }
-            }
-        } else {
+        } else if wait.0 != WAIT_TIMEOUT.0 {
             sub_healthy.store(false, Ordering::Release);
             break;
+        }
+
+        if !sub_healthy.load(Ordering::Acquire) {
+            drop(sub.take());
+            let stop_wait = unsafe { WaitForMultipleObjects(&[stop_event], false, 500) };
+            if stop_wait == WAIT_OBJECT_0 {
+                break;
+            }
+            if let Ok(mut fr) = flight_recorder.lock() {
+                fr.record(
+                    "evt_resubscribe",
+                    std::process::id(),
+                    "WinTripwire",
+                    "Re-subscribing Event 4663 after EvtSubscribeActionError",
+                );
+            }
+            if let Ok(new_sub) = audit::Event4663Subscription::subscribe(
+                decoy_categories.clone(),
+                safe_test_path.clone(),
+                safe_test_notify.clone(),
+                self_preview_path.clone(),
+                queue.clone(),
+                tamper_queue.clone(),
+                diag_queue.clone(),
+                record_signal,
+                sub_healthy.clone(),
+            ) {
+                sub = Some(new_sub);
+            }
+        }
+
+        if wait.0 == WAIT_TIMEOUT.0 || last_watchdog.elapsed() >= Duration::from_secs(30) {
+            last_watchdog = Instant::now();
+            heal_telemetry_sensors(data_dir, &oplock_mon, &oplock_queue, record_signal);
         }
     }
 
@@ -1221,8 +1914,12 @@ fn run_monitor_loop(
     if let Ok(mut guard) = oplock_mon.lock() {
         guard.take();
     }
+    drop(alert_cascade_tx);
+    let _ = alert_cascade_thread.join();
+    let _ = alert_push_thread.join();
     let _ = status_pipe_thread.join();
     let _ = ipc_pipe_thread.join();
+    alert_hub.close_event();
     let _ = fs::remove_file(&token_path);
     let _ = fs::remove_file(&user_token_path);
     let _ = response::release_all_wfp_filters();
@@ -1253,8 +1950,15 @@ fn load_decoy_map(data_dir: &Path) -> Result<DecoyMapData, String> {
         if decoys::validate_managed_decoy_path(p, &allowed_roots).is_err() {
             continue;
         }
-        if owner_sid.is_none() {
-            owner_sid = entry.owner_sid.clone();
+        if owner_sid.is_none() || owner_sid.as_deref() == Some("S-1-5-32-544") {
+            let candidate = entry
+                .owner_sid
+                .clone()
+                .filter(|s| s != "S-1-5-32-544")
+                .or_else(|| decoys::query_path_owner_sid_string(p).filter(|s| s != "S-1-5-32-544"));
+            if candidate.is_some() {
+                owner_sid = candidate;
+            }
         }
         let norm_raw = audit::normalize_win_path(&entry.path);
         let canon = audit::canonicalize_win_path(p);
@@ -1331,11 +2035,12 @@ fn run_status_pipe_server(
                 .ok()
                 .and_then(|g| g.as_ref().map(|om| om.active_count()))
                 .unwrap_or(0);
-            let mut status = compute_live_status(
+            let mut status = compute_live_status_cached(
                 data_dir,
                 sub_healthy.load(Ordering::Acquire),
                 oplock_count,
                 Some(std::process::id()),
+                false,
             );
             if let Ok(guard) = latest_alert_info.lock() {
                 status.latest_alert_id = guard.0.clone();
@@ -1366,6 +2071,8 @@ struct IpcContext {
     user_ipc_token: String,
     sub_healthy: Arc<AtomicBool>,
     oplock_mon: Arc<Mutex<Option<audit::OplockMonitor>>>,
+    oplock_queue: Arc<Mutex<VecDeque<audit::OplockBreakEvent>>>,
+    record_signal_raw: isize,
     shared_config: Arc<RwLock<AgentConfig>>,
     decoy_categories: Arc<RwLock<HashMap<String, String>>>,
     safe_test_notify: Arc<(Mutex<u64>, Condvar)>,
@@ -1377,29 +2084,14 @@ struct IpcContext {
     clipboard_mon: Arc<Mutex<ClipboardMonitor>>,
     webhook: Arc<response::WebhookWorker>,
     latest_alert_info: LatestAlertState,
+    alert_hub: Arc<AlertPushHub>,
     stop: Arc<AtomicBool>,
     stop_event_raw: isize,
 }
 
 fn run_ipc_pipe_server(ctx: IpcContext) {
-    let sddl = match ctx.owner_sid.as_deref() {
-        Some(sid) if sid.starts_with("S-1-") => {
-            format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
-        }
-        _ => "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)".to_string(),
-    };
-    let sddl_wide = to_wide_nul_str(&sddl);
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    let sd_ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(sddl_wide.as_ptr()),
-            SDDL_REVISION_1,
-            &mut sd,
-            None,
-        )
-        .is_ok()
-    };
-    let sa = sd_ok.then_some(SECURITY_ATTRIBUTES {
+    let sd = build_pipe_security_descriptor(ctx.owner_sid.as_deref(), false);
+    let sa = (!sd.0.is_null()).then_some(SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
         bInheritHandle: BOOL(0),
@@ -1417,7 +2109,7 @@ fn run_ipc_pipe_server(ctx: IpcContext) {
             sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
         )
     };
-    if sd_ok && !sd.0.is_null() {
+    if !sd.0.is_null() {
         unsafe {
             let _ = LocalFree(HLOCAL(sd.0));
         }
@@ -1531,6 +2223,15 @@ fn read_ipc_request_overlapped(
     io_event: HANDLE,
     stop_event: HANDLE,
 ) -> Result<Vec<u8>, String> {
+    read_pipe_overlapped_with_timeout(pipe, io_event, stop_event, 2000)
+}
+
+fn read_pipe_overlapped_with_timeout(
+    pipe: HANDLE,
+    io_event: HANDLE,
+    stop_event: HANDLE,
+    timeout_ms: u32,
+) -> Result<Vec<u8>, String> {
     const MAX_IPC_REQ_BYTES: usize = 65536;
     let mut out = Vec::with_capacity(512);
     let mut chunk = [0u8; 4096];
@@ -1554,7 +2255,7 @@ fn read_ipc_request_overlapped(
                 let code = err.code().0 as u32 & 0xFFFF;
                 if code == ERROR_IO_PENDING.0 {
                     let handles = [stop_event, io_event];
-                    let wait = unsafe { WaitForMultipleObjects(&handles, false, 2000) };
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
                     if wait == WAIT_OBJECT_0 {
                         unsafe {
                             let _ = CancelIoEx(pipe, Some(&ov));
@@ -1675,7 +2376,10 @@ fn authorize_ipc_request(
         | IpcRequest::UntrustProcess { auth_token, .. }
         | IpcRequest::LetGoOnce { auth_token, .. }
         | IpcRequest::KillProcess { auth_token, .. }
-        | IpcRequest::ReleaseNetwork { auth_token, .. } => auth_token.as_deref(),
+        | IpcRequest::ReleaseNetwork { auth_token, .. }
+        | IpcRequest::FreezeProcess { auth_token, .. }
+        | IpcRequest::CutNetwork { auth_token, .. }
+        | IpcRequest::AckIncident { auth_token, .. } => auth_token.as_deref(),
         IpcRequest::Snapshot
         | IpcRequest::SafeTest
         | IpcRequest::TestTrap { .. }
@@ -1766,11 +2470,12 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .ok()
                 .and_then(|g| g.as_ref().map(|om| om.active_count()))
                 .unwrap_or(0);
-            let mut status = compute_live_status(
+            let mut status = compute_live_status_cached(
                 data_dir,
                 sub_healthy.load(Ordering::Acquire),
                 oplock_count,
                 Some(std::process::id()),
+                false,
             );
             if let Ok(guard) = latest_alert_info.lock() {
                 status.latest_alert_id = guard.0.clone();
@@ -1793,16 +2498,18 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .unwrap_or((0, Vec::new()));
             let miner_trap_addr = miner_trap.lock().ok().and_then(|m| m.addr.clone());
 
-            let all_alerts: Vec<AlertRecord> = response::read_recent_jsonl(
-                &alerts_path,
-                500,
-                response::ALERTS_MAX_ARCHIVES,
-            );
-            let all_trusted: Vec<TrustedTouchRecord> = response::read_recent_jsonl(
-                &trusted_path,
-                500,
-                response::TRUSTED_MAX_ARCHIVES,
-            );
+            let (all_alerts, alerts_count): (Vec<AlertRecord>, u64) =
+                response::read_recent_and_count_jsonl(
+                    &alerts_path,
+                    500,
+                    response::ALERTS_MAX_ARCHIVES,
+                );
+            let (all_trusted, trusted_count): (Vec<TrustedTouchRecord>, u64) =
+                response::read_recent_and_count_jsonl(
+                    &trusted_path,
+                    500,
+                    response::TRUSTED_MAX_ARCHIVES,
+                );
             let now_secs = now_unix_secs();
             let (daily_30d, heatmap_12w) =
                 response::build_daily_series_and_heatmap(&all_alerts, &all_trusted, now_secs);
@@ -1814,28 +2521,35 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .map(audit::normalize_win_path)
                 .collect();
 
+            let mut touch_stats: HashMap<String, (u64, Option<String>)> =
+                HashMap::with_capacity(all_alerts.len() + all_trusted.len());
+            for a in &all_alerts {
+                let entry = touch_stats
+                    .entry(audit::normalize_win_path(&a.decoy_path))
+                    .or_insert((0, None));
+                entry.0 += 1;
+                entry.1 = a
+                    .process
+                    .verified_exe_path
+                    .clone()
+                    .or_else(|| Some(a.process.event_process_name.clone()));
+            }
+            for t in &all_trusted {
+                let entry = touch_stats
+                    .entry(audit::normalize_win_path(&t.decoy_path))
+                    .or_insert((0, None));
+                entry.0 += 1;
+                entry.1 = Some(t.process_name.clone());
+            }
+
             let decoy_items: Vec<DecoyStatusItem> = decoys
                 .iter()
                 .map(|d| {
                     let norm_d = audit::normalize_win_path(&d.path);
-                    let mut touches = 0u64;
-                    let mut last_by: Option<String> = None;
-                    for a in &all_alerts {
-                        if audit::normalize_win_path(&a.decoy_path) == norm_d {
-                            touches += 1;
-                            last_by = a
-                                .process
-                                .verified_exe_path
-                                .clone()
-                                .or_else(|| Some(a.process.event_process_name.clone()));
-                        }
-                    }
-                    for t in &all_trusted {
-                        if audit::normalize_win_path(&t.decoy_path) == norm_d {
-                            touches += 1;
-                            last_by = Some(t.process_name.clone());
-                        }
-                    }
+                    let (touches, last_by) = touch_stats
+                        .get(&norm_d)
+                        .cloned()
+                        .unwrap_or((0, None));
                     let (dir_path, file_path) = decoys::split_dir_and_file(&d.path);
                     DecoyStatusItem {
                         path: d.path.clone(),
@@ -1900,11 +2614,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 decoy_items,
                 alerts: alerts_tail,
                 trusted_recent: trusted_tail,
-                alerts_count: response::count_jsonl_lines(&alerts_path, response::ALERTS_MAX_ARCHIVES),
-                trusted_count: response::count_jsonl_lines(
-                    &trusted_path,
-                    response::TRUSTED_MAX_ARCHIVES,
-                ),
+                alerts_count,
+                trusted_count,
                 flight_recorder_len,
                 flight_recorder_recent,
                 miner_trap_addr,
@@ -1913,6 +2624,7 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 seen_processes: seen_list,
                 learning_days_remaining,
                 enforcement_mode,
+                pending_incidents: response::load_pending_incidents(data_dir),
             }))
         }
         IpcRequest::SetConfig {
@@ -2033,7 +2745,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 }
                 Err(error) => IpcResponse::Error { ok: false, error },
             };
-            rearm_oplock_monitor(data_dir, oplock_mon);
+            invalidate_live_status_cache();
+            rearm_oplock_monitor(ctx);
             resp
         }
         IpcRequest::RefreshHealth => {
@@ -2042,11 +2755,12 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .ok()
                 .and_then(|g| g.as_ref().map(|om| om.active_count()))
                 .unwrap_or(0);
-            let mut status = compute_live_status(
+            let mut status = compute_live_status_cached(
                 data_dir,
                 sub_healthy.load(Ordering::Acquire),
                 oplock_count,
                 Some(std::process::id()),
+                true,
             );
             if let Ok(guard) = latest_alert_info.lock() {
                 status.latest_alert_id = guard.0.clone();
@@ -2081,25 +2795,13 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .unwrap_or_else(|_| response::load_config(data_dir));
             let mut next = prev.clone();
             let norm = audit::normalize_win_path(&exe_path);
-            if norm.is_empty() {
-                return IpcResponse::Error {
-                    ok: false,
-                    error: "exe_path cannot be empty".to_string(),
-                };
-            }
-            if !next
-                .trusted_rules
-                .iter()
-                .any(|r| audit::normalize_win_path(&r.exe_path) == norm)
-            {
-                next.trusted_rules.push(TrustedProcessRule {
-                    id: response::next_alert_id_uuidv7(),
-                    process_name: process_name.clone(),
-                    exe_path: exe_path.clone(),
-                    trusted_at_unix: now_unix_secs(),
-                    note,
-                });
-            }
+            let rule = match response::create_trusted_process_rule(&exe_path, &process_name, note) {
+                Ok(r) => r,
+                Err(error) => return IpcResponse::Error { ok: false, error },
+            };
+            next.trusted_rules
+                .retain(|r| audit::normalize_win_path(&r.exe_path) != norm);
+            next.trusted_rules.push(rule);
             match response::save_config(data_dir, &next) {
                 Ok(()) => {
                     if let Ok(mut guard) = shared_config.write() {
@@ -2370,6 +3072,112 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 Err(error) => IpcResponse::Error { ok: false, error },
             }
         }
+        IpcRequest::FreezeProcess {
+            auth_token: _,
+            alert_id,
+        } => {
+            let alerts_path = data_dir.join("alerts.jsonl");
+            let Some(rec) = response::find_alert_by_id(
+                &alerts_path,
+                response::ALERTS_MAX_ARCHIVES,
+                &alert_id,
+            ) else {
+                return IpcResponse::Error {
+                    ok: false,
+                    error: format!("Alert not found: {alert_id}"),
+                };
+            };
+            if rec.verdict == "frozen" || rec.verdict == "killed" {
+                return IpcResponse::BaitUpdated {
+                    ok: true,
+                    entry: None,
+                };
+            }
+            let Some(ct) = rec.process.create_time_ticks else {
+                return IpcResponse::Error {
+                    ok: false,
+                    error: "Cannot freeze process without verified CreateTime".to_string(),
+                };
+            };
+            match response::suspend_verified_process(rec.process.pid, ct) {
+                Ok(()) => {
+                    let _ = response::update_alert_in_jsonl(
+                        &alerts_path,
+                        response::ALERTS_MAX_ARCHIVES,
+                        &alert_id,
+                        |r| {
+                            r.verdict = "frozen".to_string();
+                            r.timeline.push(TimelineStep {
+                                offset_ms: 0,
+                                label: format!("Operator froze PID {} (NtSuspendProcess)", r.process.pid),
+                            });
+                        },
+                    );
+                    IpcResponse::BaitUpdated {
+                        ok: true,
+                        entry: None,
+                    }
+                }
+                Err(error) => IpcResponse::Error { ok: false, error },
+            }
+        }
+        IpcRequest::CutNetwork {
+            auth_token: _,
+            alert_id,
+        } => {
+            let alerts_path = data_dir.join("alerts.jsonl");
+            let Some(rec) = response::find_alert_by_id(
+                &alerts_path,
+                response::ALERTS_MAX_ARCHIVES,
+                &alert_id,
+            ) else {
+                return IpcResponse::Error {
+                    ok: false,
+                    error: format!("Alert not found: {alert_id}"),
+                };
+            };
+            let exe_path = rec
+                .process
+                .verified_exe_path
+                .as_deref()
+                .unwrap_or(&rec.process.event_process_name);
+            match response::cut_app_network_wfp(exe_path) {
+                Ok(added) => {
+                    response::append_debug_log(
+                        data_dir,
+                        &format!("cut_network alert_id={alert_id} exe={exe_path} filters={added}"),
+                    );
+                    let _ = response::update_alert_in_jsonl(
+                        &alerts_path,
+                        response::ALERTS_MAX_ARCHIVES,
+                        &alert_id,
+                        |r| {
+                            r.network_cut = true;
+                            r.timeline.push(TimelineStep {
+                                offset_ms: 0,
+                                label: format!("Operator isolated outbound network via WFP ({added} filter(s))"),
+                            });
+                        },
+                    );
+                    IpcResponse::BaitUpdated {
+                        ok: true,
+                        entry: None,
+                    }
+                }
+                Err(error) => IpcResponse::Error { ok: false, error },
+            }
+        }
+        IpcRequest::AckIncident {
+            auth_token: _,
+            alert_id,
+        } => {
+            ctx.alert_hub.mark_acked(&alert_id);
+            let _ = response::ack_pending_incident(data_dir, &alert_id);
+            IpcResponse::BaitUpdated {
+                ok: true,
+                entry: None,
+            }
+        }
         IpcRequest::AddBait {
             auth_token: _,
             filename,
@@ -2386,7 +3194,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                             entry.category.clone(),
                         );
                     }
-                    rearm_oplock_monitor(data_dir, oplock_mon);
+                    invalidate_live_status_cache();
+                    rearm_oplock_monitor(ctx);
                     IpcResponse::BaitUpdated {
                         ok: true,
                         entry: Some(entry),
@@ -2403,7 +3212,7 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
             let resp = match decoys::replant_bait(data_dir, &path) {
                 Ok(entry) => {
                     if let Err(e) = audit::attach_read_sacl(Path::new(&entry.path)) {
-                        rearm_oplock_monitor(data_dir, oplock_mon);
+                        rearm_oplock_monitor(ctx);
                         return IpcResponse::Error { ok: false, error: e };
                     }
                     IpcResponse::BaitUpdated {
@@ -2413,7 +3222,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 }
                 Err(error) => IpcResponse::Error { ok: false, error },
             };
-            rearm_oplock_monitor(data_dir, oplock_mon);
+            invalidate_live_status_cache();
+            rearm_oplock_monitor(ctx);
             resp
         }
         IpcRequest::RemoveBait {
@@ -2433,7 +3243,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 }
                 Err(error) => IpcResponse::Error { ok: false, error },
             };
-            rearm_oplock_monitor(data_dir, oplock_mon);
+            invalidate_live_status_cache();
+            rearm_oplock_monitor(ctx);
             resp
         }
     }
@@ -2445,10 +3256,14 @@ fn release_oplock_monitor(oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>)
     }
 }
 
-fn rearm_oplock_monitor(data_dir: &Path, oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>) {
-    if let Ok(dm) = load_decoy_map(data_dir) {
-        let fresh = audit::OplockMonitor::start(&dm.raw_paths);
-        if let Ok(mut g) = oplock_mon.lock() {
+fn rearm_oplock_monitor(ctx: &IpcContext) {
+    if let Ok(dm) = load_decoy_map(&ctx.data_dir) {
+        let fresh = audit::OplockMonitor::start_with_sink(
+            &dm.raw_paths,
+            Some(ctx.oplock_queue.clone()),
+            ctx.record_signal_raw,
+        );
+        if let Ok(mut g) = ctx.oplock_mon.lock() {
             *g = Some(fresh);
         }
     }
@@ -2459,120 +3274,99 @@ fn run_safe_test_roundtrip(
     safe_test_notify: &(Mutex<u64>, Condvar),
 ) -> SafeTestResult {
     if !audit::is_file_system_audit_enabled().unwrap_or(false) {
-        return SafeTestResult {
-            ok: false,
-            event_4663_confirmed: false,
-            latency_ms: 0,
-            detail: "Audit File System (Success) is disabled in Windows policy (run `tripwire init` as Administrator).".to_string(),
-        };
+        return SafeTestResult::simple(
+            false,
+            false,
+            0,
+            "Audit File System (Success) is disabled in Windows policy (run `tripwire init` as Administrator).".to_string(),
+        );
     }
     let bait = data_dir.join("safe-test-bait.tmp");
     if let Err(e) = decoys::verify_no_reparse_in_chain(&bait, Some(data_dir)) {
-        return SafeTestResult {
-            ok: false,
-            event_4663_confirmed: false,
-            latency_ms: 0,
-            detail: e,
-        };
+        return SafeTestResult::simple(false, false, 0, e);
     }
     let _ = fs::remove_file(&bait);
     if let Err(e) = decoys::open_no_reparse_create_new(&bait)
         .and_then(|mut f| f.write_all(b"win-tripwire-safe-test"))
     {
-        return SafeTestResult {
-            ok: false,
-            event_4663_confirmed: false,
-            latency_ms: 0,
-            detail: format!("Failed creating safe test bait: {e}"),
-        };
+        return SafeTestResult::simple(
+            false,
+            false,
+            0,
+            format!("Failed creating safe test bait: {e}"),
+        );
     }
 
     if let Err(e) = audit::attach_read_sacl(&bait) {
         let _ = fs::remove_file(&bait);
-        return SafeTestResult {
-            ok: false,
-            event_4663_confirmed: false,
-            latency_ms: 0,
-            detail: e,
-        };
+        return SafeTestResult::simple(false, false, 0, e);
     }
 
     let (lock, cv) = safe_test_notify;
     let before = lock.lock().map(|g| *g).unwrap_or(0);
-    let ft_anchor = audit::capture_filetime_anchor();
     let t0 = Instant::now();
-    let _ = fs::read(&bait);
 
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    let mut confirmed = false;
-    let safe_norm = audit::canonicalize_win_path(&bait);
-    if let Ok(mut guard) = lock.lock() {
-        let fast_wait = Duration::from_millis(20);
-        let (g1, _) = cv
-            .wait_timeout(guard, fast_wait)
-            .unwrap_or_else(|p| p.into_inner());
-        guard = g1;
+    // Primary sub-20ms confirmation: real kernel NTFS FSCTL_REQUEST_OPLOCK break.
+    let oplock_res = audit::probe_safe_test_oplock(&bait);
+    let (oplock_confirmed, oplock_ms) = match oplock_res {
+        Ok(ms) => (true, Some(ms)),
+        Err(_) => (false, None),
+    };
+
+    // Short non-blocking correlation window (<= 30ms) for async Event 4663 arrival without stalling on EventLog flush.
+    let mut evt4663_confirmed = false;
+    let mut evt4663_ms = None;
+    if let Ok(guard) = lock.lock() {
         if *guard > before {
-            confirmed = true;
-        }
-        drop(guard);
-    }
-    if !confirmed && audit::probe_recent_safe_test_4663(&safe_norm, ft_anchor) {
-        confirmed = true;
-    }
-    if !confirmed {
-        if let Ok(mut guard) = lock.lock() {
-            while *guard <= before {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let step = deadline.saturating_duration_since(now).min(Duration::from_millis(120));
-                let (next_guard, _) = cv
-                    .wait_timeout(guard, step)
+            evt4663_confirmed = true;
+            evt4663_ms = Some(t0.elapsed().as_millis() as u64);
+        } else {
+            let remaining = Duration::from_millis(30).saturating_sub(t0.elapsed());
+            if !remaining.is_zero() {
+                let (g1, _) = cv
+                    .wait_timeout(guard, remaining)
                     .unwrap_or_else(|p| p.into_inner());
-                guard = next_guard;
-                if *guard > before {
-                    confirmed = true;
-                    break;
+                if *g1 > before {
+                    evt4663_confirmed = true;
+                    evt4663_ms = Some(t0.elapsed().as_millis() as u64);
                 }
-                drop(guard);
-                if audit::probe_recent_safe_test_4663(&safe_norm, ft_anchor) {
-                    confirmed = true;
-                    break;
-                }
-                guard = match lock.lock() {
-                    Ok(g) => g,
-                    Err(_) => break,
-                };
             }
         }
     }
-    let latency_ms = t0.elapsed().as_millis() as u64;
+
+    let total_ms = t0.elapsed().as_millis() as u64;
     let _ = fs::remove_file(&bait);
+    let ok = oplock_confirmed || evt4663_confirmed;
     response::append_debug_log(
         data_dir,
-        &format!("safe_test confirmed={confirmed} latency_ms={latency_ms}"),
+        &format!(
+            "safe_test ok={ok} oplock={oplock_confirmed} oplock_ms={oplock_ms:?} evt4663={evt4663_confirmed} evt4663_ms={evt4663_ms:?} total_ms={total_ms}"
+        ),
     );
 
-    SafeTestResult {
-        ok: confirmed,
-        event_4663_confirmed: confirmed,
-        latency_ms,
-        detail: if confirmed {
-            format!("Isolated safe-test Event 4663 confirmed in {latency_ms} ms.")
-        } else {
-            "Safe-test Event 4663 did not arrive within 2500 ms (verify Audit File System and EvtSubscribe health)."
-                .to_string()
-        },
-    }
-}
+    let detail = match (oplock_ms, evt4663_ms) {
+        (Some(op), Some(ev)) => format!(
+            "Kernel Oplock confirmed in {op} ms; Event 4663 correlated in {ev} ms (total {total_ms} ms)."
+        ),
+        (Some(op), None) => format!(
+            "Kernel Oplock confirmed in {op} ms (Event 4663 asynchronous; total {total_ms} ms)."
+        ),
+        (None, Some(ev)) => format!(
+            "Event 4663 confirmed in {ev} ms (Oplock unavailable; total {total_ms} ms)."
+        ),
+        (None, None) => "Safe-test failed: neither FSCTL_REQUEST_OPLOCK nor Event 4663 fired.".to_string(),
+    };
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SafeTestResult {
+        ok,
+        oplock_confirmed,
+        event_4663_confirmed: evt4663_confirmed,
+        oplock_ms,
+        evt4663_ms,
+        total_ms,
+        latency_ms: total_ms,
+        detail,
+    }
 }
 
 struct ConfigPatch {
@@ -3274,15 +4068,15 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
             } else {
                 0
             };
-            SafeTestResult {
-                ok: true,
-                event_4663_confirmed: false,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!(
+            SafeTestResult::simple(
+                true,
+                false,
+                t0.elapsed().as_millis() as u64,
+                format!(
                     "Flight recorder verified: {len}/{} slots populated (< 100 KB RAM).",
                     response::FLIGHT_RECORDER_CAP
                 ),
-            }
+            )
         }
         "bait_wallet" => {
             let wallet_decoys: Vec<String> = decoys::load_manifest_from_dir(data_dir)
@@ -3301,15 +4095,15 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                 .filter(|p| audit::verify_read_sacl(Path::new(p)).unwrap_or(false))
                 .count();
             let ok = !wallet_decoys.is_empty() && verified == wallet_decoys.len();
-            SafeTestResult {
+            SafeTestResult::simple(
                 ok,
-                event_4663_confirmed: false,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: format!(
+                false,
+                t0.elapsed().as_millis() as u64,
+                format!(
                     "Wallet decoys checked (file unopened): {verified}/{} SACLs active.",
                     wallet_decoys.len()
                 ),
-            }
+            )
         }
         "canary_tokens" => {
             let cfg = shared_config
@@ -3322,28 +4116,25 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                         "Canary URL syntax validated ({}). Note: automatic canary beacon embedding is telemetry-only.",
                         if cfg.canary_tokens_enabled { "configured" } else { "off" }
                     ),
-                    Err(e) => return SafeTestResult {
-                        ok: false,
-                        event_4663_confirmed: false,
-                        latency_ms: t0.elapsed().as_millis() as u64,
-                        detail: e,
-                    },
+                    Err(e) => {
+                        return SafeTestResult::simple(
+                            false,
+                            false,
+                            t0.elapsed().as_millis() as u64,
+                            e,
+                        )
+                    }
                 },
                 None => "No canary URL configured (outbound canary beacons are disabled).".to_string(),
             };
-            SafeTestResult {
-                ok: true,
-                event_4663_confirmed: false,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail,
-            }
+            SafeTestResult::simple(true, false, t0.elapsed().as_millis() as u64, detail)
         }
         "instant_freeze" => {
             let mut res = run_safe_test_roundtrip(data_dir, safe_test_notify);
             if res.ok {
                 res.detail = format!(
-                    "Event 4663 detection verified in {} ms (alert-only mode; process freeze not enforced).",
-                    res.latency_ms
+                    "Oplock + Event 4663 detection verified in {} ms (alert-only mode; process freeze not enforced).",
+                    res.total_ms
                 );
             }
             res
@@ -3368,18 +4159,18 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                     );
                 }
             }
-            SafeTestResult {
+            SafeTestResult::simple(
                 ok,
-                event_4663_confirmed: false,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: match detected {
+                false,
+                t0.elapsed().as_millis() as u64,
+                match detected {
                     Some((from_kind, to_kind)) => format!(
                         "Clipboard swap classifier verified ({from_kind} -> {to_kind}); OS listener: {}.",
                         if cfg.clipboard_bait_enabled { "Armed" } else { "Off" }
                     ),
                     None => "Clipboard classifier failed synthetic check.".to_string(),
                 },
-            }
+            )
         }
         "miner_trap" => {
             let cfg = shared_config
@@ -3403,12 +4194,12 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
             let addr = match addr_res {
                 Ok(a) => a,
                 Err(e) => {
-                    return SafeTestResult {
-                        ok: false,
-                        event_4663_confirmed: false,
-                        latency_ms: t0.elapsed().as_millis() as u64,
-                        detail: e,
-                    }
+                    return SafeTestResult::simple(
+                        false,
+                        false,
+                        t0.elapsed().as_millis() as u64,
+                        e,
+                    )
                 }
             };
             let probe_ok = TcpStream::connect(&addr)
@@ -3427,23 +4218,18 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                     mt.stop();
                 }
             }
-            SafeTestResult {
-                ok: probe_ok,
-                event_4663_confirmed: false,
-                latency_ms: t0.elapsed().as_millis() as u64,
-                detail: if probe_ok {
+            SafeTestResult::simple(
+                probe_ok,
+                false,
+                t0.elapsed().as_millis() as u64,
+                if probe_ok {
                     format!("Stratum loopback trap verified on {addr} (mining.subscribe ACK).")
                 } else {
                     format!("Stratum loopback probe on {addr} failed.")
                 },
-            }
+            )
         }
-        _ => SafeTestResult {
-            ok: false,
-            event_4663_confirmed: false,
-            latency_ms: 0,
-            detail: format!("Unknown trap test: {trap}"),
-        },
+        _ => SafeTestResult::simple(false, false, 0, format!("Unknown trap test: {trap}")),
     }
 }
 

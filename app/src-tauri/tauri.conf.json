@@ -12,17 +12,17 @@
       {
         "label": "main",
         "title": "Win-Tripwire",
-        "width": 1360,
-        "height": 860,
+        "width": 1200,
+        "height": 760,
         "minWidth": 360,
-        "minHeight": 640,
+        "minHeight": 600,
         "resizable": true,
         "center": true,
         "additionalBrowserArgs": "--renderer-process-limit=1 --js-flags=--max-old-space-size=48"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
       "capabilities": ["default"]
     }
   },

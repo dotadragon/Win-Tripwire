@@ -1,8 +1,8 @@
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -19,7 +19,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows_core::Interface;
 
-struct PendingAlertState(Mutex<Option<String>>);
+struct PendingAlertState(Mutex<Option<Value>>);
 
 static RAM_CACHE: OnceLock<Mutex<(u32, Instant, u64)>> = OnceLock::new();
 static ALERT_WAV_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -30,6 +30,7 @@ type PlaySoundWFn = unsafe extern "system" fn(*const u8, isize, u32) -> i32;
 
 const IPC_PIPE: &str = r"\\.\pipe\win-tripwire-ipc";
 const STATUS_PIPE: &str = r"\\.\pipe\win-tripwire-status";
+const ALERTS_PIPE: &str = r"\\.\pipe\win-tripwire-alerts";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn program_data_dir() -> PathBuf {
@@ -222,6 +223,21 @@ fn empty_calendar_series() -> (Vec<Value>, Vec<Value>) {
     (daily_30d, heatmap_12w)
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
 fn query_pid_working_set_bytes(pid: u32) -> u64 {
     if pid == 0 {
         return 0;
@@ -232,22 +248,25 @@ fn query_pid_working_set_bytes(pid: u32) -> u64 {
             return g.2;
         }
     }
-    let tasklist = system32_exe("tasklist.exe");
-    let pid_arg = format!("PID eq {pid}");
-    let ws = Command::new(tasklist)
-        .args(["/FI", &pid_arg, "/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()
-        .and_then(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let line = text.lines().next()?.trim();
-            let last_col = line.rsplit("\",\"").next()?.trim_matches(|c| c == '"' || c == ' ');
-            let digits: String = last_col.chars().filter(|c| c.is_ascii_digit()).collect();
-            let kb = digits.parse::<u64>().ok()?;
-            Some(kb.saturating_mul(1024))
-        })
-        .unwrap_or(0);
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let ws = if hproc != 0 {
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(hproc, &mut pmc, pmc.cb) != 0 };
+        unsafe {
+            let _ = CloseHandle(hproc);
+        }
+        if ok {
+            pmc.working_set_size as u64
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     if ws > 0 {
         if let Ok(mut g) = cache.lock() {
             *g = (pid, Instant::now(), ws);
@@ -455,49 +474,69 @@ fn enrich_snapshot(raw: Value, offline: bool) -> Value {
         "seen_processes": obj.get("seen_processes").cloned().unwrap_or_else(|| json!([])),
         "learning_days_remaining": obj.get("learning_days_remaining").cloned().unwrap_or(json!(0)),
         "enforcement_mode": obj.get("enforcement_mode").cloned().unwrap_or_else(|| json!("alert_only_telemetry")),
+        "pending_incidents": obj.get("pending_incidents").cloned().unwrap_or_else(|| json!([])),
         "host_user": host_user,
         "host_name": host_name,
         "service_offline": offline
     })
 }
 
-fn check_service_running() -> bool {
-    let sc = system32_exe("sc.exe");
-    Command::new(sc)
-        .args(["query", "WinTripwire"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
-        .unwrap_or(false)
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
-fn check_service_start_type() -> String {
-    let sc = system32_exe("sc.exe");
-    let Ok(out) = Command::new(sc)
-        .args(["qc", "WinTripwire"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return "UNKNOWN".to_string();
-    };
-    if !out.status.success() {
-        return "NOT_INSTALLED".to_string();
+fn query_service_state_and_start_type() -> (bool, String) {
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_AUTO_START: u32 = 2;
+    const SERVICE_DEMAND_START: u32 = 3;
+    const SERVICE_DISABLED: u32 = 4;
+
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm == 0 {
+        return (false, "UNKNOWN".to_string());
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("START_TYPE") {
-            if line.contains("AUTO_START") {
-                return "AUTO_START".to_string();
-            }
-            if line.contains("DEMAND_START") {
-                return "DEMAND_START".to_string();
-            }
-            if line.contains("DISABLED") {
-                return "DISABLED".to_string();
-            }
+    let name_w = to_wide_nul("WinTripwire");
+    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG) };
+    if svc == 0 {
+        unsafe {
+            let _ = CloseServiceHandle(scm);
         }
+        return (false, "NOT_INSTALLED".to_string());
     }
-    "CONFIGURED".to_string()
+
+    let mut status = ServiceStatusRaw::default();
+    let running = unsafe { QueryServiceStatus(svc, &mut status) != 0 } && status.current_state == SERVICE_RUNNING;
+
+    let mut needed = 0u32;
+    let _ = unsafe { QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed) };
+    let start_type = if needed >= std::mem::size_of::<QueryServiceConfigRaw>() as u32 {
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe { QueryServiceConfigW(svc, buf.as_mut_ptr(), needed, &mut needed) != 0 } {
+            let cfg = unsafe { &*(buf.as_ptr() as *const QueryServiceConfigRaw) };
+            match cfg.start_type {
+                SERVICE_AUTO_START => "AUTO_START".to_string(),
+                SERVICE_DEMAND_START => "DEMAND_START".to_string(),
+                SERVICE_DISABLED => "DISABLED".to_string(),
+                _ => "CONFIGURED".to_string(),
+            }
+        } else {
+            "CONFIGURED".to_string()
+        }
+    } else {
+        "CONFIGURED".to_string()
+    };
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    (running, start_type)
 }
 
 fn check_tray_task_schedule() -> String {
@@ -523,8 +562,8 @@ fn check_tray_task_schedule() -> String {
 fn compute_health_check() -> Value {
     let pipe_status = send_pipe_request(STATUS_PIPE, None, 1000).ok();
     let pipe_reachable = pipe_status.is_some();
-    let service_running = pipe_reachable || check_service_running();
-    let service_start_type = check_service_start_type();
+    let (svc_running_scm, service_start_type) = query_service_state_and_start_type();
+    let service_running = pipe_reachable || svc_running_scm;
     let service_auto_start = service_start_type == "AUTO_START";
     let tray_task_schedule = check_tray_task_schedule();
     let scheduled_task_installed = tray_task_schedule != "MISSING";
@@ -699,16 +738,60 @@ fn synthetic_preview(category: &str) -> Value {
     }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ServiceStatusRaw {
+    service_type: u32,
+    current_state: u32,
+    controls_accepted: u32,
+    win32_exit_code: u32,
+    service_specific_exit_code: u32,
+    check_point: u32,
+    wait_hint: u32,
+}
+
+#[repr(C)]
+struct QueryServiceConfigRaw {
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    binary_path_name: *const u16,
+    load_order_group: *const u16,
+    tag_id: u32,
+    dependencies: *const u16,
+    service_start_name: *const u16,
+    display_name: *const u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn SetProcessWorkingSetSize(hprocess: isize, dwminimumworkingsetsize: usize, dwmaximumworkingsetsize: usize) -> i32;
     fn GetCurrentThreadId() -> u32;
+    fn GetLastError() -> u32;
     fn LoadLibraryA(lplibfilename: *const i8) -> isize;
     fn GetProcAddress(hmodule: isize, lpprocname: *const i8) -> isize;
+    fn OpenProcess(dwdesiredaccess: u32, binherithandle: i32, dwprocessid: u32) -> isize;
+    fn CreateMutexW(lpmutexattributes: *const core::ffi::c_void, binitialowner: i32, lpname: *const u16) -> isize;
+    fn CreateEventW(lpeventattributes: *const core::ffi::c_void, bmanualreset: i32, binitialstate: i32, lpname: *const u16) -> isize;
+    fn OpenEventW(dwdesiredaccess: u32, binherithandle: i32, lpname: *const u16) -> isize;
+    fn SetEvent(hevent: isize) -> i32;
+    fn WaitForSingleObject(hhandle: isize, dwmilliseconds: u32) -> u32;
+    fn CloseHandle(hobject: isize) -> i32;
+    fn K32GetProcessMemoryInfo(hprocess: isize, ppsmemcounters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenSCManagerW(lpmachinename: *const u16, lpdatabasename: *const u16, dwdesiredaccess: u32) -> isize;
+    fn OpenServiceW(hscmanager: isize, lpservicename: *const u16, dwdesiredaccess: u32) -> isize;
+    fn QueryServiceStatus(hservice: isize, lpservicestatus: *mut ServiceStatusRaw) -> i32;
+    fn QueryServiceConfigW(hservice: isize, lpserviceconfig: *mut u8, cbbufsize: u32, pcbbytesneeded: *mut u32) -> i32;
+    fn CloseServiceHandle(hscobject: isize) -> i32;
 }
 
 #[link(name = "user32")]
 extern "system" {
+    fn AllowSetForegroundWindow(dwprocessid: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, lpdwprocessid: *mut u32) -> u32;
     fn AttachThreadInput(idattach: u32, idattachto: u32, fattach: i32) -> i32;
@@ -827,6 +910,7 @@ fn force_hwnd_foreground(hwnd_raw: isize) {
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     unsafe {
+        let _ = AllowSetForegroundWindow(u32::MAX);
         let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
         let mut fg_pid = 0u32;
@@ -848,15 +932,31 @@ fn force_hwnd_foreground(hwnd_raw: isize) {
         );
         let _ = BringWindowToTop(hwnd_raw);
         let _ = SetForegroundWindow(hwnd_raw);
-        let _ = SetWindowPos(
-            hwnd_raw,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
+        if GetForegroundWindow() == hwnd_raw {
+            let _ = SetWindowPos(
+                hwnd_raw,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        } else {
+            // Keep TOPMOST briefly if UIPI blocks SetForegroundWindow over an elevated foreground window.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(1200));
+                let _ = SetWindowPos(
+                    hwnd_raw,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | 0x0010,
+                );
+            });
+        }
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, 0);
         }
@@ -931,7 +1031,7 @@ fn tripwire_set_alert_sound_muted(muted: bool) -> bool {
 }
 
 #[tauri::command]
-fn tripwire_take_pending_alert(state: tauri::State<'_, PendingAlertState>) -> Option<String> {
+fn tripwire_take_pending_alert(state: tauri::State<'_, PendingAlertState>) -> Option<Value> {
     state.0.lock().ok().and_then(|mut g| g.take())
 }
 
@@ -981,6 +1081,13 @@ fn tripwire_ipc(payload: Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let read_ops = [
+        "snapshot",
+        "safe_test",
+        "test_trap",
+        "preview_bait",
+        "refresh_health",
+    ];
     let write_ops = [
         "set_config",
         "add_bait",
@@ -992,7 +1099,13 @@ fn tripwire_ipc(payload: Value) -> Result<Value, String> {
         "let_go_once",
         "kill_process",
         "release_network",
+        "freeze_process",
+        "cut_network",
+        "ack_incident",
     ];
+    if !read_ops.contains(&op.as_str()) && !write_ops.contains(&op.as_str()) {
+        return Err(format!("Blocked unknown IPC op: {op}"));
+    }
     if write_ops.contains(&op.as_str()) && !obj.contains_key("auth_token") {
         if let Some(tok) = read_ipc_token() {
             obj.insert("auth_token".to_string(), json!(tok));
@@ -1129,13 +1242,120 @@ fn tripwire_open_virustotal(sha256: String) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_cli_incident_arg() -> Option<String> {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--incident" {
+            if let Some(id) = args.next() {
+                let trimmed = id.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("--incident=") {
+            let trimmed = rest.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn dispatch_foreground_alert(handle: &tauri::AppHandle, alert_val: Value) {
+    let _ = play_alert_wav(false);
+    let main_handle = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        let window_existed = main_handle.get_webview_window("main").is_some();
+        if !window_existed {
+            if let Ok(mut pending) = main_handle.state::<PendingAlertState>().0.lock() {
+                *pending = Some(alert_val.clone());
+            }
+        }
+        focus_main_window(&main_handle);
+        if window_existed {
+            let _ = main_handle.emit("tripwire://foreground-alert", alert_val);
+        }
+    });
+}
+
+fn spawn_alert_pipe_listener(handle: tauri::AppHandle, stop_watcher: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop_watcher.load(Ordering::Acquire) {
+            let Ok(pipe) = open_pipe_with_retry(ALERTS_PIPE, true, 1200) else {
+                thread::sleep(Duration::from_millis(600));
+                continue;
+            };
+            let Ok(mut writer) = pipe.try_clone() else {
+                thread::sleep(Duration::from_millis(400));
+                continue;
+            };
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            while !stop_watcher.load(Ordering::Acquire) {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(alert_val) = serde_json::from_str::<Value>(trimmed) {
+                            if let Some(alert_id) = alert_val.get("alert_id").and_then(|v| v.as_str()) {
+                                let ack = format!("{{\"ack\":\"{alert_id}\"}}\n");
+                                let _ = writer.write_all(ack.as_bytes()).and_then(|()| writer.flush());
+                            }
+                            dispatch_foreground_alert(&handle, alert_val);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let cli_incident_id = parse_cli_incident_arg();
+    let mutex_name = to_wide_z("Local\\WinTripwireDesktopSingleInstance");
+    let instance_mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    let already_running = instance_mutex != 0 && unsafe { GetLastError() } == 183;
+    if already_running {
+        if let Some(ref inc_id) = cli_incident_id {
+            let _ = tripwire_ipc(json!({ "op": "ack_incident", "alert_id": inc_id }));
+        }
+        let ev_name = to_wide_z("Local\\WinTripwireFocusMainEvent");
+        let ev = unsafe { OpenEventW(0x0002, 0, ev_name.as_ptr()) };
+        if ev != 0 {
+            unsafe {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(instance_mutex);
+        }
+        return;
+    }
+
+    let focus_ev_name = to_wide_z("Local\\WinTripwireFocusMainEvent");
+    let focus_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, focus_ev_name.as_ptr()) };
+
+    let initial_pending = cli_incident_id
+        .as_ref()
+        .map(|id| json!({ "alert_id": id }));
     let stop_watcher = Arc::new(AtomicBool::new(false));
     let stop_clone = stop_watcher.clone();
     let stop_for_run = stop_watcher.clone();
     let built = tauri::Builder::default()
-        .manage(PendingAlertState(Mutex::new(None)))
+        .manage(PendingAlertState(Mutex::new(initial_pending)))
         .setup(move |app| {
             let open_item = MenuItemBuilder::with_id("open", "Open Win-Tripwire").build(app)?;
             let status_item = MenuItemBuilder::with_id("status", "Status: Checking...")
@@ -1151,7 +1371,18 @@ pub fn run() {
             let icon = embedded_app_icon();
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_icon(icon.clone());
+                if cli_incident_id.is_some() {
+                    focus_main_window(app.handle());
+                }
             }
+            if let Some(ref inc_id) = cli_incident_id {
+                let _ = play_alert_wav(false);
+                let ack_id = inc_id.clone();
+                thread::spawn(move || {
+                    let _ = tripwire_ipc(json!({ "op": "ack_incident", "alert_id": ack_id }));
+                });
+            }
+
             let tray = TrayIconBuilder::with_id("main-tray")
                 .icon(icon)
                 .tooltip("Win-Tripwire")
@@ -1183,13 +1414,39 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let handle = app.handle().clone();
+            spawn_alert_pipe_listener(app.handle().clone(), stop_clone.clone());
+
+            let focus_handle_join = if focus_event != 0 {
+                let focus_stop = stop_clone.clone();
+                let focus_handle = app.handle().clone();
+                let ev_raw = focus_event;
+                Some(thread::spawn(move || {
+                    while !focus_stop.load(Ordering::Acquire) {
+                        let w = unsafe { WaitForSingleObject(ev_raw, 500) };
+                        if focus_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if w == 0 {
+                            if let Ok(snap) = send_pipe_request(IPC_PIPE, Some(&json!({ "op": "snapshot" })), 1000) {
+                                if let Some(alert_val) = snap.get("latest_alert").cloned().filter(|v| !v.is_null()) {
+                                    dispatch_foreground_alert(&focus_handle, alert_val);
+                                    continue;
+                                }
+                            }
+                            let h = focus_handle.clone();
+                            let _ = focus_handle.run_on_main_thread(move || focus_main_window(&h));
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+            let _ = focus_handle_join;
+
             let watcher_stop = stop_clone.clone();
             let status_menu_item = status_item;
             let tray_handle = tray;
             thread::spawn(move || {
-                let mut seen_alerts: HashSet<String> = HashSet::new();
-                let mut seeded = false;
                 while !watcher_stop.load(Ordering::Acquire) {
                     if let Ok(st) = send_pipe_request(STATUS_PIPE, None, 800) {
                         let overall = st
@@ -1203,47 +1460,11 @@ pub fn run() {
                         let label = format!("Status: {overall} ({watches} watches)");
                         let _ = status_menu_item.set_text(&label);
                         let _ = tray_handle.set_tooltip(Some(&format!("Win-Tripwire — {label}")));
-
-                        if let Some(alert_id) = st.get("latest_alert_id").and_then(|v| v.as_str()) {
-                            let now_secs = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            let alert_ts = st
-                                .get("latest_alert_at_unix")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let should_pop = if !seeded {
-                                seeded = true;
-                                alert_ts > 0 && now_secs.saturating_sub(alert_ts) <= 15
-                            } else {
-                                !seen_alerts.contains(alert_id)
-                            };
-                            seen_alerts.insert(alert_id.to_string());
-                            if should_pop {
-                                let _ = play_alert_wav(false);
-                                let window_existed = handle.get_webview_window("main").is_some();
-                                if !window_existed {
-                                    if let Ok(mut pending) = handle.state::<PendingAlertState>().0.lock() {
-                                        *pending = Some(alert_id.to_string());
-                                    }
-                                }
-                                focus_main_window(&handle);
-                                if window_existed {
-                                    let _ = handle.emit(
-                                        "tripwire://foreground-alert",
-                                        json!({ "alert_id": alert_id }),
-                                    );
-                                }
-                            }
-                        } else {
-                            seeded = true;
-                        }
                     } else {
                         let _ = status_menu_item.set_text("Status: Service offline");
                         let _ = tray_handle.set_tooltip(Some("Win-Tripwire — Service offline"));
                     }
-                    thread::sleep(Duration::from_millis(350));
+                    thread::sleep(Duration::from_millis(3000));
                 }
             });
             Ok(())
@@ -1304,4 +1525,18 @@ pub fn run() {
         }
     }
     stop_watcher.store(true, Ordering::Release);
+    if focus_event != 0 {
+        unsafe {
+            let _ = SetEvent(focus_event);
+        }
+        thread::sleep(Duration::from_millis(50));
+        unsafe {
+            let _ = CloseHandle(focus_event);
+        }
+    }
+    if instance_mutex != 0 {
+        unsafe {
+            let _ = CloseHandle(instance_mutex);
+        }
+    }
 }
