@@ -1,0 +1,143 @@
+﻿<svg viewBox="0 0 1120 400" width="100%" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .flow-dash {
+      stroke-dasharray: 8 10;
+      animation: flowMove 1.4s linear infinite;
+    }
+    .pulse-dot {
+      animation: softPulse 2s ease-in-out infinite;
+    }
+    .s1-ring { animation: stageLit 4.8s ease-in-out 0s infinite; }
+    .s2-ring { animation: stageLit 4.8s ease-in-out 1.2s infinite; }
+    .s3-ring { animation: stageLit 4.8s ease-in-out 2.4s infinite; }
+    .s4-ring { animation: stageLit 4.8s ease-in-out 3.6s infinite; }
+
+    @keyframes flowMove {
+      from { stroke-dashoffset: 36; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes softPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    @keyframes stageLit {
+      0%, 100% { opacity: 0; }
+      14%, 24% { opacity: 1; }
+      38% { opacity: 0; }
+    }
+  </style>
+
+  <defs>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.75" fill="#1e293b" fill-opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="1120" height="400" rx="16" fill="#0b0f17" stroke="#1e2636" stroke-width="1"/>
+  <rect width="1120" height="400" rx="16" fill="url(#dotGrid)"/>
+
+  <g font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, sans-serif">
+    <text x="36" y="42" fill="#f8fafc" font-size="18" font-weight="700" letter-spacing="0.4">WIN-TRIPWIRE</text>
+    <text x="178" y="42" fill="#475569" font-size="16" font-weight="400">/</text>
+    <text x="194" y="42" fill="#94a3b8" font-size="15" font-weight="600" letter-spacing="0.6">DETECTION PIPELINE</text>
+    <text x="36" y="64" fill="#64748b" font-size="12.5" font-weight="500">Zero kernel drivers • Native NTFS SACL + Oplock telemetry • PID + CreateTime lock</text>
+  </g>
+
+  <g transform="translate(894, 26)">
+    <rect width="190" height="30" rx="8" fill="#111622" stroke="#1e293b" stroke-width="1"/>
+    <circle class="pulse-dot" cx="16" cy="15" r="3.5" fill="#38bdf8"/>
+    <text x="29" y="19" fill="#cbd5e1" font-family="Consolas, ui-monospace, monospace" font-size="11" font-weight="600" letter-spacing="0.3">SUB-120MS KERNEL TRAP</text>
+  </g>
+
+  <g fill="none">
+    <line x1="268" y1="194" x2="302" y2="194" stroke="#293548" stroke-width="1.5"/>
+    <line class="flow-dash" x1="268" y1="194" x2="300" y2="194" stroke="#f43f5e" stroke-width="1.5"/>
+    <polyline points="296,189 302,194 296,199" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <line x1="542" y1="194" x2="576" y2="194" stroke="#293548" stroke-width="1.5"/>
+    <line class="flow-dash" x1="542" y1="194" x2="574" y2="194" stroke="#38bdf8" stroke-width="1.5"/>
+    <polyline points="570,189 576,194 570,199" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <line x1="816" y1="194" x2="850" y2="194" stroke="#293548" stroke-width="1.5"/>
+    <line class="flow-dash" x1="816" y1="194" x2="848" y2="194" stroke="#38bdf8" stroke-width="1.5"/>
+    <polyline points="844,189 850,194 844,199" stroke="#64748b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g transform="translate(36, 92)">
+    <rect width="226" height="204" rx="12" fill="#111622" stroke="#29202a" stroke-width="1"/>
+    <rect class="s1-ring" width="226" height="204" rx="12" fill="none" stroke="#f43f5e" stroke-width="1.2"/>
+    <rect x="16" y="18" width="74" height="22" rx="6" fill="#241219" stroke="#522030" stroke-width="1"/>
+    <text x="53" y="33" text-anchor="middle" fill="#fda4af" font-family="Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600">STAGE 01</text>
+    <text x="16" y="66" fill="#f8fafc" font-family="Segoe UI, Inter, sans-serif" font-size="15.5" font-weight="700">Stealer Probe</text>
+    <text x="16" y="88" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">Malware scans planted</text>
+    <text x="16" y="105" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">credential bait paths:</text>
+    <rect x="16" y="124" width="194" height="62" rx="8" fill="#080b12" stroke="#1e2433" stroke-width="1"/>
+    <circle cx="27" cy="145" r="2.3" fill="#f43f5e"/>
+    <text x="37" y="149" fill="#fda4af" font-family="Consolas, ui-monospace, monospace" font-size="10.2">discord\...\000005.ldb</text>
+    <circle cx="27" cy="167" r="2.3" fill="#f43f5e"/>
+    <text x="37" y="171" fill="#fda4af" font-family="Consolas, ui-monospace, monospace" font-size="10.2">Steam\loginusers.vdf</text>
+  </g>
+
+  <g transform="translate(310, 92)">
+    <rect width="226" height="204" rx="12" fill="#111622" stroke="#1e293b" stroke-width="1"/>
+    <rect class="s2-ring" width="226" height="204" rx="12" fill="none" stroke="#38bdf8" stroke-width="1.2"/>
+    <rect x="16" y="18" width="74" height="22" rx="6" fill="#0f1d32" stroke="#1d3a5f" stroke-width="1"/>
+    <text x="53" y="33" text-anchor="middle" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600">STAGE 02</text>
+    <text x="16" y="66" fill="#f8fafc" font-family="Segoe UI, Inter, sans-serif" font-size="15.5" font-weight="700">Kernel Tripwire</text>
+    <text x="16" y="88" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">Dual Windows sensors fire</text>
+    <text x="16" y="105" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">instantly on file read:</text>
+    <rect x="16" y="124" width="194" height="62" rx="8" fill="#080b12" stroke="#1e2433" stroke-width="1"/>
+    <circle cx="27" cy="145" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="149" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.2">Event 4663 • SACL</text>
+    <circle cx="27" cy="167" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="171" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.2">FSCTL_REQUEST_OPLOCK</text>
+  </g>
+
+  <g transform="translate(584, 92)">
+    <rect width="226" height="204" rx="12" fill="#111622" stroke="#1e293b" stroke-width="1"/>
+    <rect class="s3-ring" width="226" height="204" rx="12" fill="none" stroke="#38bdf8" stroke-width="1.2"/>
+    <rect x="16" y="18" width="74" height="22" rx="6" fill="#0f1d32" stroke="#1d3a5f" stroke-width="1"/>
+    <text x="53" y="33" text-anchor="middle" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600">STAGE 03</text>
+    <text x="16" y="66" fill="#f8fafc" font-family="Segoe UI, Inter, sans-serif" font-size="15.5" font-weight="700">PID Attribution</text>
+    <text x="16" y="88" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">Verifies exact process</text>
+    <text x="16" y="105" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">identity before action:</text>
+    <rect x="16" y="124" width="194" height="62" rx="8" fill="#080b12" stroke="#1e2433" stroke-width="1"/>
+    <circle cx="27" cy="145" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="149" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.2">PID + CreateTime Lock</text>
+    <circle cx="27" cy="167" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="171" fill="#93c5fd" font-family="Consolas, ui-monospace, monospace" font-size="10.2">SHA-256 + Parent Tree</text>
+  </g>
+
+  <g transform="translate(858, 92)">
+    <rect width="226" height="204" rx="12" fill="#111827" stroke="#2563eb" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect class="s4-ring" width="226" height="204" rx="12" fill="none" stroke="#38bdf8" stroke-width="1.4"/>
+    <rect x="16" y="18" width="74" height="22" rx="6" fill="#102542" stroke="#2563eb" stroke-opacity="0.7" stroke-width="1"/>
+    <text x="53" y="33" text-anchor="middle" fill="#bae6fd" font-family="Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600">STAGE 04</text>
+    <text x="16" y="66" fill="#f8fafc" font-family="Segoe UI, Inter, sans-serif" font-size="15.5" font-weight="700">Freeze &amp; Alert</text>
+    <text x="16" y="88" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">Suspends threat &amp; pops</text>
+    <text x="16" y="105" fill="#94a3b8" font-family="Segoe UI, Inter, sans-serif" font-size="12">Win-Tripwire to front:</text>
+    <rect x="16" y="124" width="194" height="62" rx="8" fill="#080b12" stroke="#1e2d45" stroke-width="1"/>
+    <circle cx="27" cy="145" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="149" fill="#e0f2fe" font-family="Consolas, ui-monospace, monospace" font-size="10.2">NtSuspendProcess</text>
+    <circle cx="27" cy="167" r="2.3" fill="#38bdf8"/>
+    <text x="37" y="171" fill="#e0f2fe" font-family="Consolas, ui-monospace, monospace" font-size="10.2">WFP Cut + Forensic UI</text>
+  </g>
+
+  <g>
+    <rect x="220" y="324" width="680" height="52" rx="12" fill="#111622" stroke="#1e293b" stroke-width="1"/>
+    <text x="242" y="354" fill="#64748b" font-family="Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600" letter-spacing="0.8">OPERATOR ACTIONS</text>
+    <line x1="368" y1="337" x2="368" y2="363" stroke="#1e293b" stroke-width="1"/>
+
+    <rect x="384" y="335" width="114" height="30" rx="7" fill="#241219" stroke="#7f1d38" stroke-width="1"/>
+    <text x="441" y="354" text-anchor="middle" fill="#fda4af" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="600">Kill Process</text>
+
+    <rect x="508" y="335" width="114" height="30" rx="7" fill="#161d2b" stroke="#2d394f" stroke-width="1"/>
+    <text x="565" y="354" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="600">Let Go Once</text>
+
+    <rect x="632" y="335" width="92" height="30" rx="7" fill="#0f1d32" stroke="#1d4ed8" stroke-opacity="0.65" stroke-width="1"/>
+    <text x="678" y="354" text-anchor="middle" fill="#93c5fd" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="600">Trust</text>
+
+    <rect x="734" y="335" width="144" height="30" rx="7" fill="#0c2233" stroke="#0284c7" stroke-width="1"/>
+    <text x="806" y="354" text-anchor="middle" fill="#bae6fd" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="600">Release Network</text>
+  </g>
+</svg>
