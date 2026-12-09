@@ -1,0 +1,97 @@
+﻿<svg viewBox="0 0 1000 380" width="100%" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="flowBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050b16"/>
+      <stop offset="100%" stop-color="#0a172b"/>
+    </linearGradient>
+    <linearGradient id="stepBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0f2544"/>
+      <stop offset="100%" stop-color="#081428"/>
+    </linearGradient>
+    <linearGradient id="stepRed" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b121e"/>
+      <stop offset="100%" stop-color="#1c0810"/>
+    </linearGradient>
+    <filter id="glowBlue" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1000" height="380" rx="16" fill="url(#flowBg)"/>
+  <text x="34" y="38" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="800">HOW WIN-TRIPWIRE CATCHES &amp; FREEZES AN INFOSTEALER (LIVE 3D PIPELINE)</text>
+  <text x="34" y="58" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="12">Zero hooks • Pure Windows NTFS SACL + Oplock telemetry • PID + CreateTime race-proof attribution</text>
+
+  <path id="fPath1" d="M 225 185 L 285 185" stroke="#f43f5e" stroke-width="2.2" fill="none"/>
+  <path id="fPath2" d="M 465 185 L 525 185" stroke="#38bdf8" stroke-width="2.2" fill="none"/>
+  <path id="fPath3" d="M 705 185 L 765 185" stroke="#38bdf8" stroke-width="2.2" fill="none"/>
+  <path id="fPathLoop" d="M 865 268 L 865 322 L 130 322 L 130 268" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="5 5" stroke-opacity="0.55" fill="none"/>
+
+  <circle r="5" fill="#fb7185" filter="url(#glowBlue)">
+    <animateMotion dur="1.4s" repeatCount="indefinite"><mpath href="#fPath1"/></animateMotion>
+  </circle>
+  <circle r="5" fill="#38bdf8" filter="url(#glowBlue)">
+    <animateMotion dur="1.4s" begin="0.45s" repeatCount="indefinite"><mpath href="#fPath2"/></animateMotion>
+  </circle>
+  <circle r="5" fill="#38bdf8" filter="url(#glowBlue)">
+    <animateMotion dur="1.4s" begin="0.9s" repeatCount="indefinite"><mpath href="#fPath3"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#7dd3fc">
+    <animateMotion dur="3.6s" repeatCount="indefinite"><mpath href="#fPathLoop"/></animateMotion>
+  </circle>
+
+  <g transform="translate(35, 95)">
+    <polygon points="10,175 190,175 180,187 0,187" fill="#4c0519"/>
+    <rect x="6" y="0" width="184" height="175" rx="12" fill="url(#stepRed)" stroke="#f43f5e" stroke-width="1.6"/>
+    <rect x="20" y="16" width="64" height="20" rx="5" fill="#f43f5e" fill-opacity="0.22"/>
+    <text x="28" y="30" fill="#fda4af" font-family="Consolas, monospace" font-size="11" font-weight="700">STAGE 01</text>
+    <text x="20" y="60" fill="#fff1f2" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="800">Stealer Probe</text>
+    <text x="20" y="82" fill="#fecdd3" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Malware scans common</text>
+    <text x="20" y="98" fill="#fecdd3" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">credential locations:</text>
+    <rect x="20" y="112" width="156" height="46" rx="7" fill="#14050a" stroke="#be123c" stroke-width="1"/>
+    <text x="28" y="130" fill="#fda4af" font-family="Consolas, monospace" font-size="10.5">discord\...\000005.ldb</text>
+    <text x="28" y="146" fill="#fda4af" font-family="Consolas, monospace" font-size="10.5">Steam\loginusers.vdf</text>
+  </g>
+
+  <g transform="translate(285, 95)">
+    <polygon points="10,175 180,175 170,187 0,187" fill="#082f49"/>
+    <rect x="6" y="0" width="174" height="175" rx="12" fill="url(#stepBlue)" stroke="#38bdf8" stroke-width="1.6"/>
+    <rect x="20" y="16" width="64" height="20" rx="5" fill="#0ea5e9" fill-opacity="0.22"/>
+    <text x="28" y="30" fill="#7dd3fc" font-family="Consolas, monospace" font-size="11" font-weight="700">STAGE 02</text>
+    <text x="20" y="60" fill="#f0f9ff" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="800">Kernel Tripwire</text>
+    <text x="20" y="82" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Dual OS triggers fire</text>
+    <text x="20" y="98" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">instantly on read:</text>
+    <rect x="20" y="112" width="146" height="46" rx="7" fill="#040d1a" stroke="#0284c7" stroke-width="1"/>
+    <text x="28" y="130" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5">• NTFS SACL Event 4663</text>
+    <text x="28" y="146" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5">• FSCTL_REQUEST_OPLOCK</text>
+  </g>
+
+  <g transform="translate(525, 95)">
+    <polygon points="10,175 180,175 170,187 0,187" fill="#082f49"/>
+    <rect x="6" y="0" width="174" height="175" rx="12" fill="url(#stepBlue)" stroke="#38bdf8" stroke-width="1.6"/>
+    <rect x="20" y="16" width="64" height="20" rx="5" fill="#0ea5e9" fill-opacity="0.22"/>
+    <text x="28" y="30" fill="#7dd3fc" font-family="Consolas, monospace" font-size="11" font-weight="700">STAGE 03</text>
+    <text x="20" y="60" fill="#f0f9ff" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="800">PID Attribution</text>
+    <text x="20" y="82" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Verifies exact process</text>
+    <text x="20" y="98" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">before touching it:</text>
+    <rect x="20" y="112" width="146" height="46" rx="7" fill="#040d1a" stroke="#0284c7" stroke-width="1"/>
+    <text x="28" y="130" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5">• PID + CreateTime Lock</text>
+    <text x="28" y="146" fill="#38bdf8" font-family="Consolas, monospace" font-size="10.5">• SHA-256 + Parent Tree</text>
+  </g>
+
+  <g transform="translate(765, 95)">
+    <polygon points="10,175 195,175 185,187 0,187" fill="#082f49"/>
+    <rect x="6" y="0" width="189" height="175" rx="12" fill="url(#stepBlue)" stroke="#38bdf8" stroke-width="2" filter="url(#glowBlue)"/>
+    <rect x="20" y="16" width="64" height="20" rx="5" fill="#38bdf8" fill-opacity="0.28"/>
+    <text x="28" y="30" fill="#e0f2fe" font-family="Consolas, monospace" font-size="11" font-weight="700">STAGE 04</text>
+    <text x="20" y="60" fill="#f0f9ff" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="800">Freeze &amp; Alert</text>
+    <text x="20" y="82" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Contains threat &amp; pops</text>
+    <text x="20" y="98" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="11.5">Win-Tripwire to front:</text>
+    <rect x="20" y="112" width="161" height="46" rx="7" fill="#040d1a" stroke="#38bdf8" stroke-width="1"/>
+    <text x="28" y="130" fill="#7dd3fc" font-family="Consolas, monospace" font-size="10.5">• NtSuspendProcess</text>
+    <text x="28" y="146" fill="#7dd3fc" font-family="Consolas, monospace" font-size="10.5">• WFP Cut + Forensic UI</text>
+  </g>
+
+  <rect x="295" y="306" width="410" height="30" rx="8" fill="#07172e" stroke="#38bdf8" stroke-width="1"/>
+  <text x="315" y="325" fill="#7dd3fc" font-family="Consolas, monospace" font-size="11.5" font-weight="700">USER CONTROLS:  [ Kill Process ]   [ Let Go Once ]   [ Trust ]   [ Release Net ]</text>
+</svg>

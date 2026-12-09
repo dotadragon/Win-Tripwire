@@ -1,7 +1,4 @@
-cd C:\Users\karth\Desktop\T3-WintripWire
-
-@"
-node_modules/
+﻿node_modules/
 target/
 agent/target/
 app/src-tauri/target/
@@ -10,4 +7,9 @@ dev/ui-harness/.venv/
 __pycache__/
 *.log
 *.tmp
-"@ | Set-Content -Path .gitignore -Encoding UTF8
+AGENTS.md
+context.md
+OVERNIGHT_REPORT.md
+skills-lock.json
+package-lock.json
+SHA256SUMS.txt
