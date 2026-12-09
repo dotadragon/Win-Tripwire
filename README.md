@@ -14,7 +14,7 @@
 ## How Win-Tripwire Catches Infostealers
 
 <p align="center">
-  <img src="assets/catch-flow-3d.svg" alt="Win-Tripwire 3D Detection & Containment Flowchart" width="100%" />
+  <img src="assets/catch-flow-3d.svg?v=2" alt="Win-Tripwire 3D Detection & Containment Flowchart" width="100%" />
 </p>
 
 ### 4-Stage Real-Time Defense Pipeline
@@ -73,3 +73,4 @@ node .\bin\cli.js release
 ├── dev/            # Live trigger & multi-viewport verification scripts
 └── ui/             # Three.js 3D command deck & forensic report frontend
 ```
+
