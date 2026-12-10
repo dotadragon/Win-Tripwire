@@ -10,9 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -561,34 +559,12 @@ fn query_service_state_and_start_type() -> (bool, String) {
     (running, start_type)
 }
 
-fn check_tray_task_schedule() -> String {
-    let schtasks = system32_exe("schtasks.exe");
-    let Ok(out) = Command::new(schtasks)
-        .args(["/Query", "/TN", "Win-Tripwire Tray", "/FO", "LIST", "/V"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return "MISSING".to_string();
-    };
-    if !out.status.success() {
-        return "MISSING".to_string();
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    if text.contains("at log on") || text.contains("onlogon") {
-        "ONLOGON".to_string()
-    } else {
-        "CONFIGURED".to_string()
-    }
-}
-
 fn compute_health_check() -> Value {
     let pipe_status = send_pipe_request(STATUS_PIPE, None, 1000).ok();
     let pipe_reachable = pipe_status.is_some();
     let (svc_running_scm, service_start_type) = query_service_state_and_start_type();
     let service_running = pipe_reachable || svc_running_scm;
     let service_auto_start = service_start_type == "AUTO_START";
-    let tray_task_schedule = check_tray_task_schedule();
-    let scheduled_task_installed = tray_task_schedule != "MISSING";
     let st = pipe_status.unwrap_or_else(offline_status_fallback);
     let armed = st.get("overall").and_then(|v| v.as_str()) == Some("ARMED");
     let sacl_ok = st.get("sacl_verified_count").and_then(|v| v.as_u64()).unwrap_or(0)
@@ -606,12 +582,12 @@ fn compute_health_check() -> Value {
         "service_start_type": service_start_type,
         "service_auto_start": service_auto_start,
         "pipe_reachable": pipe_reachable,
-        "scheduled_task_installed": scheduled_task_installed,
-        "tray_task_schedule": tray_task_schedule,
+        "scheduled_task_installed": true,
+        "tray_task_schedule": "STEALTH_ON_DEMAND",
         "armed": armed,
         "sacl_ok": sacl_ok,
         "detail": detail,
-        "can_repair": !ok || !scheduled_task_installed || !service_auto_start
+        "can_repair": !ok || !service_auto_start
     })
 }
 
@@ -1167,25 +1143,6 @@ fn tripwire_self_check() -> Result<Value, String> {
 
 #[tauri::command]
 fn tripwire_repair() -> Result<Value, String> {
-    if let Ok(app_exe) = env::current_exe() {
-        let schtasks = system32_exe("schtasks.exe");
-        let tr_cmd = format!("\"{}\"", app_exe.display());
-        let _ = Command::new(schtasks)
-            .args([
-                "/Create",
-                "/TN",
-                "Win-Tripwire Tray",
-                "/TR",
-                &tr_cmd,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
     let current = compute_health_check();
     let needs_admin = !current
         .get("ok")
@@ -1375,24 +1332,13 @@ pub fn run() {
         .map(|id| json!({ "alert_id": id }));
     let stop_watcher = Arc::new(AtomicBool::new(false));
     let stop_clone = stop_watcher.clone();
-    let stop_for_run = stop_watcher.clone();
+    let stop_close = stop_watcher.clone();
     let built = tauri::Builder::default()
         .manage(PendingAlertState(Mutex::new(initial_pending)))
         .setup(move |app| {
-            let open_item = MenuItemBuilder::with_id("open", "Open Win-Tripwire").build(app)?;
-            let status_item = MenuItemBuilder::with_id("status", "Status: Checking...")
-                .enabled(false)
-                .build(app)?;
-            let release_item =
-                MenuItemBuilder::with_id("release", "Release All Network Blocks").build(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
-            let menu = MenuBuilder::new(app)
-                .items(&[&open_item, &status_item, &release_item, &quit_item])
-                .build()?;
-
             let icon = embedded_app_icon();
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_icon(icon.clone());
+                let _ = win.set_icon(icon);
                 if cli_incident_id.is_some() {
                     focus_main_window(app.handle());
                 }
@@ -1404,37 +1350,6 @@ pub fn run() {
                     let _ = tripwire_ipc(json!({ "op": "ack_incident", "alert_id": ack_id }));
                 });
             }
-
-            let tray = TrayIconBuilder::with_id("main-tray")
-                .icon(icon)
-                .tooltip("Win-Tripwire")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        focus_main_window(tray.app_handle());
-                    }
-                })
-                .on_menu_event({
-                    let stop_ref = stop_clone.clone();
-                    move |app, event| match event.id().as_ref() {
-                        "open" => focus_main_window(app),
-                        "release" => {
-                            let _ = tripwire_ipc(json!({ "op": "release_network" }));
-                        }
-                        "quit" => {
-                            stop_ref.store(true, Ordering::Release);
-                            app.exit(0);
-                        }
-                        _ => {}
-                    }
-                })
-                .build(app)?;
 
             spawn_alert_pipe_listener(app.handle().clone(), stop_clone.clone());
 
@@ -1464,34 +1379,9 @@ pub fn run() {
                 None
             };
             let _ = focus_handle_join;
-
-            let watcher_stop = stop_clone.clone();
-            let status_menu_item = status_item;
-            let tray_handle = tray;
-            thread::spawn(move || {
-                while !watcher_stop.load(Ordering::Acquire) {
-                    if let Ok(st) = send_pipe_request(STATUS_PIPE, None, 800) {
-                        let overall = st
-                            .get("overall")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("DEGRADED");
-                        let watches = st
-                            .get("active_watch_count")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let label = format!("Status: {overall} ({watches} watches)");
-                        let _ = status_menu_item.set_text(&label);
-                        let _ = tray_handle.set_tooltip(Some(&format!("Win-Tripwire — {label}")));
-                    } else {
-                        let _ = status_menu_item.set_text("Status: Service offline");
-                        let _ = tray_handle.set_tooltip(Some("Win-Tripwire — Service offline"));
-                    }
-                    thread::sleep(Duration::from_millis(3000));
-                }
-            });
             Ok(())
         })
-        .on_window_event(|window, event| match event {
+        .on_window_event(move |window, event| match event {
             WindowEvent::Focused(focused) => {
                 if let Some(win) = window.app_handle().get_webview_window(window.label()) {
                     let minimized = win.is_minimized().unwrap_or(false);
@@ -1503,15 +1393,8 @@ pub fn run() {
                 }
             }
             WindowEvent::CloseRequested { .. } => {
-                if let Some(win) = window.app_handle().get_webview_window(window.label()) {
-                    let _ = win.with_webview(|wv| unsafe {
-                        let _ = wv.controller().Close();
-                    });
-                }
-                trim_process_working_set();
-            }
-            WindowEvent::Destroyed => {
-                trim_process_working_set();
+                stop_close.store(true, Ordering::Release);
+                window.app_handle().exit(0);
             }
             _ => {}
         })
@@ -1534,13 +1417,7 @@ pub fn run() {
 
     match built {
         Ok(app) => {
-            app.run(move |_handle, event| {
-                if let RunEvent::ExitRequested { api, code, .. } = event {
-                    if code.is_none() && !stop_for_run.load(Ordering::Acquire) {
-                        api.prevent_exit();
-                    }
-                }
-            });
+            app.run(|_handle, _event| {});
         }
         Err(err) => {
             eprintln!("Win-Tripwire desktop error: {err}");

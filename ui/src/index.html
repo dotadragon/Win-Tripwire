@@ -677,20 +677,21 @@
     <dl class="kv-list">
       <div><dt>Offending Process</dt><dd class="mono" id="incidentModalProc">—</dd></div>
       <div><dt>PID / Start Time</dt><dd class="mono" id="incidentModalPid">—</dd></div>
+      <div><dt>Signer / SHA-256</dt><dd class="mono break-all" id="incidentModalSigSha">—</dd></div>
       <div><dt>Full Executable Path</dt><dd class="mono break-all" id="incidentModalExePath">—</dd></div>
       <div><dt>Bait Touched</dt><dd class="mono break-all" id="incidentModalBaitPath">—</dd></div>
     </dl>
 
     <div class="incident-modal-actions">
-      <button type="button" class="btn-danger btn-lg" id="modalKillProcessBtn">Kill Process</button>
+      <button type="button" class="btn-danger btn-lg" id="modalKillProcessBtn">Kill Process Tree</button>
       <button type="button" class="btn-secondary btn-lg" id="modalKeepFrozenBtn">Keep Frozen</button>
       <button type="button" class="btn-primary btn-lg" id="modalToggleNetworkBtn">Cut Network (WFP)</button>
       <button type="button" class="btn-secondary btn-lg" id="modalAllowOnceBtn">Allow Once</button>
     </div>
 
     <div class="incident-modal-footer">
-      <button type="button" class="btn-secondary btn-compact" id="modalTrustProcBtn">Trust Process</button>
-      <button type="button" class="btn-secondary btn-compact" id="modalInspectFullBtn">Inspect Full Forensics</button>
+      <button type="button" class="btn-secondary btn-compact" id="modalTrustProcBtn">Trust App</button>
+      <button type="button" class="btn-secondary btn-compact" id="modalInspectFullBtn">View Full Report</button>
     </div>
   </dialog>
 </body>

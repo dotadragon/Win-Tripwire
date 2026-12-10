@@ -295,11 +295,28 @@ def main() -> int:
 
             page.click("#modeNormalBtn")
             page.wait_for_timeout(120)
-            default_accent = page.evaluate(
-                "() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
+            normal_tokens = page.evaluate(
+                """() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    const bodyBg = getComputedStyle(document.body).backgroundColor;
+                    const cardBg = getComputedStyle(document.querySelector('.home-right-col .glass-card')).backgroundColor;
+                    const stops = Array.from(document.querySelectorAll('#homeTierControl .seg-btn')).map(b => b.textContent.trim());
+                    return {
+                        accent: cs.getPropertyValue('--accent').trim().toUpperCase(),
+                        bodyBg,
+                        cardBg,
+                        stops,
+                    };
+                }"""
             )
-            if default_accent.upper() != "#3B82F6":
-                errors.append(f"Expected Normal mode --accent=#3B82F6, got '{default_accent}'")
+            if normal_tokens["accent"] != "#FFB020":
+                errors.append(f"Expected Normal mode --accent=#FFB020, got '{normal_tokens['accent']}'")
+            if "12, 12, 14" not in normal_tokens["bodyBg"]:
+                errors.append(f"Expected Normal canvas bg #0C0C0E (rgb(12, 12, 14)), got '{normal_tokens['bodyBg']}'")
+            if normal_tokens["cardBg"] != "rgb(21, 21, 24)":
+                errors.append(f"Expected Normal card bg #151518 (rgb(21, 21, 24)), got '{normal_tokens['cardBg']}'")
+            if normal_tokens["stops"] != ["Alert only", "Balanced", "Strict"]:
+                errors.append(f"Expected segmented bar Alert only | Balanced | Strict, got {normal_tokens['stops']}")
 
             page.click("#modeCyberBtn")
             page.wait_for_timeout(180)
@@ -416,8 +433,8 @@ def main() -> int:
             print(f"PILL_ORBIT_3S: {pill_motion}")
             if pill_motion["pillCount"] == 0 or pill_motion["vanished"] > 0:
                 errors.append(f"Orbital pills vanished or missing during 3s orbit: {pill_motion}")
-            if pill_motion["maxDeltaPx"] >= 5.0:
-                errors.append(f"Orbital pill jump/teleport detected (maxDeltaPx >= 5): {pill_motion}")
+            if pill_motion["maxDeltaPx"] >= 2.0:
+                errors.append(f"Orbital pill jump/jitter detected (maxDeltaPx >= 2): {pill_motion}")
 
             for tier_val in ("balanced", "strict", "alert_only"):
                 page.click(f'#view-home .dial-stop-btn[data-tier="{tier_val}"]')
@@ -492,8 +509,8 @@ def main() -> int:
             page.click('button[data-theme-card="normal"]')
             page.wait_for_timeout(180)
             norm_accent = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
-            if norm_accent.upper() != "#3B82F6":
-                errors.append(f"[display] Expected live --accent=#3B82F6 after click, got '{norm_accent}'")
+            if norm_accent.upper() != "#FFB020":
+                errors.append(f"[display] Expected live --accent=#FFB020 after click, got '{norm_accent}'")
             if not page.locator("#upkeepServiceState").count() or not page.locator("#testAlertSoundBtn").count():
                 errors.append("[settings] Missing auto-start upkeep fields or #testAlertSoundBtn")
             issues = page.evaluate(DOM_AUDIT_JS)
@@ -598,6 +615,7 @@ def main() -> int:
                     '#modalToggleNetworkBtn',
                     '#modalAllowOnceBtn',
                     '#modalTrustProcBtn',
+                    '#modalInspectFullBtn',
                 ].map(sel => {
                     const el = document.querySelector(sel);
                     const r = el ? el.getBoundingClientRect() : null;

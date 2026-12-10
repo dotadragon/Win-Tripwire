@@ -42,7 +42,7 @@ use windows::Win32::System::RemoteDesktop::{
     WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSSendMessageW, WTS_CURRENT_SERVER_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, TerminateProcess,
+    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, TerminateProcess, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
 };
@@ -1091,7 +1091,11 @@ pub fn locate_tray_app_exe() -> Option<PathBuf> {
 }
 
 /// Tier 2: Spawns `Win-Tripwire.exe --incident <alert_id>` from Session 0 into the active user desktop session.
-pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> Result<u32, String> {
+fn spawn_user_process_in_active_session(
+    exe_path: &Path,
+    cmd_line: &str,
+    hide_window: bool,
+) -> Result<u32, String> {
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };
     if session_id == 0xFFFF_FFFF {
         return Err("No active console user session (WTSGetActiveConsoleSessionId)".to_string());
@@ -1104,7 +1108,7 @@ pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> R
     let env_ok = unsafe { CreateEnvironmentBlock(&mut env_block, user_token, false) }.is_ok();
 
     let mut desktop_wide: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
-    let mut cmd_wide: Vec<u16> = format!("\"{}\" --incident {}", exe_path.display(), alert_id)
+    let mut cmd_wide: Vec<u16> = cmd_line
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1128,11 +1132,14 @@ pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> R
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
-    let flags = if env_ok {
+    let mut flags = if env_ok {
         CREATE_UNICODE_ENVIRONMENT
     } else {
         Default::default()
     };
+    if hide_window {
+        flags |= CREATE_NO_WINDOW;
+    }
 
     let res = unsafe {
         CreateProcessAsUserW(
@@ -1172,6 +1179,103 @@ pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> R
         }
         Err(e) => Err(format!("CreateProcessAsUserW failed: {e}")),
     }
+}
+
+pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> Result<u32, String> {
+    let cmd = format!("\"{}\" --incident {}", exe_path.display(), alert_id);
+    spawn_user_process_in_active_session(exe_path, &cmd, false)
+}
+
+pub fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_base64_utf16le(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn build_toast_ps_script(title: &str, body: &str, urgent: bool) -> String {
+    let scenario = if urgent { " scenario=\"urgent\"" } else { "" };
+    let xml = format!(
+        "<toast{scenario}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_xml(title),
+        escape_xml(body)
+    );
+    let ps_xml = xml.replace('\'', "''");
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+         $doc = [Windows.Data.Xml.Dom.XmlDocument]::new(); \
+         $doc.LoadXml('{ps_xml}'); \
+         $aumid = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show([Windows.UI.Notifications.ToastNotification]::new($doc))"
+    )
+}
+
+/// Fires a native Windows 11 WinRT Toast notification into the active interactive user session.
+pub fn send_windows_toast_in_active_session(
+    title: &str,
+    body: &str,
+    urgent: bool,
+) -> Result<u32, String> {
+    let sys_root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ps_exe = sys_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let encoded = encode_base64_utf16le(&build_toast_ps_script(title, body, urgent));
+    let cmd = format!(
+        "\"{}\" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
+        ps_exe.display()
+    );
+    spawn_user_process_in_active_session(&ps_exe, &cmd, true)
+}
+
+/// Non-blocking fire-and-forget wrapper so WinRT toast dispatch never delays IPC or cascade timing.
+pub fn send_windows_toast_async(title: String, body: String, urgent: bool) {
+    let _ = thread::Builder::new()
+        .name("tripwire-toast".to_string())
+        .spawn(move || {
+            let _ = send_windows_toast_in_active_session(&title, &body, urgent);
+        });
 }
 
 /// Tier 3: Non-blocking OS native interactive desktop alert in the active console session via WTSSendMessageW.
@@ -2631,5 +2735,19 @@ mod tests {
         );
         assert!(collect_descendant_pids_from_edges(4, &edges).is_empty());
         assert!(suspend_verified_process_tree(4, 1).is_err());
+    }
+
+    #[test]
+    fn escapes_xml_and_encodes_toast_script_safely() {
+        assert_eq!(
+            escape_xml("<img src=x & 'quoted'>"),
+            "&lt;img src=x &amp; &apos;quoted&apos;&gt;"
+        );
+        let ps = build_toast_ps_script("Win-Tripwire <Alert>", "C:\\tmp\\a'b&c", true);
+        assert!(ps.contains("scenario=\"urgent\""));
+        assert!(ps.contains("&lt;Alert&gt;"));
+        assert!(ps.contains("a&apos;b&amp;c"));
+        let b64 = encode_base64_utf16le("OK");
+        assert_eq!(b64, "TwBLAA==");
     }
 }

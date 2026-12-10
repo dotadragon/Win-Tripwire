@@ -2,18 +2,24 @@ import * as THREE from "three";
 
 const THEMES = {
   normal: {
-    primary: 0x3b82f6,
-    secondary: 0x38bdf8,
-    alert: 0xef4444,
-    bg: 0x060911,
+    primary: 0xffb020,
+    secondary: 0xffb020,
+    alert: 0xf43f5e,
+    bg: 0x0c0c0e,
+    grid: 0xa1a1aa,
+    chassis: 0x151518,
     chroma: 0.0,
+    isNormal: true,
   },
   emerald_matrix: {
-    primary: 0x3b82f6,
-    secondary: 0x38bdf8,
-    alert: 0xef4444,
-    bg: 0x060911,
+    primary: 0xffb020,
+    secondary: 0xffb020,
+    alert: 0xf43f5e,
+    bg: 0x0c0c0e,
+    grid: 0xa1a1aa,
+    chassis: 0x151518,
     chroma: 0.0,
+    isNormal: true,
   },
   edgerunners: {
     primary: 0xfcee0a,
@@ -85,6 +91,26 @@ void main() {
   col += uSecondary * mG * 0.45;
   col += vec3(uAlert.r * max(0.0, mR - mB) * 1.9, 0.0, uSecondary.b * max(0.0, mB - mR) * 1.6);
   gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+const GRID_VERTEX = `
+varying vec2 vXZ;
+void main() {
+  vXZ = position.xz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const GRID_FRAGMENT = `
+precision mediump float;
+varying vec2 vXZ;
+uniform vec3 uColor;
+uniform float uOpacity;
+void main() {
+  float dist = length(vXZ);
+  float fade = smoothstep(6.2, 1.1, dist);
+  gl_FragColor = vec4(uColor, uOpacity * fade);
 }
 `;
 
@@ -238,10 +264,17 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
   const gridGeo = new THREE.BufferGeometry();
   gridGeo.setAttribute("position", new THREE.Float32BufferAttribute(gridPositions, 3));
-  const gridMat = new THREE.LineBasicMaterial({
-    color: THEMES.normal.primary,
+  const gridUniforms = {
+    uColor: { value: new THREE.Color(THEMES.normal.grid) },
+    uOpacity: { value: 0.12 },
+  };
+  let gridBaseOpacity = 0.12;
+  const gridMat = new THREE.ShaderMaterial({
+    vertexShader: GRID_VERTEX,
+    fragmentShader: GRID_FRAGMENT,
+    uniforms: gridUniforms,
     transparent: true,
-    opacity: 0.24,
+    depthWrite: false,
   });
   const gridLines = new THREE.LineSegments(gridGeo, gridMat);
   gridLines.position.set(-0.35, -0.78, 0);
@@ -265,7 +298,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const chassisGeo = mergeNormalizedParts(chassisParts);
   for (const part of chassisParts) part.dispose();
   const chassisMat = new THREE.MeshBasicMaterial({
-    color: 0x0b1224,
+    color: THEMES.normal.chassis,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
@@ -331,8 +364,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const attackArcAttr = new THREE.BufferAttribute(attackArcArr, 3);
   attackArcGeo.setAttribute("position", attackArcAttr);
   attackArcGeo.setDrawRange(0, ATTACK_ARC_SEGS * 2);
+  let isNormalMode = true;
   const attackArcMat = new THREE.LineBasicMaterial({
-    color: 0xff1e42,
+    color: 0xf43f5e,
     transparent: true,
     opacity: 0.0,
   });
@@ -342,7 +376,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const attackSpikeGeo = new THREE.OctahedronGeometry(0.115, 0);
   const attackSpikeMat = new THREE.MeshBasicMaterial({
-    color: 0xff1e42,
+    color: 0xf43f5e,
     transparent: true,
     opacity: 0.0,
   });
@@ -355,7 +389,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const counterBeamAttr = new THREE.BufferAttribute(counterBeamArr, 3);
   counterBeamGeo.setAttribute("position", counterBeamAttr);
   const counterBeamMat = new THREE.LineBasicMaterial({
-    color: 0x00f0ff,
+    color: THEMES.normal.primary,
     transparent: true,
     opacity: 0.0,
   });
@@ -365,7 +399,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const containmentCageGeo = new THREE.IcosahedronGeometry(0.24, 0);
   const containmentCageMat = new THREE.MeshBasicMaterial({
-    color: 0x00f0ff,
+    color: THEMES.normal.primary,
     wireframe: true,
     transparent: true,
     opacity: 0.0,
@@ -918,7 +952,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     bgUniforms.uChroma.value = palette.chroma;
     renderer.setClearColor(palette.bg, 1);
     if (scene.fog) scene.fog.color.setHex(palette.bg);
-    gridMat.color.setHex(palette.primary);
+    isNormalMode = Boolean(palette.isNormal);
+    gridBaseOpacity = isNormalMode ? 0.12 : 0.24;
+    gridUniforms.uColor.value.setHex(palette.grid ?? palette.primary);
+    gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * (bgUniforms.uGlow.value || 1.0));
+    chassisMat.color.setHex(palette.chassis ?? 0x0b1224);
     edgesMat.color.setHex(palette.secondary);
     shieldOuterMat.color.setHex(palette.primary);
     shieldInnerMat.color.setHex(palette.secondary);
@@ -926,6 +964,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     beamMat.color.setHex(palette.secondary);
     packetMat.color.setHex(palette.secondary);
     partMat.color.setHex(palette.primary);
+    attackArcMat.color.setHex(palette.alert);
+    attackSpikeMat.color.setHex(palette.alert);
+    const interceptHex = isNormalMode ? palette.primary : 0x00f0ff;
+    counterBeamMat.color.setHex(interceptHex);
+    containmentCageMat.color.setHex(interceptHex);
     currentPrimaryHex = palette.primary;
     currentSecondaryHex = palette.secondary;
     currentAlertHex = palette.alert;
@@ -1008,10 +1051,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       attackArcMat.opacity = 0.2 + p * 0.72;
       counterBeamLine.visible = false;
       containmentCageMesh.visible = false;
-      alertWaveMat.color.setHex(0xff1e42);
+      alertWaveMat.color.setHex(currentAlertHex);
     } else if (el < 1.5) {
       // Phase 2: Intercept & Freeze (0.7 - 1.5s)
       const p = (el - 0.7) / 0.8;
+      const interceptHex = isNormalMode ? currentPrimaryHex : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1, tz);
       attackSpikeMesh.rotation.set(el * 1.4, el * 1.1, 0);
       attackSpikeMesh.scale.setScalar(0.95);
@@ -1026,6 +1070,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       counterBeamArr[5] = tz;
       counterBeamAttr.needsUpdate = true;
       counterBeamLine.visible = true;
+      counterBeamMat.color.setHex(interceptHex);
       counterBeamMat.opacity = 0.94 - p * 0.15;
 
       containmentCageMesh.position.set(tx, ty + 0.1, tz);
@@ -1033,19 +1078,21 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       const cageScale = 0.55 + Math.min(1.0, p * 2.5) * 0.55;
       containmentCageMesh.scale.setScalar(cageScale);
       containmentCageMesh.visible = true;
+      containmentCageMat.color.setHex(interceptHex);
       containmentCageMat.opacity = 0.92;
 
-      shieldOuterMat.color.setHex(0x00f0ff);
-      shieldInnerMat.color.setHex(0x38bdf8);
+      shieldOuterMat.color.setHex(interceptHex);
+      shieldInnerMat.color.setHex(isNormalMode ? 0xfafafa : 0x38bdf8);
       shieldOuterMat.opacity = 0.92;
       shieldInnerMat.opacity = 0.95;
       shieldOuterRing.rotation.z += dtSec * 1.45;
       shieldInnerRing.rotation.z -= dtSec * 1.85;
-      alertWaveMat.color.setHex(0x00f0ff);
+      alertWaveMat.color.setHex(interceptHex);
     } else {
       // Phase 3: Neutralized (1.5 - 2.2s)
       const p = (el - 1.5) / 0.7;
       const fade = Math.max(0.0, 1.0 - p);
+      const interceptHex = isNormalMode ? currentPrimaryHex : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
       attackSpikeMesh.scale.setScalar(Math.max(0.01, 0.95 * fade));
       attackSpikeMat.opacity = fade * 0.85;
@@ -1057,7 +1104,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       containmentCageMesh.visible = fade > 0.05;
       containmentCageMat.opacity = fade * 0.85;
 
-      scratchColor.setHex(0x00f0ff).lerp(armedColor, p);
+      scratchColor.setHex(interceptHex).lerp(armedColor, p);
       shieldOuterMat.color.setHex(currentPrimaryHex);
       shieldInnerMat.color.copy(scratchColor);
       alertWaveMat.color.setHex(currentAlertHex);
@@ -1067,7 +1114,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   function setBrightness(level) {
     const val = BRIGHTNESS[level] ?? BRIGHTNESS.balanced;
     bgUniforms.uGlow.value = val;
-    gridMat.opacity = Math.min(0.5, 0.24 * val);
+    gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * val);
     edgesMat.opacity = Math.min(0.95, 0.78 * val);
     baseShieldOuterOpacity = Math.min(0.82, 0.52 * val);
     baseShieldInnerOpacity = Math.min(0.86, 0.56 * val);

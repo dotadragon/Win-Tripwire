@@ -1046,6 +1046,34 @@ fn spawn_alert_cascade_worker(
     let handle = thread::spawn(move || {
         let mut last_tier2_spawn: Option<Instant> = None;
         while let Ok(alert) = rx.recv() {
+            // Immediate non-blocking Windows 11 Toast notification into the active interactive session.
+            let proc_path = alert
+                .process
+                .verified_exe_path
+                .as_deref()
+                .unwrap_or(&alert.process.event_process_name);
+            let proc_short = Path::new(proc_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| proc_path.to_string());
+            let bait_short = Path::new(&alert.decoy_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| alert.decoy_path.clone());
+            let containment = match (alert.verdict.as_str(), alert.network_cut) {
+                ("frozen", true) => "Frozen + Network Cut",
+                ("frozen", false) => "Frozen",
+                (_, true) => "Alert + Network Cut",
+                _ => "Alert Recorded",
+            };
+            response::send_windows_toast_async(
+                format!("Win-Tripwire Alert — {proc_short} (PID {})", alert.process.pid),
+                format!(
+                    "Bait: {bait_short}\nContainment: {containment} · Action required — opening Win-Tripwire report"
+                ),
+                true,
+            );
+
             // Tier 4: Durable queue immediately on disk before delivery attempts.
             response::enqueue_pending_incident(&data_dir, &alert);
 
@@ -3456,6 +3484,14 @@ fn run_safe_test_roundtrip(
     let total_ms = t0.elapsed().as_millis() as u64;
     let _ = fs::remove_file(&bait);
     let ok = oplock_confirmed || evt4663_confirmed;
+    if ok {
+        let op_str = oplock_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "n/a".into());
+        response::send_windows_toast_async(
+            "Win-Tripwire Safe Test Passed".to_string(),
+            format!("Caught & contained in {total_ms} ms (Oplock {op_str})"),
+            false,
+        );
+    }
     response::append_debug_log(
         data_dir,
         &format!(

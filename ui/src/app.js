@@ -3,13 +3,13 @@ import { initTripwireScene } from "./scene.js";
 
 const THEME_PALETTES = {
   normal: {
-    accent: "#3B82F6",
-    accentBright: "#38BDF8",
-    accentInk: "#F8FBFF",
-    cyan: "#0EA5E9",
-    magenta: "#EF4444",
-    bg: "#060911",
-    bg2: "#0A101D",
+    accent: "#FFB020",
+    accentBright: "#FFB020",
+    accentInk: "#0C0C0E",
+    cyan: "#FFB020",
+    magenta: "#F43F5E",
+    bg: "#0C0C0E",
+    bg2: "#0C0C0E",
     mode: "normal",
   },
   edgerunners: {
@@ -601,7 +601,7 @@ function renderSparkline(daily30d) {
     circle.setAttribute("cx", c.x.toFixed(1));
     circle.setAttribute("cy", c.y.toFixed(1));
     circle.setAttribute("r", c.p.caught > 0 ? "4.5" : "3");
-    circle.setAttribute("fill", c.p.caught > 0 ? "#38bdf8" : "var(--accent-bright)");
+    circle.setAttribute("fill", c.p.caught > 0 ? "var(--accent)" : "var(--accent-bright)");
     circle.addEventListener("mouseenter", () => {
       els.sparklineTooltip.textContent = `${c.p.date}: ${c.p.harmless} harmless, ${c.p.caught} caught`;
       els.sparklineTooltip.classList.add("visible");
@@ -626,9 +626,9 @@ function renderAutoStartHealth(check) {
   const svcState = check.service_running
     ? `RUNNING · ${check.service_start_type || "AUTO_START"}`
     : `STOPPED · ${check.service_start_type || "UNKNOWN"}`;
-  const trayState = check.scheduled_task_installed
-    ? `Win-Tripwire Tray · ${check.tray_task_schedule || "ONLOGON"}`
-    : "Missing (Run Repair Auto-Start)";
+  const trayState = check.tray_task_schedule === "STEALTH_ON_DEMAND" || !check.tray_task_schedule
+    ? "Stealth Service (No Tray Icon)"
+    : `Win-Tripwire · ${check.tray_task_schedule}`;
   setText(els.upkeepServiceState, svcState);
   setText(els.upkeepTrayTaskState, trayState);
 }
@@ -642,7 +642,6 @@ function renderSelfRepairState(check) {
   const missing = [];
   if (!check.service_running) missing.push("WinTripwire service stopped");
   if (!check.sacl_ok) missing.push("SACL/decoys incomplete");
-  if (IS_TAURI && !check.scheduled_task_installed) missing.push("ONLOGON tray task absent");
   setText(
     els.selfRepairTitle,
     missing.length ? `Protection setup degraded: ${missing.join(", ")}` : "Protection setup needs attention"
@@ -705,6 +704,8 @@ function syncIncidentActionModalContent(alert) {
   setText(els.incidentModalLatency, `Detected in ${alert.detection_latency_ms ?? 12} ms`);
   setText(els.incidentModalProc, procName);
   setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "exited"}`);
+  const sigText = `${p.signature_status || "Unverified"}${p.exe_sha256 ? ` · ${p.exe_sha256}` : ""}`;
+  setText(document.getElementById("incidentModalSigSha"), sigText);
   setText(els.incidentModalExePath, procPath);
   setText(els.incidentModalBaitPath, alert.decoy_path || "—");
 
