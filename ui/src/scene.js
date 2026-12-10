@@ -509,6 +509,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   let currentPrimaryHex = THEMES.normal.primary;
   let currentSecondaryHex = THEMES.normal.secondary;
   let currentAlertHex = THEMES.normal.alert;
+  let activeThreatGroup = "";
+  let activeThreatPath = "";
   const safeTestSeq = {
     active: false,
     elapsed: 0,
@@ -517,6 +519,13 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     spawnX: -2.4,
     spawnY: 1.45,
     spawnZ: 1.85,
+  };
+  const actionSeq = {
+    active: false,
+    kind: "kill",
+    elapsed: 0,
+    duration: 1.4,
+    targetIdx: 0,
   };
   const pillButtons = [];
   let cachedBounds = null;
@@ -597,7 +606,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       const z = oz * 0.92;
       node.pos.set(x, y, z);
 
-      const hoverBoost = idx === hoveredNodeIdx ? 1.32 : 1.0;
+      const threatPulse = node.threat ? (0.5 + 0.5 * Math.sin(timeSec * 6.5)) : 0;
+      const hoverBoost = (idx === hoveredNodeIdx ? 1.32 : 1.0) * (1.0 + threatPulse * 0.22);
       scratchObj.position.set(x, y, z);
       scratchObj.rotation.set(timeSec * 0.45 + idx, a * 1.2, 0);
       scratchObj.scale.setScalar(hoverBoost);
@@ -608,11 +618,17 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         if (safeTestSeq.elapsed < 0.72) {
           scratchColor.setHex(0xff1e42);
         } else if (safeTestSeq.elapsed < 1.55) {
-          scratchColor.setHex(0x00f0ff);
+          scratchColor.setHex(isNormalMode ? 0xfafafa : 0x00f0ff);
         } else {
           const blend = (safeTestSeq.elapsed - 1.55) / 0.65;
-          scratchColor.setHex(0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
+          scratchColor.setHex(isNormalMode ? 0xfafafa : 0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
         }
+      } else if (actionSeq.active && idx === actionSeq.targetIdx) {
+        const p = Math.min(1, actionSeq.elapsed / actionSeq.duration);
+        const startHex = actionSeq.kind === "netcut" || actionSeq.kind === "freeze" ? (isNormalMode ? 0xfafafa : 0x00f0ff) : 0xf43f5e;
+        scratchColor.setHex(startHex).lerp(armedColor, Math.min(1, p * 1.15));
+      } else if (node.threat) {
+        scratchColor.setHex(0xf43f5e).lerp(missingColor, threatPulse * 0.4);
       } else {
         scratchColor.copy(node.missing ? missingColor : armedColor);
       }
@@ -682,13 +698,16 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       if (!existing) {
         grouped.set(meta.groupKey, {
           path: item.path,
+          groupKey: meta.groupKey,
           label: meta.label,
           missing: isMissing,
+          threat: isThreatPath(item.path, meta.groupKey),
           count: 1,
         });
       } else {
         existing.count += 1;
         if (isMissing) existing.missing = true;
+        if (isThreatPath(item.path, meta.groupKey)) existing.threat = true;
         if (item.path.toLowerCase() === selectedPath) existing.path = item.path;
       }
     }
@@ -697,8 +716,10 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
     currentNodes = list.map((d, idx) => ({
       path: d.path,
+      groupKey: d.groupKey,
       label: d.count > 1 ? `${d.label} (${d.count})` : d.label,
       missing: d.missing,
+      threat: d.threat,
       baseAngle: (idx / Math.max(1, count)) * Math.PI * 2 + 0.35,
       pos: new THREE.Vector3(),
     }));
@@ -718,9 +739,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     shown.forEach((node, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `bait-pill${node.path.toLowerCase() === selectedPath ? " selected" : ""}`;
+      btn.className = `bait-pill${node.path.toLowerCase() === selectedPath ? " selected" : ""}${node.threat ? " threat" : ""}`;
       const dot = document.createElement("span");
-      dot.className = `bait-dot${node.missing ? " missing" : ""}`;
+      dot.className = `bait-dot${node.missing ? " missing" : ""}${node.threat ? " threat" : ""}`;
       const txt = document.createElement("span");
       txt.textContent = node.label;
       btn.append(dot, txt);
@@ -981,8 +1002,51 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     themeGlideKick = 0.6;
   }
 
+  function inferGroupKeyFromPath(decoyPath) {
+    const low = String(decoyPath || "").toLowerCase();
+    if (!low) return "";
+    if (low.includes("chrome") || low.includes("edge") || low.includes("brave") || low.includes("login data") || low.includes("cookies")) return "browsers";
+    if (low.includes("discord") || low.includes("telegram") || low.includes(".ldb")) return "social";
+    if (low.includes("steam") || low.includes("roblox") || low.includes("epic")) return "games";
+    if (low.includes(".ssh") || low.includes("id_ed25519") || low.includes("id_rsa")) return "ssh";
+    if (low.includes(".aws") || low.includes("credentials")) return "cloud";
+    if (low.includes("exodus") || low.includes("electrum") || low.includes("atomic") || low.includes("wallet") || low.includes("seed")) return "wallet";
+    if (low.includes(".env") || low.includes("password")) return "env";
+    return "";
+  }
+
+  function isThreatPath(pathStr, groupKey) {
+    if (!activeThreatPath && !activeThreatGroup) return false;
+    const pLow = String(pathStr || "").toLowerCase();
+    return (activeThreatPath && pLow === activeThreatPath) || (activeThreatGroup && groupKey === activeThreatGroup);
+  }
+
+  function applyThreatHighlightToDom() {
+    for (const item of pillButtons) {
+      item.node.threat = isThreatPath(item.node.path, item.node.groupKey);
+      item.btn.classList.toggle("threat", item.node.threat);
+      const dot = item.btn.querySelector(".bait-dot");
+      if (dot) dot.classList.toggle("threat", item.node.threat);
+    }
+  }
+
+  function setActiveThreat(decoyPath) {
+    activeThreatPath = String(decoyPath || "").toLowerCase();
+    activeThreatGroup = inferGroupKeyFromPath(decoyPath);
+    applyThreatHighlightToDom();
+  }
+
+  function resolveNodeIdxForPath(decoyPath) {
+    if (currentNodes.length === 0) return 0;
+    const pLow = String(decoyPath || "").toLowerCase();
+    const gKey = inferGroupKeyFromPath(decoyPath);
+    const idx = currentNodes.findIndex((n) => (pLow && n.path.toLowerCase() === pLow) || (gKey && n.groupKey === gKey));
+    return idx >= 0 ? idx : 0;
+  }
+
   function triggerSafeTestSequence() {
     if (reducedMotion || currentNodes.length === 0) return;
+    actionSeq.active = false;
     const targetIdx = currentNodes.length > 2 ? 1 : 0;
     const tgt = currentNodes[targetIdx];
     safeTestSeq.active = true;
@@ -993,6 +1057,98 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     safeTestSeq.spawnZ = tgt.pos.z + 1.15;
     alertWaveProgress = 0.0;
     boostUntil = performance.now() + 2400;
+  }
+
+  function triggerActionSequence(kind, decoyPath) {
+    const clearThreat = kind === "kill" || kind === "allow" || kind === "trust";
+    if (clearThreat) {
+      setActiveThreat(null);
+    } else if (decoyPath) {
+      setActiveThreat(decoyPath);
+    }
+    if (reducedMotion || currentNodes.length === 0) return;
+    safeTestSeq.active = false;
+    actionSeq.active = true;
+    actionSeq.kind = kind || "kill";
+    actionSeq.elapsed = 0;
+    actionSeq.targetIdx = resolveNodeIdxForPath(decoyPath);
+    alertWaveProgress = 0.0;
+    boostUntil = performance.now() + 1600;
+  }
+
+  function updateActionSequence(dtSec) {
+    if (!actionSeq.active) return;
+    actionSeq.elapsed += dtSec;
+    const el = actionSeq.elapsed;
+    const tgt = currentNodes[actionSeq.targetIdx];
+    if (!tgt || el >= actionSeq.duration) {
+      actionSeq.active = false;
+      attackSpikeMesh.visible = false;
+      attackArcLines.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.setHex(currentSecondaryHex);
+      alertWaveMat.color.setHex(currentAlertHex);
+      return;
+    }
+
+    const p = Math.min(1.0, el / actionSeq.duration);
+    const fade = 1.0 - p;
+    const tx = tgt.pos.x;
+    const ty = tgt.pos.y;
+    const tz = tgt.pos.z;
+    const accentHex = isNormalMode ? 0xfafafa : 0x00f0ff;
+
+    attackArcLines.visible = false;
+    if (actionSeq.kind === "kill") {
+      // Dissolve crimson spike + brief burst cage + shield ring snap
+      attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.35, tz);
+      attackSpikeMesh.rotation.set(el * 9.0, el * 7.0, 0);
+      attackSpikeMesh.scale.setScalar(Math.max(0.01, (1.15 - p * 1.15)));
+      attackSpikeMat.opacity = fade * 0.92;
+      attackSpikeMesh.visible = fade > 0.06;
+      counterBeamLine.visible = false;
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.scale.setScalar(0.85 + p * 0.75);
+      containmentCageMat.color.setHex(0xf43f5e);
+      containmentCageMat.opacity = fade * 0.85;
+      containmentCageMesh.visible = fade > 0.08;
+      shieldOuterMat.color.setHex(p < 0.4 ? 0xf43f5e : accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+      shieldOuterRing.rotation.z += dtSec * (2.2 * fade);
+    } else if (actionSeq.kind === "netcut" || actionSeq.kind === "freeze") {
+      // Containment counter-beam + perimeter lock ring
+      attackSpikeMesh.visible = false;
+      counterBeamArr[0] = hubX;
+      counterBeamArr[1] = hubY + 0.14;
+      counterBeamArr[2] = 0;
+      counterBeamArr[3] = tx;
+      counterBeamArr[4] = ty;
+      counterBeamArr[5] = tz;
+      counterBeamAttr.needsUpdate = true;
+      counterBeamLine.visible = true;
+      counterBeamMat.color.setHex(accentHex);
+      counterBeamMat.opacity = Math.sin(p * Math.PI) * 0.92;
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.rotation.set(el * 2.4, -el * 3.0, 0);
+      containmentCageMesh.scale.setScalar(0.9 + Math.sin(p * Math.PI) * 0.25);
+      containmentCageMat.color.setHex(accentHex);
+      containmentCageMat.opacity = Math.sin(p * Math.PI) * 0.92;
+      containmentCageMesh.visible = true;
+      shieldOuterMat.color.setHex(accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+      shieldOuterRing.rotation.z += dtSec * 1.6;
+      shieldInnerRing.rotation.z -= dtSec * 2.0;
+    } else {
+      // Allow / Trust calm release wave
+      attackSpikeMesh.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+    }
+    alertWaveMat.color.setHex(actionSeq.kind === "kill" ? 0xf43f5e : accentHex);
   }
 
   function updateSafeTestSequence(dtSec) {
@@ -1192,6 +1348,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
       updateOrbitTransforms(t);
       updateSafeTestSequence(dtSec);
+      updateActionSequence(dtSec);
 
       if (alertWaveProgress < 1.0) {
         alertWaveProgress = Math.min(1.0, alertWaveProgress + dtSec * 1.15);
@@ -1338,6 +1495,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     },
     triggerChromaPulse,
     triggerSafeTestSequence,
+    triggerActionSequence,
+    setActiveThreat,
     getFps: () => fps,
     dispose() {
       stopLoop();

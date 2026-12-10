@@ -171,6 +171,22 @@ html[data-mode="cyberpunk"] .workstation-hud {
   text-shadow: var(--chroma-split);
 }
 
+@keyframes threatCrimsonPulse {
+  0%, 100% { box-shadow: 0 0 8px rgba(244, 63, 94, 0.45); border-color: rgba(244, 63, 94, 0.72); }
+  50% { box-shadow: 0 0 18px rgba(244, 63, 94, 0.88); border-color: #f43f5e; }
+}
+
+.bait-pill.threat {
+  border-color: #f43f5e;
+  background: rgba(244, 63, 94, 0.16);
+  animation: threatCrimsonPulse 1.15s ease-in-out infinite;
+}
+
+.bait-dot.threat {
+  background: #f43f5e;
+  box-shadow: 0 0 10px #f43f5e;
+}
+
 html[data-mode="cyberpunk"] .bait-pill:hover,
 html[data-mode="cyberpunk"] .bait-pill.selected {
   border-color: var(--accent);
@@ -1620,10 +1636,52 @@ input[type="url"] {
   color: var(--accent);
 }
 
+.incident-state-badge.killed {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(244, 63, 94, 0.48);
+  color: #fda4af;
+}
+
+.incident-state-badge.trusted {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.35);
+  color: #fafafa;
+}
+
 .incident-state-badge.netcut {
   background: rgba(244, 63, 94, 0.18);
   border-color: var(--danger);
   color: #fda4af;
+}
+
+.incident-action-feedback {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
+.incident-action-feedback.success {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.12);
+  color: #fafafa;
+}
+
+.incident-action-feedback.error {
+  border-color: var(--danger);
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+}
+
+.incident-modal-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .incident-modal-actions {

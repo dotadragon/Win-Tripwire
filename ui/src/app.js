@@ -118,6 +118,8 @@ const state = {
   ws: null,
   wsRetryMs: 1000,
   wsTimer: 0,
+  modalAutoCloseTimer: 0,
+  modalBusy: false,
   disposed: false,
   soundMuted: localStorage.getItem("tripwire_alert_sound_muted") === "1",
 };
@@ -280,6 +282,7 @@ const els = {
   modalTrustProcBtn: document.getElementById("modalTrustProcBtn"),
   modalInspectFullBtn: document.getElementById("modalInspectFullBtn"),
   incidentModalCloseBtn: document.getElementById("incidentModalCloseBtn"),
+  incidentActionFeedback: document.getElementById("incidentActionFeedback"),
 };
 
 const sceneCtrl = initTripwireScene(els.canvas, els.pillsLayer, (baitPath) => {
@@ -388,7 +391,10 @@ function syncHashForState() {
 function switchView(viewName, syncHash = true) {
   state.activeView = viewName;
   for (const b of document.querySelectorAll(".rail-btn")) {
-    b.classList.toggle("active", b.dataset.view === viewName);
+    b.classList.toggle(
+      "active",
+      b.dataset.view === viewName || (viewName === "incident" && b.dataset.view === "history")
+    );
   }
   for (const v of document.querySelectorAll(".view")) {
     v.classList.toggle("active", v.id === `view-${viewName}`);
@@ -679,7 +685,46 @@ function unlockBodyAfterModal() {
   }
 }
 
+function clearIncidentAutoCloseTimer() {
+  if (state.modalAutoCloseTimer) {
+    window.clearTimeout(state.modalAutoCloseTimer);
+    state.modalAutoCloseTimer = 0;
+  }
+}
+
+function setIncidentModalFeedback(msg, kind = "success") {
+  const el = els.incidentActionFeedback;
+  if (!el) return;
+  if (!msg) {
+    el.textContent = "";
+    el.className = "incident-action-feedback hidden";
+    return;
+  }
+  el.textContent = msg;
+  el.className = `incident-action-feedback ${kind}`;
+}
+
+function setIncidentModalBusy(activeBtn, busy) {
+  state.modalBusy = Boolean(busy);
+  const btns = [
+    els.modalKillProcessBtn,
+    els.modalKeepFrozenBtn,
+    els.modalToggleNetworkBtn,
+    els.modalAllowOnceBtn,
+    els.modalTrustProcBtn,
+  ];
+  for (const b of btns) {
+    if (!b) continue;
+    if (busy) b.disabled = true;
+  }
+  if (busy && activeBtn) {
+    setText(activeBtn, "Working...");
+  }
+}
+
 function closeIncidentActionModal() {
+  clearIncidentAutoCloseTimer();
+  state.modalBusy = false;
   if (!els.incidentActionModal) return;
   if (typeof els.incidentActionModal.close === "function") {
     if (els.incidentActionModal.open) els.incidentActionModal.close();
@@ -697,19 +742,28 @@ function syncIncidentActionModalContent(alert) {
   const isFrozen = alert.verdict === "frozen";
   const isKilled = alert.verdict === "killed";
   const isLetGo = alert.verdict === "let_go";
+  const isTrusted = alert.verdict === "trusted" || Boolean(alert.trusted);
   const netCut = Boolean(alert.network_cut);
   const sev = String(alert.threat?.severity || "alert").toUpperCase();
 
   setText(els.incidentModalSeverity, `${sev} CONTAINMENT ALERT`);
   setText(
     els.incidentModalTitle,
-    isKilled ? `${procName} Terminated` : isFrozen ? `${procName} Frozen` : `Decoy Triggered: ${procName}`
+    isKilled
+      ? `${procName} Terminated`
+      : isTrusted
+        ? `${procName} Trusted`
+        : isFrozen
+          ? `${procName} Frozen`
+          : `Decoy Triggered: ${procName}`
   );
   setText(
     els.incidentModalFreezeBadge,
-    isKilled ? "KILLED" : isFrozen ? "FROZEN" : isLetGo ? "ALLOWED ONCE" : "ALERT"
+    isKilled ? "KILLED" : isTrusted ? "TRUSTED" : isFrozen ? "FROZEN" : isLetGo ? "ALLOWED ONCE" : "ALERT"
   );
   setClass(els.incidentModalFreezeBadge, "frozen", isFrozen);
+  setClass(els.incidentModalFreezeBadge, "killed", isKilled);
+  setClass(els.incidentModalFreezeBadge, "trusted", isTrusted || isLetGo);
   setText(els.incidentModalNetBadge, netCut ? "NETWORK CUT (WFP)" : "NETWORK ACTIVE");
   setClass(els.incidentModalNetBadge, "netcut", netCut);
   setText(els.incidentModalLatency, `Detected in ${alert.detection_latency_ms ?? 12} ms`);
@@ -720,17 +774,28 @@ function syncIncidentActionModalContent(alert) {
   setText(els.incidentModalExePath, procPath);
   setText(els.incidentModalBaitPath, alert.decoy_path || "—");
 
-  els.modalKillProcessBtn.disabled = isKilled;
-  els.modalKeepFrozenBtn.disabled = isKilled || isLetGo;
-  setText(els.modalKeepFrozenBtn, isFrozen ? "Keep Frozen" : "Freeze Process");
+  els.modalKillProcessBtn.disabled = state.modalBusy || isKilled;
+  setText(els.modalKillProcessBtn, isKilled ? "✓ Process Killed" : "Kill Process Tree");
+  els.modalKeepFrozenBtn.disabled = state.modalBusy || isKilled || isLetGo || isTrusted;
+  setText(els.modalKeepFrozenBtn, isKilled ? "Process Terminated" : isFrozen ? "Keep Frozen" : "Freeze Process");
+  els.modalToggleNetworkBtn.disabled = state.modalBusy;
   setText(els.modalToggleNetworkBtn, netCut ? "Release Network (WFP)" : "Cut Network (WFP)");
+  els.modalAllowOnceBtn.disabled = state.modalBusy || isKilled || isLetGo || isTrusted;
+  setText(els.modalAllowOnceBtn, isLetGo ? "✓ Allowed Once" : "Allow Once");
+  els.modalTrustProcBtn.disabled = state.modalBusy || isTrusted;
+  setText(els.modalTrustProcBtn, isTrusted ? "✓ App Trusted" : "Trust App");
 }
 
 function openIncidentActionModal(alert) {
   if (!alert || !els.incidentActionModal) return;
+  clearIncidentAutoCloseTimer();
+  state.modalBusy = false;
   state.selectedIncident = alert;
   state.liveBannerAlert = alert;
+  setIncidentModalFeedback("");
   syncIncidentActionModalContent(alert);
+  const resolved = alert.verdict === "killed" || alert.verdict === "let_go" || alert.verdict === "trusted";
+  sceneCtrl.setActiveThreat(resolved ? null : alert.decoy_path);
   if (!els.incidentActionModal.open) {
     state.previewReturnFocus = document.activeElement;
     lockBodyForModal();
@@ -1456,80 +1521,154 @@ function wireControls() {
     els.incidentRawReport.classList.toggle("hidden");
   });
 
-  async function runKillIncident(alert) {
-    if (!alert) return;
-    alert.verdict = "killed";
-    alert.network_cut = false;
-    syncIncidentActionModalContent(alert);
-    if (state.activeView === "incident") openIncidentDetail(alert);
+  async function runKillIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Terminating offending process tree...", "working");
+    }
     try {
       await sendIpc({ op: "kill_process", alert_id: alert.alert_id });
       await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "killed";
+      alert.network_cut = false;
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("kill", alert.decoy_path);
+      const pid = alert.process?.pid || 0;
+      const doneMsg = `✓ Action taken: Process tree terminated (PID ${pid})`;
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast("Process terminated and incident resolved.");
+      showToast(doneMsg);
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
   }
 
-  async function runLetGoIncident(alert) {
-    if (!alert) return;
-    alert.verdict = "let_go";
-    alert.network_cut = false;
-    syncIncidentActionModalContent(alert);
-    if (state.activeView === "incident") openIncidentDetail(alert);
+  async function runLetGoIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Allowing process once...", "working");
+    }
     try {
       await sendIpc({ op: "let_go_once", alert_id: alert.alert_id });
       await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "let_go";
+      alert.network_cut = false;
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("allow", alert.decoy_path);
+      const doneMsg = "✓ Action taken: Allowed once";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast("Process released once and temporary network blocks cleared.");
+      showToast("✓ Allowed once and temporary network blocks cleared.");
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
   }
 
-  async function runKeepFrozenIncident(alert) {
-    if (!alert) return;
+  async function runKeepFrozenIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Confirming NtSuspendProcess freeze...", "working");
+    }
     try {
       if (alert.verdict !== "frozen") {
         await sendIpc({ op: "freeze_process", alert_id: alert.alert_id });
         alert.verdict = "frozen";
       }
       await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      state.modalBusy = false;
       syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("freeze", alert.decoy_path);
+      const doneMsg = "✓ Action taken: Process frozen";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      closeIncidentActionModal();
-      showToast("Process remains frozen via NtSuspendProcess.");
+      showToast("✓ Process remains frozen via NtSuspendProcess.");
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
   }
 
-  async function runToggleNetworkIncident(alert) {
-    if (!alert) return;
+  async function runToggleNetworkIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
     const cutting = !alert.network_cut;
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback(
+        cutting ? "Working... Applying WFP outbound block..." : "Working... Releasing WFP network block...",
+        "working"
+      );
+    }
     try {
       await sendIpc({
         op: cutting ? "cut_network" : "release_network",
         alert_id: alert.alert_id,
       });
       alert.network_cut = cutting;
+      state.modalBusy = false;
       syncIncidentActionModalContent(alert);
       if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence(cutting ? "netcut" : "allow", alert.decoy_path);
+      const doneMsg = cutting
+        ? "✓ Action taken: Outbound network blocked (WFP)"
+        : "✓ Action taken: Outbound network released (WFP)";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast(cutting ? "Blocked outbound network via WFP." : "Released WFP network isolation filters.");
+      showToast(doneMsg);
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
   }
 
-  async function runTrustIncident(alert) {
-    if (!alert) return;
+  async function runTrustIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
     const p = alert.process || {};
     const exePath = p.verified_exe_path || p.event_process_name;
     if (!exePath) {
       showToast("Executable path unavailable for trust rule.", true);
       return;
+    }
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Locking SHA-256 trust rule...", "working");
     }
     const pname = exePath.split("\\").pop() || exePath;
     try {
@@ -1541,14 +1680,27 @@ function wireControls() {
       });
       await sendIpc({ op: "let_go_once", alert_id: alert.alert_id }).catch(() => {});
       await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
-      alert.verdict = "let_go";
+      alert.verdict = "trusted";
+      alert.trusted = true;
       alert.network_cut = false;
       if (res.config && state.snapshot) state.snapshot.config = res.config;
+      state.modalBusy = false;
       syncIncidentActionModalContent(alert);
       if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("trust", alert.decoy_path);
+      const doneMsg = `✓ Action taken: App trusted (${pname})`;
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast(`Trusted ${pname} and released process.`);
+      showToast(`✓ Trusted ${pname} and released process.`);
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
   }
@@ -1578,14 +1730,24 @@ function wireControls() {
     els.incidentActionModal.addEventListener("click", (e) => {
       if (e.target === els.incidentActionModal) closeIncidentActionModal();
     });
-    els.modalKillProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident));
-    els.modalKeepFrozenBtn.addEventListener("click", () => runKeepFrozenIncident(state.selectedIncident));
-    els.modalToggleNetworkBtn.addEventListener("click", () => runToggleNetworkIncident(state.selectedIncident));
-    els.modalAllowOnceBtn.addEventListener("click", () => runLetGoIncident(state.selectedIncident));
-    els.modalTrustProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident));
+    els.modalKillProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident, els.modalKillProcessBtn));
+    els.modalKeepFrozenBtn.addEventListener("click", () => runKeepFrozenIncident(state.selectedIncident, els.modalKeepFrozenBtn));
+    els.modalToggleNetworkBtn.addEventListener("click", () => runToggleNetworkIncident(state.selectedIncident, els.modalToggleNetworkBtn));
+    els.modalAllowOnceBtn.addEventListener("click", () => runLetGoIncident(state.selectedIncident, els.modalAllowOnceBtn));
+    els.modalTrustProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident, els.modalTrustProcBtn));
     els.modalInspectFullBtn.addEventListener("click", () => {
+      const targetId = state.selectedIncident?.alert_id;
+      const liveAlert = (state.snapshot?.alerts || []).find((a) => a.alert_id === targetId) || state.selectedIncident;
+      state.previewReturnFocus = null;
       closeIncidentActionModal();
-      if (state.selectedIncident) openIncidentDetail(state.selectedIncident);
+      if (liveAlert) {
+        openIncidentDetail(liveAlert);
+        window.requestAnimationFrame(() => {
+          document.getElementById("view-incident")?.scrollIntoView({ block: "start", behavior: "instant" });
+          lenis.scrollTo(0, { immediate: true });
+          if (mainScrollEl) mainScrollEl.scrollTop = 0;
+        });
+      }
     });
   }
 
