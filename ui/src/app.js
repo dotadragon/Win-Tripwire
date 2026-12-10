@@ -3,10 +3,10 @@ import { initTripwireScene } from "./scene.js";
 
 const THEME_PALETTES = {
   normal: {
-    accent: "#FFB020",
-    accentBright: "#FFB020",
+    accent: "#FAFAFA",
+    accentBright: "#E4E4E7",
     accentInk: "#0C0C0E",
-    cyan: "#FFB020",
+    cyan: "#A1A1AA",
     magenta: "#F43F5E",
     bg: "#0C0C0E",
     bg2: "#0C0C0E",
@@ -111,6 +111,7 @@ const state = {
   liveBannerAlert: null,
   lastSeenAlertId: null,
   checklistDone: new Map(),
+  trapTestResults: new Map(),
   selfRepairDismissed: false,
   pollTimer: 0,
   tauriUnlisten: null,
@@ -1257,12 +1258,15 @@ function renderSnapshot(snap) {
   }
   setText(els.learnDraftDays, `${state.draftLearningDays}d`);
 
-  const trapsKey = JSON.stringify(TRAPS_META.map((t) => Boolean(cfg[t.cfgKey])));
+  const trapsKey = JSON.stringify(
+    TRAPS_META.map((t) => [Boolean(cfg[t.cfgKey]), state.trapTestResults.get(t.key) || null])
+  );
   if (renderCache.trapsKey !== trapsKey) {
     renderCache.trapsKey = trapsKey;
     els.trapsGrid.replaceChildren();
     for (const trap of TRAPS_META) {
       const enabled = Boolean(cfg[trap.cfgKey]);
+      const lastRes = state.trapTestResults.get(trap.key);
       const card = document.createElement("article");
       card.className = "glass-card trap-card";
       const h = document.createElement("strong");
@@ -1270,6 +1274,11 @@ function renderSnapshot(snap) {
       const d = document.createElement("span");
       d.className = "muted";
       d.textContent = trap.desc;
+      const statusLine = document.createElement("span");
+      statusLine.className = lastRes
+        ? `trap-status ${lastRes.ok ? "accent-text" : "danger-text"}`
+        : "trap-status muted";
+      statusLine.textContent = lastRes ? lastRes.detail : (enabled ? "Armed" : "Off");
       const actions = document.createElement("div");
       actions.className = "trap-actions";
       const toggleBtn = document.createElement("button");
@@ -1277,13 +1286,16 @@ function renderSnapshot(snap) {
       toggleBtn.className = enabled ? "btn-primary" : "btn-secondary";
       toggleBtn.textContent = enabled ? "On" : "Off";
       toggleBtn.addEventListener("click", async () => {
+        toggleBtn.disabled = true;
         try {
           const res = await sendIpc({ op: "set_config", [trap.cfgKey]: !enabled });
           if (res.config) state.snapshot.config = res.config;
+          state.trapTestResults.delete(trap.key);
           renderSnapshot(state.snapshot);
           showToast(`${trap.title} ${!enabled ? "enabled" : "disabled"}.`);
         } catch (err) {
           showToast(err.message, true);
+          toggleBtn.disabled = false;
         }
       });
       const testBtn = document.createElement("button");
@@ -1291,15 +1303,25 @@ function renderSnapshot(snap) {
       testBtn.className = "btn-secondary";
       testBtn.textContent = "Test";
       testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing…";
         try {
           const res = await sendIpc({ op: "test_trap", trap: trap.key });
-          showToast(res.detail || `${trap.title} checked.`, !res.ok);
+          const msg = res.detail || `${trap.title} checked.`;
+          state.trapTestResults.set(trap.key, { ok: Boolean(res.ok), detail: msg });
+          renderSnapshot(state.snapshot);
+          showToast(msg, !res.ok);
         } catch (err) {
+          state.trapTestResults.set(trap.key, { ok: false, detail: err.message });
+          renderSnapshot(state.snapshot);
           showToast(err.message, true);
+        } finally {
+          testBtn.disabled = false;
+          testBtn.textContent = "Test";
         }
       });
       actions.append(toggleBtn, testBtn);
-      card.append(h, d, actions);
+      card.append(h, d, statusLine, actions);
       els.trapsGrid.appendChild(card);
     }
   }

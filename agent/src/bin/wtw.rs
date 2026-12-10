@@ -49,12 +49,16 @@ impl Ansi {
         }
     }
 
-    fn amber(&self, s: &str) -> String {
-        self.paint("38;2;255;176;32", s)
+    fn yellow(&self, s: &str) -> String {
+        self.paint("38;2;252;238;10", s)
     }
 
-    fn crimson(&self, s: &str) -> String {
-        self.paint("38;2;244;63;94", s)
+    fn cyan(&self, s: &str) -> String {
+        self.paint("38;2;0;240;255", s)
+    }
+
+    fn magenta(&self, s: &str) -> String {
+        self.paint("38;2;255;42;133", s)
     }
 
     fn white(&self, s: &str) -> String {
@@ -76,7 +80,7 @@ fn print_banner(c: Ansi) {
         " ╚══╝╚══╝    ╚═╝    ╚══╝╚══╝ ",
     ];
     for l in lines {
-        println!("{}", c.amber(l));
+        println!("{}", c.yellow(l));
     }
     println!(
         "{} {}",
@@ -87,22 +91,22 @@ fn print_banner(c: Ansi) {
 }
 
 fn print_cmd_row(c: Ansi, sig: &str, desc: &str) {
-    println!("  {}  {desc}", c.white(&format!("{sig:<28}")));
+    println!("  {}  {desc}", c.cyan(&format!("{sig:<28}")));
 }
 
 fn print_global_help(c: Ansi) {
     print_banner(c);
-    println!("{}", c.white("USAGE"));
+    println!("{}", c.yellow("USAGE"));
     println!("  wtw [COMMAND] [OPTIONS]");
     println!();
-    println!("{}", c.amber("Everyday"));
+    println!("{}", c.yellow("Everyday"));
     print_cmd_row(c, "status [--json]", "Show live service, sensor & containment status");
     print_cmd_row(c, "ui", "Open Win-Tripwire Command Deck GUI");
     print_cmd_row(c, "alerts [--limit N]", "List caught incidents & offending processes");
     print_cmd_row(c, "test", "Run kernel Oplock + Event 4663 safe probe (<100ms)");
     print_cmd_row(c, "doctor [--fix]", "Diagnose auditing, SACLs, Oplocks, PATH & binaries");
     println!();
-    println!("{}", c.amber("When something trips"));
+    println!("{}", c.yellow("When something trips"));
     print_cmd_row(c, "trust <id>", "Trust process by SHA-256 + Authenticode signer");
     print_cmd_row(c, "kill <id>", "Terminate offending process tree immediately");
     print_cmd_row(c, "resume <id>", "Resume frozen process tree & release its WFP block");
@@ -110,7 +114,7 @@ fn print_global_help(c: Ansi) {
     print_cmd_row(c, "report <id>", "Print full forensic report for incident <id>");
     print_cmd_row(c, "reports", "List incidents and exported JSON reports");
     println!();
-    println!("{}", c.amber("Setup"));
+    println!("{}", c.yellow("Setup"));
     print_cmd_row(c, "install", "Plant decoys, attach SACLs & start WinTripwire service");
     print_cmd_row(c, "baits [--rearm]", "Inspect decoys or re-arm missing decoy files/SACLs");
     print_cmd_row(c, "mode [alert|balanced|strict]", "Inspect or switch protection response tier");
@@ -230,9 +234,9 @@ fn cmd_status(c: Ansi, data_dir: &Path, as_json: bool) -> Result<i32, String> {
     }
     print_banner(c);
     let badge = if status.overall == "ARMED" {
-        c.amber("[ARMED]")
+        c.cyan("[ARMED]")
     } else {
-        c.crimson(&format!("[{}]", status.overall))
+        c.magenta(&format!("[{}]", status.overall))
     };
     println!("  {:<18} {badge}", c.muted("State"));
     println!(
@@ -273,25 +277,42 @@ fn cmd_status(c: Ansi, data_dir: &Path, as_json: bool) -> Result<i32, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let catches = snap
-            .pointer("/agent_metrics/catches_total")
+            .get("alerts_count")
             .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                snap.get("alerts")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(0)
+            });
+        let priv_bytes = snap
+            .pointer("/agent_metrics/private_bytes")
+            .and_then(|v| v.as_u64())
+            .filter(|&b| b > 0)
+            .or_else(|| snap.pointer("/agent_metrics/working_set_bytes").and_then(|v| v.as_u64()))
             .unwrap_or(0);
-        let priv_mb = snap
-            .pointer("/agent_metrics/memory_private_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as f64
-            / 1_048_576.0;
+        let priv_mb = priv_bytes as f64 / 1_048_576.0;
         let user = snap.get("host_user").and_then(|v| v.as_str()).unwrap_or("-");
         let host = snap.get("host_name").and_then(|v| v.as_str()).unwrap_or("-");
-        println!("  {:<18} {user} @ {host}", c.muted("Identity"));
+        let tier_colored = if tier.eq_ignore_ascii_case("strict") {
+            c.magenta(tier)
+        } else {
+            c.cyan(tier)
+        };
+        println!("  {:<18} {}", c.muted("Identity"), c.white(&format!("{user} @ {host}")));
         println!(
             "  {:<18} {} (Clipboard: {}, Miner trap: {})",
             c.muted("Tier & Traps"),
-            c.amber(tier),
-            if clip { "on" } else { "off" },
-            if miner { "on" } else { "off" }
+            tier_colored,
+            if clip { c.cyan("on") } else { c.muted("off") },
+            if miner { c.cyan("on") } else { c.muted("off") }
         );
-        println!("  {:<18} {catches} caught · {priv_mb:.2} MB RAM", c.muted("Telemetry"));
+        println!(
+            "  {:<18} {} caught · {:.2} MB RAM",
+            c.muted("Telemetry"),
+            if catches > 0 { c.magenta(&catches.to_string()) } else { c.white("0") },
+            priv_mb
+        );
     }
     println!("  {:<18} {}", c.muted("Detail"), status.detail);
     Ok(if status.overall == "ARMED" { 0 } else { 3 })
@@ -341,7 +362,7 @@ fn cmd_alerts(c: Ansi, args: &[String]) -> Result<(), String> {
     }
     println!(
         "{}",
-        c.amber(&format!(
+        c.yellow(&format!(
             "{:<4} {:<10} {:<10} {:<20} {:<7} {:<10} {}",
             "#", "ID", "VERDICT", "PROCESS", "PID", "MS", "BAIT"
         ))
@@ -412,7 +433,7 @@ fn cmd_test(c: Ansi, as_json: bool) -> Result<i32, String> {
         if ok {
             println!(
                 "{} Oplock {} | Event 4663 {} | Total {} ms",
-                c.amber("[PASS]"),
+                c.cyan("[PASS]"),
                 op_ms,
                 ev_ms,
                 total
@@ -422,7 +443,7 @@ fn cmd_test(c: Ansi, as_json: bool) -> Result<i32, String> {
             }
             return Ok(0);
         } else {
-            println!("{} {detail}", c.crimson("[FAIL]"));
+            println!("{} {detail}", c.magenta("[FAIL]"));
             return Ok(2);
         }
     }
@@ -477,7 +498,7 @@ fn cmd_doctor(c: Ansi, data_dir: &Path, fix: bool) -> Result<i32, String> {
         if let Some(ref b) = bin_dir {
             if let Ok(true) = add_bin_to_user_path(b) {
                 in_path = true;
-                println!("  {} Added {} to User PATH", c.amber("[FIX]"), b.display());
+                println!("  {} Added {} to User PATH", c.cyan("[FIX]"), b.display());
             }
         }
         if ipc_ok {
@@ -510,7 +531,7 @@ fn cmd_doctor(c: Ansi, data_dir: &Path, fix: bool) -> Result<i32, String> {
         if !ok {
             all_ok = false;
         }
-        let mark = if ok { c.amber("[OK]  ") } else { c.crimson("[WARN]") };
+        let mark = if ok { c.cyan("[OK]  ") } else { c.magenta("[WARN]") };
         println!("  {mark} {:<20} {}", c.white(label), c.muted(&detail));
     }
     let _ = audit::is_file_system_audit_enabled();
@@ -523,8 +544,8 @@ fn cmd_incident_action(c: Ansi, data_dir: &Path, action: &str, id_arg: Option<&s
             let _ = res;
         }
         match response::release_all_wfp_filters() {
-            Ok(n) => println!("{} Released {n} WFP outbound filter(s).", c.amber("[OK]")),
-            Err(e) => println!("{} IPC release sent (local WFP API check: {e})", c.amber("[OK]")),
+            Ok(n) => println!("{} Released {n} WFP outbound filter(s).", c.cyan("[OK]")),
+            Err(e) => println!("{} IPC release sent (local WFP API check: {e})", c.cyan("[OK]")),
         }
         return Ok(());
     }
@@ -544,15 +565,15 @@ fn cmd_incident_action(c: Ansi, data_dir: &Path, action: &str, id_arg: Option<&s
     match action {
         "kill" => {
             ipc_call_with_token(data_dir, json!({ "op": "kill_process", "alert_id": alert_id }))?;
-            println!("{} Terminated process tree for incident {}", c.amber("[OK]"), short_id(alert_id));
+            println!("{} Terminated process tree for incident {}", c.cyan("[OK]"), short_id(alert_id));
         }
         "resume" => {
             ipc_call_with_token(data_dir, json!({ "op": "let_go_once", "alert_id": alert_id }))?;
-            println!("{} Resumed process (LetGoOnce) for incident {}", c.amber("[OK]"), short_id(alert_id));
+            println!("{} Resumed process (LetGoOnce) for incident {}", c.cyan("[OK]"), short_id(alert_id));
         }
         "release" => {
             ipc_call_with_token(data_dir, json!({ "op": "release_network", "alert_id": alert_id }))?;
-            println!("{} Released WFP network block for incident {}", c.amber("[OK]"), short_id(alert_id));
+            println!("{} Released WFP network block for incident {}", c.cyan("[OK]"), short_id(alert_id));
         }
         "trust" => {
             let exe_path = alert
@@ -578,7 +599,7 @@ fn cmd_incident_action(c: Ansi, data_dir: &Path, action: &str, id_arg: Option<&s
                     "note": format!("Trusted via wtw trust {}", short_id(alert_id)),
                 }),
             )?;
-            println!("{} Trusted {} (SHA-256 + signer locked)", c.amber("[OK]"), exe_path);
+            println!("{} Trusted {} (SHA-256 + signer locked)", c.cyan("[OK]"), exe_path);
         }
         _ => return Err(format!("Unsupported action: {action}")),
     }
@@ -600,7 +621,7 @@ fn cmd_report(c: Ansi, id_arg: &str, as_json: bool) -> Result<(), String> {
         return Ok(());
     }
     let id = alert.get("alert_id").and_then(|v| v.as_str()).unwrap_or("-");
-    println!("{} {}", c.amber("Incident Report"), c.white(id));
+    println!("{} {}", c.yellow("Incident Report"), c.white(id));
     println!("  {:<18} {}", c.muted("Timestamp"), alert.get("timestamp_utc").and_then(|v| v.as_str()).unwrap_or("-"));
     println!("  {:<18} {} (WFP cut: {})", c.muted("Verdict"), alert.get("verdict").and_then(|v| v.as_str()).unwrap_or("-"), alert.get("network_cut").and_then(|v| v.as_bool()).unwrap_or(false));
     println!("  {:<18} {} ms", c.muted("Latency"), alert.get("detection_latency_ms").and_then(|v| v.as_u64()).unwrap_or(0));
@@ -610,7 +631,7 @@ fn cmd_report(c: Ansi, id_arg: &str, as_json: bool) -> Result<(), String> {
     println!("  {:<18} {}", c.muted("Command Line"), alert.pointer("/process/command_line").and_then(|v| v.as_str()).unwrap_or("-"));
     println!("  {:<18} {}", c.muted("Bait Touched"), alert.get("decoy_path").and_then(|v| v.as_str()).unwrap_or("-"));
     if let Some(steps) = alert.get("timeline").and_then(|v| v.as_array()) {
-        println!("  {}", c.amber("Timeline"));
+        println!("  {}", c.yellow("Timeline"));
         for s in steps {
             let off = s.get("offset_ms").and_then(|v| v.as_u64()).unwrap_or(0);
             let lbl = s.get("label").and_then(|v| v.as_str()).unwrap_or("");
@@ -633,7 +654,7 @@ fn cmd_reports(c: Ansi, data_dir: &Path) -> Result<(), String> {
             .collect();
         files.sort();
         if !files.is_empty() {
-            println!("\n{}", c.amber("Exported Report Files"));
+            println!("\n{}", c.yellow("Exported Report Files"));
             for f in files.iter().rev().take(10) {
                 println!("  {f}");
             }
@@ -666,7 +687,7 @@ fn cmd_baits(c: Ansi, data_dir: &Path, args: &[String]) -> Result<(), String> {
         let _ = ipc_call_with_token(data_dir, json!({ "op": "refresh_health" }));
         snap = fetch_snapshot()?;
         if !as_json {
-            println!("{} Re-armed {rearmed} missing decoy file(s).", c.amber("[OK]"));
+            println!("{} Re-armed {rearmed} missing decoy file(s).", c.cyan("[OK]"));
         }
     }
     let items = snap
@@ -681,12 +702,12 @@ fn cmd_baits(c: Ansi, data_dir: &Path, args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    println!("{}", c.amber(&format!("{:<8} {:<18} {}", "STATE", "CATEGORY", "PATH")));
+    println!("{}", c.yellow(&format!("{:<8} {:<18} {}", "STATE", "CATEGORY", "PATH")));
     for item in items {
         let armed = item.get("armed").and_then(|v| v.as_bool()).unwrap_or(false);
         let cat = item.get("category").and_then(|v| v.as_str()).unwrap_or("-");
         let p = item.get("path").and_then(|v| v.as_str()).unwrap_or("-");
-        let st = if armed { c.amber("ARMED") } else { c.crimson("MISSING") };
+        let st = if armed { c.cyan("ARMED") } else { c.magenta("MISSING") };
         println!("{:<17} {:<18} {}", st, cat, p);
     }
     Ok(())
@@ -697,7 +718,9 @@ fn cmd_set_toggle_or_mode(c: Ansi, data_dir: &Path, sub: &str, arg: Option<&str>
     let cfg = snap.get("config").ok_or_else(|| "Missing config in snapshot".to_string())?;
     match (sub, arg) {
         ("mode", None) => {
-            println!("Protection mode: {}", c.amber(cfg.get("protection_tier").and_then(|v| v.as_str()).unwrap_or("unknown")));
+            let tier = cfg.get("protection_tier").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let painted = if tier.eq_ignore_ascii_case("strict") { c.magenta(tier) } else { c.cyan(tier) };
+            println!("Protection mode: {painted}");
         }
         ("mode", Some(val)) => {
             let tier = match val.to_ascii_lowercase().as_str() {
@@ -707,25 +730,25 @@ fn cmd_set_toggle_or_mode(c: Ansi, data_dir: &Path, sub: &str, arg: Option<&str>
                 _ => return Err("Expected one of: alert | balanced | strict".to_string()),
             };
             ipc_call_with_token(data_dir, json!({ "op": "set_config", "protection_tier": tier }))?;
-            println!("{} Protection mode set to {}", c.amber("[OK]"), c.white(tier));
+            println!("{} Protection mode set to {}", c.cyan("[OK]"), if tier == "strict" { c.magenta(tier) } else { c.cyan(tier) });
         }
         ("clipboard", None) => {
             let on = cfg.get("clipboard_bait_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            println!("Clipboard guard: {}", if on { c.amber("on") } else { c.muted("off") });
+            println!("Clipboard guard: {}", if on { c.cyan("on") } else { c.muted("off") });
         }
         ("clipboard", Some(val)) => {
             let on = parse_on_off(val)?;
             ipc_call_with_token(data_dir, json!({ "op": "set_config", "clipboard_bait_enabled": on }))?;
-            println!("{} Clipboard guard turned {}", c.amber("[OK]"), if on { "on" } else { "off" });
+            println!("{} Clipboard guard turned {}", c.cyan("[OK]"), if on { c.cyan("on") } else { c.muted("off") });
         }
         ("miner", None) => {
             let on = cfg.get("miner_trap_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-            println!("Miner trap: {}", if on { c.amber("on") } else { c.muted("off") });
+            println!("Miner trap: {}", if on { c.cyan("on") } else { c.muted("off") });
         }
         ("miner", Some(val)) => {
             let on = parse_on_off(val)?;
             ipc_call_with_token(data_dir, json!({ "op": "set_config", "miner_trap_enabled": on }))?;
-            println!("{} Miner trap turned {}", c.amber("[OK]"), if on { "on" } else { "off" });
+            println!("{} Miner trap turned {}", c.cyan("[OK]"), if on { c.cyan("on") } else { c.muted("off") });
         }
         _ => {}
     }
@@ -738,6 +761,27 @@ fn parse_on_off(val: &str) -> Result<bool, String> {
         "off" | "false" | "0" | "disable" => Ok(false),
         _ => Err("Expected 'on' or 'off'".to_string()),
     }
+}
+
+fn create_start_menu_shortcuts() {
+    let ui_exe = locate_sibling_exe("Win-Tripwire.exe")
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let wtw_exe = env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let ps = "$ws = New-Object -ComObject WScript.Shell; \
+        $progs = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; \
+        $ui = $env:WTW_UI_EXE; \
+        if ($ui -and (Test-Path $ui)) { $s = $ws.CreateShortcut((Join-Path $progs 'Win-Tripwire.lnk')); $s.TargetPath = $ui; $s.WorkingDirectory = (Split-Path $ui); $s.IconLocation = \"$ui,0\"; $s.Save() }; \
+        $cli = $env:WTW_CLI_EXE; \
+        if ($cli -and (Test-Path $cli)) { $s2 = $ws.CreateShortcut((Join-Path $progs 'WTW.lnk')); $s2.TargetPath = $cli; $s2.WorkingDirectory = (Split-Path $cli); $s2.Save() }";
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .env("WTW_UI_EXE", ui_exe)
+        .env("WTW_CLI_EXE", wtw_exe)
+        .output();
 }
 
 fn cmd_agent_lifecycle(subcmd: &str) -> Result<i32, String> {
@@ -761,7 +805,11 @@ fn cmd_agent_lifecycle(subcmd: &str) -> Result<i32, String> {
     let status = cmd
         .status()
         .map_err(|e| format!("Failed invoking {}: {e}", agent.display()))?;
-    Ok(status.code().unwrap_or(1))
+    let code = status.code().unwrap_or(1);
+    if subcmd == "install" && code == 0 {
+        create_start_menu_shortcuts();
+    }
+    Ok(code)
 }
 
 fn main() {
@@ -828,7 +876,7 @@ fn main() {
     match result {
         Ok(code) => process::exit(code),
         Err(err) => {
-            eprintln!("{} {err}", c.crimson("error:"));
+            eprintln!("{} {err}", c.magenta("error:"));
             process::exit(1);
         }
     }

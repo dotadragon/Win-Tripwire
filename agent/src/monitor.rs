@@ -3976,6 +3976,10 @@ struct ClipboardMonitor {
 }
 
 impl ClipboardMonitor {
+    fn is_running(&self) -> bool {
+        self.handle.is_some()
+    }
+
     fn start(
         &mut self,
         flight_recorder: Arc<Mutex<FlightRecorder>>,
@@ -4270,6 +4274,8 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
     let shared_config = &ctx.shared_config;
     let safe_test_notify = &ctx.safe_test_notify;
     let flight_recorder = &ctx.flight_recorder;
+    let oplock_mon = &ctx.oplock_mon;
+    let clipboard_mon = &ctx.clipboard_mon;
     let miner_trap = &ctx.miner_trap;
     let webhook = &ctx.webhook;
     let heuristics = &ctx.heuristics;
@@ -4278,23 +4284,35 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
 
     match trap {
         "flight_recorder" => {
+            let cfg = shared_config
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| response::load_config(data_dir));
             let len = if let Ok(mut fr) = flight_recorder.lock() {
-                fr.record("trap_test", std::process::id(), "ui_test", "flight_recorder");
+                if cfg.flight_recorder_enabled {
+                    fr.record("trap_test", std::process::id(), "ui_test", "flight_recorder");
+                }
                 fr.len()
             } else {
                 0
             };
+            let kb = (len * 192) as f64 / 1024.0;
             SafeTestResult::simple(
                 true,
                 false,
                 t0.elapsed().as_millis() as u64,
                 format!(
-                    "Flight recorder verified: {len}/{} slots populated (< 100 KB RAM).",
-                    response::FLIGHT_RECORDER_CAP
+                    "{} · {len}/{} entries · {kb:.1} KB ring buffer.",
+                    if cfg.flight_recorder_enabled { "Active" } else { "Off" },
+                    response::FLIGHT_RECORDER_CAP,
                 ),
             )
         }
         "bait_wallet" => {
+            let cfg = shared_config
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| response::load_config(data_dir));
             let wallet_decoys: Vec<String> = decoys::load_manifest_from_dir(data_dir)
                 .ok()
                 .flatten()
@@ -4306,18 +4324,38 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                         .collect()
                 })
                 .unwrap_or_default();
-            let verified = wallet_decoys
-                .iter()
-                .filter(|p| audit::verify_read_sacl(Path::new(p)).unwrap_or(false))
-                .count();
-            let ok = !wallet_decoys.is_empty() && verified == wallet_decoys.len();
+            let mut present = 0usize;
+            let mut sacl_ok = 0usize;
+            let mut oplock_ok = 0usize;
+            let om_guard = oplock_mon.lock().ok();
+            for p_str in &wallet_decoys {
+                let p = Path::new(p_str);
+                if p.exists() {
+                    present += 1;
+                    if audit::verify_read_sacl(p).unwrap_or(false) {
+                        sacl_ok += 1;
+                    }
+                    let norm = audit::normalize_win_path(p_str);
+                    if om_guard
+                        .as_ref()
+                        .and_then(|g| g.as_ref())
+                        .is_some_and(|om| om.is_watched(&norm))
+                    {
+                        oplock_ok += 1;
+                    }
+                }
+            }
+            drop(om_guard);
+            let total = wallet_decoys.len();
+            let ok = total > 0 && present == total && sacl_ok == total && oplock_ok == total;
+            let elapsed = t0.elapsed().as_millis() as u64;
             SafeTestResult::simple(
                 ok,
                 false,
-                t0.elapsed().as_millis() as u64,
+                elapsed,
                 format!(
-                    "Wallet decoys checked (file unopened): {verified}/{} SACLs active.",
-                    wallet_decoys.len()
+                    "Wallet baits {}: {present}/{total} present, {sacl_ok}/{total} SACL, {oplock_ok}/{total} Oplock ({elapsed} ms).",
+                    if cfg.wallet_bait_enabled { "armed" } else { "paused" },
                 ),
             )
         }
@@ -4326,31 +4364,39 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| response::load_config(data_dir));
-            let detail = match cfg.canary_token_url.as_deref() {
-                Some(url) => match response::validate_webhook_url(url) {
-                    Ok(_) => format!(
-                        "Canary URL syntax validated ({}). Note: automatic canary beacon embedding is telemetry-only.",
-                        if cfg.canary_tokens_enabled { "configured" } else { "off" }
+            let detail = match cfg.canary_token_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => match response::probe_canary_url_get(url) {
+                    Ok((code, ms)) => format!(
+                        "Canary endpoint reachable: HTTP {code} in {ms} ms (toggle: {}).",
+                        if cfg.canary_tokens_enabled { "On" } else { "Off" }
                     ),
                     Err(e) => {
                         return SafeTestResult::simple(
                             false,
                             false,
                             t0.elapsed().as_millis() as u64,
-                            e,
+                            format!("Canary check failed: {e}"),
                         )
                     }
                 },
-                None => "No canary URL configured (outbound canary beacons are disabled).".to_string(),
+                None => "No canary URL configured yet — set Canary Endpoint URL in Alerts below and click Save.".to_string(),
             };
             SafeTestResult::simple(true, false, t0.elapsed().as_millis() as u64, detail)
         }
         "instant_freeze" => {
+            let cfg = shared_config
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| response::load_config(data_dir));
             let mut res = run_safe_test_roundtrip(data_dir, safe_test_notify);
             if res.ok {
                 res.detail = format!(
-                    "Oplock + Event 4663 detection verified in {} ms (alert-only mode; process freeze not enforced).",
-                    res.total_ms
+                    "Safe freeze probe verified in {} ms (Oplock {} ms · 4663 {:?} ms) · Tier: {:?} · Instant Freeze: {}.",
+                    res.total_ms,
+                    res.oplock_ms.unwrap_or(res.total_ms),
+                    res.evt4663_ms,
+                    cfg.protection_tier,
+                    if cfg.instant_freeze_enabled { "On" } else { "Off" }
                 );
             }
             res
@@ -4360,32 +4406,58 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                 .read()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| response::load_config(data_dir));
-            let detected = response::detect_clipboard_swap(
-                "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
-                "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-            );
-            let ok = detected.is_some();
+            let probes = [
+                (
+                    "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                    "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                ),
+                (
+                    "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                    "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
+                ),
+                (
+                    "7EcDhSYGxXyscszYEp35KHN8vvw3svAuLKTzXwCFLtV",
+                    "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL",
+                ),
+                (
+                    "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL",
+                    "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A",
+                ),
+            ];
+            let passed = probes
+                .iter()
+                .filter(|(a, b)| response::detect_clipboard_swap(a, b).is_some())
+                .count();
+            let ok = passed == probes.len();
+            let running = clipboard_mon
+                .lock()
+                .map(|cm| cm.is_running())
+                .unwrap_or(false);
             if ok {
                 if let Ok(mut fr) = flight_recorder.lock() {
                     fr.record(
                         "clipboard_test",
                         std::process::id(),
                         "synthetic",
-                        "BTC-Bech32 -> ETH-ERC20",
+                        "5-coin swap check",
                     );
                 }
             }
             SafeTestResult::simple(
-                ok,
+                ok && (!cfg.clipboard_bait_enabled || running),
                 false,
                 t0.elapsed().as_millis() as u64,
-                match detected {
-                    Some((from_kind, to_kind)) => format!(
-                        "Clipboard swap classifier verified ({from_kind} -> {to_kind}); OS listener: {}.",
-                        if cfg.clipboard_bait_enabled { "Armed" } else { "Off" }
-                    ),
-                    None => "Clipboard classifier failed synthetic check.".to_string(),
-                },
+                format!(
+                    "Verified {passed}/{} swap chains (BTC/ETH/SOL/TRX/XMR) · OS listener: {}.",
+                    probes.len(),
+                    if running {
+                        "Running"
+                    } else if cfg.clipboard_bait_enabled {
+                        "Stopped"
+                    } else {
+                        "Off"
+                    }
+                ),
             )
         }
         "miner_trap" => {
@@ -4434,12 +4506,13 @@ fn run_trap_test(trap: &str, ctx: &IpcContext) -> SafeTestResult {
                     mt.stop();
                 }
             }
+            let ms = t0.elapsed().as_millis() as u64;
             SafeTestResult::simple(
                 probe_ok,
                 false,
-                t0.elapsed().as_millis() as u64,
+                ms,
                 if probe_ok {
-                    format!("Stratum loopback trap verified on {addr} (mining.subscribe ACK).")
+                    format!("Stratum loopback trap verified on {addr} in {ms} ms (mining.subscribe -> mining.notify).")
                 } else {
                     format!("Stratum loopback probe on {addr} failed.")
                 },

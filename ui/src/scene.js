@@ -2,8 +2,8 @@ import * as THREE from "three";
 
 const THEMES = {
   normal: {
-    primary: 0xffb020,
-    secondary: 0xffb020,
+    primary: 0xfafafa,
+    secondary: 0xa1a1aa,
     alert: 0xf43f5e,
     bg: 0x0c0c0e,
     grid: 0xa1a1aa,
@@ -12,8 +12,8 @@ const THEMES = {
     isNormal: true,
   },
   emerald_matrix: {
-    primary: 0xffb020,
-    secondary: 0xffb020,
+    primary: 0xfafafa,
+    secondary: 0xa1a1aa,
     alert: 0xf43f5e,
     bg: 0x0c0c0e,
     grid: 0xa1a1aa,
@@ -154,7 +154,7 @@ void main() {
   float sB = screenSample(vUv - off);
   vec3 tint = vec3(0.03, 0.05, 0.06);
   tint += uSecondary * sG * 0.76;
-  tint += vec3(uPrimary.r * sR, uPrimary.g * sG, 0.0) * 0.42;
+  tint += vec3(uPrimary.r * sR, uPrimary.g * sG, uPrimary.b * sB) * 0.42;
   tint += vec3(uAlert.r * max(0.0, sR - sB) * 1.5, 0.0, uSecondary.b * max(0.0, sB - sR) * 1.3);
   gl_FragColor = vec4(tint * (0.76 + 0.34 * uGlow), 0.96);
 }
@@ -1059,7 +1059,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     } else if (el < 1.5) {
       // Phase 2: Intercept & Freeze (0.7 - 1.5s)
       const p = (el - 0.7) / 0.8;
-      const interceptHex = isNormalMode ? currentPrimaryHex : 0x00f0ff;
+      const interceptHex = isNormalMode ? 0xfafafa : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1, tz);
       attackSpikeMesh.rotation.set(el * 1.4, el * 1.1, 0);
       attackSpikeMesh.scale.setScalar(0.95);
@@ -1086,7 +1086,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       containmentCageMat.opacity = 0.92;
 
       shieldOuterMat.color.setHex(interceptHex);
-      shieldInnerMat.color.setHex(isNormalMode ? 0xfafafa : 0x38bdf8);
+      shieldInnerMat.color.setHex(isNormalMode ? 0xe4e4e7 : 0x38bdf8);
       shieldOuterMat.opacity = 0.92;
       shieldInnerMat.opacity = 0.95;
       shieldOuterRing.rotation.z += dtSec * 1.45;
@@ -1096,7 +1096,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       // Phase 3: Neutralized (1.5 - 2.2s)
       const p = (el - 1.5) / 0.7;
       const fade = Math.max(0.0, 1.0 - p);
-      const interceptHex = isNormalMode ? currentPrimaryHex : 0x00f0ff;
+      const interceptHex = isNormalMode ? 0xfafafa : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
       attackSpikeMesh.scale.setScalar(Math.max(0.01, 0.95 * fade));
       attackSpikeMat.opacity = fade * 0.85;

@@ -25,8 +25,9 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTPS,
+    WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
@@ -1549,6 +1550,108 @@ fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<(), String> {
         let _ = WinHttpCloseHandle(session);
     }
     res
+}
+
+pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
+    let url = validate_webhook_url(raw)?;
+    let t0 = std::time::Instant::now();
+    let wide_url: Vec<u16> = url.encode_utf16().collect();
+    let mut host_buf = vec![0u16; 256];
+    let mut path_buf = vec![0u16; 1024];
+    let mut comps = URL_COMPONENTS {
+        dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+        lpszHostName: PWSTR(host_buf.as_mut_ptr()),
+        dwHostNameLength: host_buf.len() as u32,
+        lpszUrlPath: PWSTR(path_buf.as_mut_ptr()),
+        dwUrlPathLength: path_buf.len() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        WinHttpCrackUrl(&wide_url, 0, &mut comps)
+            .map_err(|e| format!("WinHttpCrackUrl failed: {e}"))?;
+    }
+    let host_len = (comps.dwHostNameLength as usize).min(host_buf.len() - 1);
+    host_buf[host_len] = 0;
+    let path_len = (comps.dwUrlPathLength as usize).min(path_buf.len() - 1);
+    let url_path = if path_len == 0 {
+        vec![b'/' as u16, 0]
+    } else {
+        path_buf[path_len] = 0;
+        path_buf[..=path_len].to_vec()
+    };
+
+    let session = unsafe {
+        WinHttpOpen(
+            w!("win-tripwire/0.1"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHttpOpen failed".to_string());
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(session, 2500, 2500, 2500, 3500);
+    }
+    let res = (|| -> Result<u32, String> {
+        let connect = unsafe {
+            WinHttpConnect(session, PCWSTR(host_buf.as_ptr()), comps.nPort, 0)
+        };
+        if connect.is_null() {
+            return Err("WinHttpConnect failed".to_string());
+        }
+        let flags = if comps.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
+            WINHTTP_FLAG_SECURE
+        } else {
+            Default::default()
+        };
+        let req = unsafe {
+            WinHttpOpenRequest(
+                connect,
+                w!("HEAD"),
+                PCWSTR(url_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        };
+        if req.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(connect);
+            }
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+        let status_res = unsafe {
+            WinHttpSendRequest(req, None, None, 0, 0, 0)
+                .and_then(|()| WinHttpReceiveResponse(req, std::ptr::null_mut()))
+                .and_then(|()| {
+                    let mut code: u32 = 0;
+                    let mut size = std::mem::size_of::<u32>() as u32;
+                    WinHttpQueryHeaders(
+                        req,
+                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        PCWSTR::null(),
+                        Some((&mut code as *mut u32).cast::<c_void>()),
+                        &mut size,
+                        std::ptr::null_mut(),
+                    )?;
+                    Ok(code)
+                })
+                .map_err(|e| format!("HTTP HEAD probe failed: {e}"))
+        };
+        unsafe {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(connect);
+        }
+        status_res
+    })();
+    unsafe {
+        let _ = WinHttpCloseHandle(session);
+    }
+    res.map(|code| (code, t0.elapsed().as_millis() as u64))
 }
 
 const PROTECTED_PROCESS_NAMES: &[&str] = &[
