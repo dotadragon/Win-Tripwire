@@ -41,10 +41,10 @@ use windows::Win32::System::IO::{
     GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED,
 };
 use windows::Win32::System::Ioctl::{
-    FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_READ, OPLOCK_LEVEL_CACHE_WRITE,
-    REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER, REQUEST_OPLOCK_INPUT_FLAG_ACK,
-    REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
-    REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
+    FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
+    OPLOCK_LEVEL_CACHE_WRITE, REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
+    REQUEST_OPLOCK_INPUT_FLAG_ACK, REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+    REQUEST_OPLOCK_OUTPUT_BUFFER, REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
@@ -943,7 +943,12 @@ pub struct OplockBreakEvent {
     pub raw_path: String,
     pub norm_path: String,
     pub opener_pids: Vec<u32>,
+    pub pre_frozen_pids: Vec<u32>,
 }
+
+/// Callback invoked on an oplock break BEFORE sending `REQUEST_OPLOCK_INPUT_FLAG_ACK`.
+/// Must honor the supplied `Instant` deadline (<= 150 ms) and return any PIDs already frozen.
+pub type PreAckFreezeFn = Arc<dyn Fn(&str, &[u32], Instant) -> Vec<u32> + Send + Sync>;
 
 struct OplockSlot {
     raw_path: String,
@@ -966,13 +971,14 @@ pub struct OplockMonitor {
 impl OplockMonitor {
     #[cfg(test)]
     pub fn start(paths: &[String]) -> Self {
-        Self::start_with_sink(paths, None, 0)
+        Self::start_with_pre_ack(paths, None, 0, None)
     }
 
-    pub fn start_with_sink(
+    pub fn start_with_pre_ack(
         paths: &[String],
         event_queue: Option<Arc<Mutex<VecDeque<OplockBreakEvent>>>>,
         signal_raw: isize,
+        pre_ack_cb: Option<PreAckFreezeFn>,
     ) -> Self {
         let active_count = Arc::new(AtomicUsize::new(0));
         let watched_paths = Arc::new(RwLock::new(HashSet::new()));
@@ -1053,7 +1059,9 @@ impl OplockMonitor {
                     in_buf: Box::new(REQUEST_OPLOCK_INPUT_BUFFER {
                         StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
                         StructureLength: std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
-                        RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE,
+                        RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ
+                            | OPLOCK_LEVEL_CACHE_HANDLE
+                            | OPLOCK_LEVEL_CACHE_WRITE,
                         Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
                     }),
                     out_buf: Box::new(REQUEST_OPLOCK_OUTPUT_BUFFER::default()),
@@ -1083,6 +1091,7 @@ impl OplockMonitor {
                     rb,
                     event_queue,
                     signal_raw,
+                    pre_ack_cb,
                     stop_flag,
                 );
             }
@@ -1220,6 +1229,7 @@ fn run_oplock_iocp_loop(
     recent_breaks: Arc<Mutex<HashMap<String, OplockBreakInfo>>>,
     event_queue: Option<Arc<Mutex<VecDeque<OplockBreakEvent>>>>,
     signal_raw: isize,
+    pre_ack_cb: Option<PreAckFreezeFn>,
     stopping: Arc<AtomicBool>,
 ) {
     let iocp_h = HANDLE(iocp_raw as *mut core::ffi::c_void);
@@ -1287,7 +1297,14 @@ fn run_oplock_iocp_loop(
             let broke_at_ms = now_millis();
 
             let mut opener_pids = query_pids_using_file(fh);
+            let mut pre_frozen_pids = Vec::new();
             if ack_req {
+                if let Some(ref cb) = pre_ack_cb {
+                    if !opener_pids.is_empty() {
+                        let deadline = Instant::now() + std::time::Duration::from_millis(150);
+                        pre_frozen_pids = cb(&slot.raw_path, &opener_pids, deadline);
+                    }
+                }
                 ack_oplock_break_handle(fh);
                 if opener_pids.is_empty() {
                     opener_pids = query_pids_using_file(fh);
@@ -1315,6 +1332,7 @@ fn run_oplock_iocp_loop(
                             raw_path: slot.raw_path.clone(),
                             norm_path: slot.norm_path.clone(),
                             opener_pids,
+                            pre_frozen_pids,
                         });
                     }
                     if signal_raw != 0 {
@@ -1370,7 +1388,9 @@ pub fn probe_safe_test_oplock(path: &Path) -> Result<u64, String> {
     let in_buf = REQUEST_OPLOCK_INPUT_BUFFER {
         StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
         StructureLength: std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
-        RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE,
+        RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ
+            | OPLOCK_LEVEL_CACHE_HANDLE
+            | OPLOCK_LEVEL_CACHE_WRITE,
         Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
     };
     let mut out_buf = REQUEST_OPLOCK_OUTPUT_BUFFER::default();

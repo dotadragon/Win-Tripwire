@@ -529,7 +529,7 @@ function updateDialVisual(tier) {
     strict: {
       idx: 2,
       label: "Strict",
-      summary: "Strict: instant freeze + foreground report + optional WFP network cut.",
+      summary: "Strict: instant process-tree freeze + automatic WFP outbound cut + foreground report.",
     },
     custom: {
       idx: 2,
@@ -1712,6 +1712,9 @@ function wireControls() {
       if (els.homeSafeTestResult) {
         els.homeSafeTestResult.textContent = inlineSummary;
         els.homeSafeTestResult.classList.toggle("accent-text", Boolean(res.ok));
+      }
+      if (res.ok && typeof sceneCtrl?.triggerSafeTestSequence === "function") {
+        sceneCtrl.triggerSafeTestSequence(totalMs);
       }
       showToast(msg, !res.ok);
     } catch (err) {

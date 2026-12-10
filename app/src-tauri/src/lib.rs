@@ -148,16 +148,22 @@ fn resolve_agent_exe() -> Option<PathBuf> {
 }
 
 fn host_identity() -> (String, String) {
+    let profile_user = env::var("USERPROFILE")
+        .ok()
+        .and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SYSTEM") && !s.ends_with('$'));
     let user = env::var("USERNAME")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SYSTEM") && !s.ends_with('$'))
+        .or(profile_user)
         .unwrap_or_else(|| "OPERATOR".to_string());
     let host = env::var("COMPUTERNAME")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "CYBERDECK".to_string());
+        .unwrap_or_else(|| "WORKSTATION".to_string());
     (user, host)
 }
 
@@ -167,20 +173,22 @@ fn default_target_decoys() -> Vec<Value> {
     let appdata = env::var("APPDATA").unwrap_or_else(|_| format!(r"{profile}\AppData\Roaming"));
     let local_appdata = env::var("LOCALAPPDATA").unwrap_or_else(|_| format!(r"{profile}\AppData\Local"));
     let specs = [
-        (format!(r"{local_appdata}\Google\Chrome\User Data\Profile 23\Login Data"), "browser-chrome", "Chrome profile"),
-        (format!(r"{local_appdata}\Microsoft\Edge\User Data\Profile 23\Login Data"), "browser-edge", "Edge profile"),
-        (format!(r"{appdata}\discord\Local Storage\leveldb\000005.ldb"), "discord-token", "Discord token"),
+        (format!(r"{local_appdata}\Google\Chrome\User Data\Profile 0\Login Data"), "browser-chrome", "Chrome profile"),
+        (format!(r"{local_appdata}\Microsoft\Edge\User Data\Profile 0\Login Data"), "browser-edge", "Edge profile"),
+        (format!(r"{local_appdata}\BraveSoftware\Brave-Browser\User Data\Profile 0\Login Data"), "browser-brave", "Brave profile"),
+        (format!(r"{appdata}\discord\Local Storage\leveldb\000001.ldb"), "discord-token", "Discord token"),
         (format!(r"{local_appdata}\WinTripwireBaits\Steam\loginusers.vdf"), "steam-session", "Steam session"),
-        (format!(r"{local_appdata}\EpicGamesLauncher\Saved\Config\Windows\GameUserSettings_backup.ini"), "epic-session", "Epic Games"),
-        (format!(r"{profile}\Documents\passwords_backup.txt"), "social-passwords", "Social logins"),
-        (format!(r"{appdata}\Telegram Desktop\tdata\key_datas_backup"), "telegram-session", "Telegram tdata"),
-        (format!(r"{local_appdata}\Roblox\LocalStorage\robloxcookies_backup.dat"), "roblox-cookie", "Roblox session"),
-        (format!(r"{profile}\.ssh\id_ed25519_backup"), "ssh-key", "SSH backup key"),
-        (format!(r"{profile}\.aws\credentials_backup"), "cloud-creds", "AWS credentials"),
+        (format!(r"{local_appdata}\EpicGamesLauncher\Saved\Config\Windows\GameUserSettings.ini"), "epic-session", "Epic Games"),
+        (format!(r"{profile}\Documents\Passwords.txt"), "social-passwords", "Social logins"),
+        (format!(r"{appdata}\Telegram Desktop\tdata\key_datas"), "telegram-session", "Telegram tdata"),
+        (format!(r"{local_appdata}\Roblox\LocalStorage\robloxcookies.dat"), "roblox-cookie", "Roblox session"),
+        (format!(r"{profile}\.ssh\id_ed25519"), "ssh-key", "SSH private key"),
+        (format!(r"{profile}\.aws\credentials"), "cloud-creds", "AWS credentials"),
         (format!(r"{profile}\Documents\.env.backup"), "env-secrets", "Production .env"),
         (format!(r"{profile}\Documents\wallet-recovery-backup.txt"), "wallet-notes", "Wallet recovery"),
         (format!(r"{appdata}\Exodus\exodus.wallet\seed.seco"), "wallet-exodus", "Exodus wallet"),
-        (format!(r"{appdata}\Electrum\wallets\default_wallet_backup"), "wallet-electrum", "Electrum wallet"),
+        (format!(r"{appdata}\Electrum\wallets\default_wallet"), "wallet-electrum", "Electrum wallet"),
+        (format!(r"{appdata}\Atomic\Local Storage\leveldb\000003.ldb"), "wallet-atomic", "Atomic wallet"),
     ];
     specs
         .into_iter()
@@ -356,7 +364,21 @@ fn enrich_snapshot(raw: Value, offline: bool) -> Value {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let (host_user, host_name) = host_identity();
+    let (fallback_user, fallback_host) = host_identity();
+    let host_user = obj
+        .get("host_user")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SYSTEM") && !s.ends_with('$'))
+        .map(ToOwned::to_owned)
+        .unwrap_or(fallback_user);
+    let host_name = obj
+        .get("host_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(fallback_host);
     let status = obj.get("status").cloned().unwrap_or_else(|| json!({}));
     let cfg = obj.get("config").cloned().unwrap_or_else(default_config_value);
     let decoys: Vec<Value> = obj

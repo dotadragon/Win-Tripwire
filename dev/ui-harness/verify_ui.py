@@ -92,6 +92,15 @@ DOM_AUDIT_JS = r"""
       .filter((x) => x.el && isVisible(x.el))
       .map((x) => ({ sel: x.sel, r: x.el.getBoundingClientRect() }));
 
+    const hudEl = document.getElementById("workstationHud");
+    if (hudEl && isVisible(hudEl)) {
+      const hr = hudEl.getBoundingClientRect();
+      const stageMidY = window.innerHeight * 0.5;
+      if (hr.bottom >= stageMidY - 20) {
+        issues.push(`#workstationHud bottom (${Math.round(hr.bottom)}) overlaps workstation center (${Math.round(stageMidY)})`);
+      }
+    }
+
     for (const item of rects) {
       const a = item.r;
       for (const blk of blockers) {
@@ -280,6 +289,8 @@ def main() -> int:
                 errors.append(f"Expected username '{expected_user}' in HUD, got '{hud_text}'")
             if expected_host and expected_host.lower() not in hud_text.lower():
                 errors.append(f"Expected hostname '{expected_host}' in HUD, got '{hud_text}'")
+            if "SYSTEM" in hud_text.upper() or "OPERATOR @ WORKSTATION" in hud_text.upper() or "CYBERDECK" in hud_text.upper():
+                errors.append(f"Forbidden placeholder/SYSTEM string in HUD: '{hud_text}'")
             print(f"HUD: {hud_text}")
 
             page.click("#modeNormalBtn")
@@ -425,10 +436,19 @@ def main() -> int:
             page.click("#homeMinerToggle")
             page.wait_for_timeout(120)
             page.click("#homeSafeTestBtn")
-            page.wait_for_timeout(350)
+            page.wait_for_function(
+                "() => { const t = document.getElementById('homeSafeTestResult')?.textContent || ''; return t && t !== 'Ready' && !t.includes('Testing') && !t.includes('Probing'); }",
+                timeout=4000,
+            )
             safe_res = (page.text_content("#homeSafeTestResult") or "").strip()
+            print(f"SAFE_TEST_UI: {safe_res}")
             if not safe_res or safe_res == "Ready":
                 errors.append(f"Expected Run safe test status update in #homeSafeTestResult, got '{safe_res}'")
+            m_ms = re.search(r"Confirmed in (\d+) ms", safe_res)
+            if m_ms and int(m_ms.group(1)) >= 100:
+                errors.append(f"Safe test exceeded 100ms budget in DOM: '{safe_res}'")
+            # Allow 2.2s Attack -> Intercept -> Catch animation sequence to finish cleanly with zero errors
+            page.wait_for_timeout(2400)
 
             # History heatmap check
             page.click('button.rail-btn[data-view="history"]')

@@ -1532,7 +1532,8 @@ pub fn should_cut_network_for_config(
         return false;
     }
     match cfg.protection_tier {
-        ProtectionTier::AlertOnly | ProtectionTier::Balanced | ProtectionTier::Strict => false,
+        ProtectionTier::AlertOnly | ProtectionTier::Balanced => false,
+        ProtectionTier::Strict => true,
         ProtectionTier::Custom => {
             if risk_score >= 60 {
                 cfg.response_matrix.likely_stealer.cut_internet
@@ -1560,14 +1561,14 @@ pub fn is_safe_wfp_target(exe_path: Option<&str>) -> bool {
 pub fn watched_surfaces_summary(cfg: &AgentConfig) -> Vec<String> {
     let mut surfaces = vec![
         "AWS Credentials".to_string(),
-        "Chrome Profile 23".to_string(),
-        "Edge Profile 23".to_string(),
-        "SSH Backup Keys".to_string(),
+        "Chrome & Brave Profiles".to_string(),
+        "Edge Profiles".to_string(),
+        "SSH Private Keys".to_string(),
         "Documents .env".to_string(),
         "Wallet Recovery Note".to_string(),
     ];
     if cfg.wallet_bait_enabled {
-        surfaces.push("Exodus & Electrum Wallets".to_string());
+        surfaces.push("Exodus, Electrum & Atomic Wallets".to_string());
     }
     if cfg.clipboard_bait_enabled {
         surfaces.push("Clipboard Crypto Hijack".to_string());
@@ -2014,23 +2015,37 @@ pub fn apply_active_response(
     webhook: &WebhookWorker,
     debug_dir: Option<&Path>,
 ) {
+    apply_active_response_with_state(alert, cfg, flight_recorder, webhook, debug_dir, false);
+}
+
+pub fn apply_active_response_with_state(
+    alert: &mut AlertRecord,
+    cfg: &AgentConfig,
+    flight_recorder: &Arc<Mutex<FlightRecorder>>,
+    webhook: &WebhookWorker,
+    debug_dir: Option<&Path>,
+    already_frozen: bool,
+) {
     apply_active_response_with(
         alert,
         cfg,
         flight_recorder,
         Some(webhook),
         debug_dir,
+        already_frozen,
         suspend_verified_process,
         cut_app_network_wfp,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_active_response_with<F, N>(
     alert: &mut AlertRecord,
     cfg: &AgentConfig,
     flight_recorder: &Arc<Mutex<FlightRecorder>>,
     webhook: Option<&WebhookWorker>,
     debug_dir: Option<&Path>,
+    already_frozen: bool,
     suspend_fn: F,
     cut_net_fn: N,
 ) where
@@ -2054,7 +2069,38 @@ fn apply_active_response_with<F, N>(
         std::process::id(),
         risk,
     ) {
-        if let Some(ct) = alert.process.create_time_ticks {
+        if already_frozen {
+            alert.verdict = "frozen".to_string();
+            alert.timeline.push(TimelineStep {
+                offset_ms: 8,
+                label: format!(
+                    "Process tree PID {} frozen pre-ACK on Oplock break (before first read)",
+                    alert.process.pid
+                ),
+            });
+            if !alert.summary.contains("Frozen") {
+                alert.summary = format!("{} Action: Frozen.", alert.summary.trim_end_matches('.'));
+            }
+            if let Some(dd) = debug_dir {
+                append_debug_log(
+                    dd,
+                    &format!(
+                        "freeze_ok pre_ack=true pid={} exe={} decoy={}",
+                        alert.process.pid,
+                        exe.unwrap_or(&alert.process.event_process_name),
+                        alert.decoy_path
+                    ),
+                );
+            }
+            if let Ok(mut fr) = flight_recorder.lock() {
+                fr.record(
+                    "process_frozen",
+                    alert.process.pid,
+                    exe.unwrap_or(&alert.process.event_process_name),
+                    &alert.decoy_path,
+                );
+            }
+        } else if let Some(ct) = alert.process.create_time_ticks {
             match suspend_fn(alert.process.pid, ct) {
                 Ok(()) => {
                     alert.verdict = "frozen".to_string();
@@ -2442,18 +2488,24 @@ mod tests {
             &fr,
             None,
             None,
+            false,
             |_, _| panic!("AlertOnly must never call suspend"),
             |_| panic!("AlertOnly must never cut network"),
         );
         assert_eq!(alert_only.verdict, "alert");
+        assert!(!alert_only.network_cut);
 
+        let mut balanced_alert = alert.clone();
+        let mut cfg_balanced = cfg.clone();
+        cfg_balanced.protection_tier = ProtectionTier::Balanced;
         let mut frozen_pid = 0u32;
         apply_active_response_with(
-            &mut alert,
-            &cfg,
+            &mut balanced_alert,
+            &cfg_balanced,
             &fr,
             None,
             None,
+            false,
             |pid, ct| {
                 assert_eq!(ct, 123456);
                 frozen_pid = pid;
@@ -2462,7 +2514,27 @@ mod tests {
             |_| panic!("Balanced tier must not cut network unless Custom cut_internet set"),
         );
         assert_eq!(frozen_pid, 4444);
+        assert_eq!(balanced_alert.verdict, "frozen");
+        assert!(!balanced_alert.network_cut);
+
+        // Strict tier must BOTH freeze AND automatically apply WFP outbound isolation
+        let mut wfp_exe = String::new();
+        apply_active_response_with(
+            &mut alert,
+            &cfg,
+            &fr,
+            None,
+            None,
+            true,
+            |_, _| panic!("already_frozen pre-ACK must not double-suspend process"),
+            |exe| {
+                wfp_exe = exe.to_string();
+                Ok(2)
+            },
+        );
         assert_eq!(alert.verdict, "frozen");
+        assert!(alert.network_cut);
+        assert!(wfp_exe.ends_with("stealer.exe"));
         assert!(suspend_verified_process(999_999_999, 1).is_err());
         assert_eq!(terminate_verified_process(999_999_999, Some(1), None), Ok(false));
         assert!(terminate_verified_process(4, None, Some("System")).is_err());

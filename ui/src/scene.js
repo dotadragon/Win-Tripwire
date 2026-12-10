@@ -188,8 +188,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     0.1,
     100
   );
-  const camBasePos = new THREE.Vector3(1.15, 2.35, 7.65);
-  const camTarget = new THREE.Vector3(-0.35, -0.05, 0);
+  // Elevated ~40-degree isometric top-down perspective looking onto workstation, shield rings, and floor grid
+  const camBasePos = new THREE.Vector3(0.55, 4.95, 5.90);
+  const camTarget = new THREE.Vector3(-0.35, -0.06, 0);
   camera.position.copy(camBasePos);
   camera.lookAt(camTarget);
 
@@ -309,7 +310,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     opacity: 0.52,
   });
   const shieldOuterRing = new THREE.Mesh(shieldOuterGeo, shieldOuterMat);
-  shieldOuterRing.rotation.x = Math.PI * 0.44;
+  shieldOuterRing.rotation.x = Math.PI * 0.48;
   shieldGroup.add(shieldOuterRing);
 
   const shieldInnerGeo = new THREE.TorusGeometry(0.84, 0.012, 12, 72);
@@ -319,9 +320,59 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     opacity: 0.56,
   });
   const shieldInnerRing = new THREE.Mesh(shieldInnerGeo, shieldInnerMat);
-  shieldInnerRing.rotation.x = Math.PI * 0.46;
+  shieldInnerRing.rotation.x = Math.PI * 0.48;
   shieldInnerRing.rotation.y = 0.08;
   shieldGroup.add(shieldInnerRing);
+
+  // Pre-allocated geometries & materials for real-synced Safe Test Attack -> Intercept -> Neutralize sequence
+  const ATTACK_ARC_SEGS = 24;
+  const attackArcArr = new Float32Array(ATTACK_ARC_SEGS * 6);
+  const attackArcGeo = new THREE.BufferGeometry();
+  const attackArcAttr = new THREE.BufferAttribute(attackArcArr, 3);
+  attackArcGeo.setAttribute("position", attackArcAttr);
+  attackArcGeo.setDrawRange(0, ATTACK_ARC_SEGS * 2);
+  const attackArcMat = new THREE.LineBasicMaterial({
+    color: 0xff1e42,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const attackArcLines = new THREE.LineSegments(attackArcGeo, attackArcMat);
+  attackArcLines.visible = false;
+  scene.add(attackArcLines);
+
+  const attackSpikeGeo = new THREE.OctahedronGeometry(0.115, 0);
+  const attackSpikeMat = new THREE.MeshBasicMaterial({
+    color: 0xff1e42,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const attackSpikeMesh = new THREE.Mesh(attackSpikeGeo, attackSpikeMat);
+  attackSpikeMesh.visible = false;
+  scene.add(attackSpikeMesh);
+
+  const counterBeamArr = new Float32Array(6);
+  const counterBeamGeo = new THREE.BufferGeometry();
+  const counterBeamAttr = new THREE.BufferAttribute(counterBeamArr, 3);
+  counterBeamGeo.setAttribute("position", counterBeamAttr);
+  const counterBeamMat = new THREE.LineBasicMaterial({
+    color: 0x00f0ff,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const counterBeamLine = new THREE.Line(counterBeamGeo, counterBeamMat);
+  counterBeamLine.visible = false;
+  scene.add(counterBeamLine);
+
+  const containmentCageGeo = new THREE.IcosahedronGeometry(0.24, 0);
+  const containmentCageMat = new THREE.MeshBasicMaterial({
+    color: 0x00f0ff,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const containmentCageMesh = new THREE.Mesh(containmentCageGeo, containmentCageMat);
+  containmentCageMesh.visible = false;
+  scene.add(containmentCageMesh);
 
   const alertWaveGeo = new THREE.RingGeometry(0.94, 1.04, 64);
   const alertWaveMat = new THREE.MeshBasicMaterial({
@@ -417,6 +468,18 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   let themeGlideKick = 0.0;
   let baseShieldOuterOpacity = 0.52;
   let baseShieldInnerOpacity = 0.56;
+  let currentPrimaryHex = THEMES.normal.primary;
+  let currentSecondaryHex = THEMES.normal.secondary;
+  let currentAlertHex = THEMES.normal.alert;
+  const safeTestSeq = {
+    active: false,
+    elapsed: 0,
+    duration: 2.2,
+    targetIdx: 0,
+    spawnX: -2.4,
+    spawnY: 1.45,
+    spawnZ: 1.85,
+  };
   const pillButtons = [];
   let cachedBounds = null;
 
@@ -428,8 +491,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     shieldGroup.position.set(hubX, hubY, 0);
     alertWaveMesh.position.set(hubX, hubY - 0.08, 0);
     pcWorldCenter.set(hubX, hubY - 0.04, 0);
-    hudWorldAnchor.set(hubX, hubY + 0.56, 0);
-    camTarget.set(hubX * 0.45, -0.05, 0);
+    hudWorldAnchor.set(hubX, hubY + 0.92, 0);
+    camTarget.set(hubX * 0.45, -0.06, 0);
   }
 
   function ensureWorkstationHud() {
@@ -503,7 +566,18 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       scratchObj.updateMatrix();
       nodeInstanced.setMatrixAt(idx, scratchObj.matrix);
 
-      scratchColor.copy(node.missing ? missingColor : armedColor);
+      if (safeTestSeq.active && idx === safeTestSeq.targetIdx) {
+        if (safeTestSeq.elapsed < 0.72) {
+          scratchColor.setHex(0xff1e42);
+        } else if (safeTestSeq.elapsed < 1.55) {
+          scratchColor.setHex(0x00f0ff);
+        } else {
+          const blend = (safeTestSeq.elapsed - 1.55) / 0.65;
+          scratchColor.setHex(0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
+        }
+      } else {
+        scratchColor.copy(node.missing ? missingColor : armedColor);
+      }
       nodeInstanced.setColorAt(idx, scratchColor);
 
       // Quadratic Bezier curved telemetry arc from bait node to workstation hub (zero per-frame alloc)
@@ -667,24 +741,24 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     const openCx = (minX + maxX) * 0.5;
     const openCy = (pillMinY + maxY) * 0.5;
 
-    // Map open rectangle center into world coordinates at z=0
+    // Map open rectangle center into world coordinates at z=0 using camera radial distance
     const ndcX = (openCx / Math.max(1, w)) * 2.0 - 1.0;
     const ndcY = -(openCy / Math.max(1, h)) * 2.0 + 1.0;
     const halfFovTan = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
-    const camDist = camBasePos.z;
+    const camDist = Math.hypot(camBasePos.y, camBasePos.z);
     const worldSpanY = 2.0 * camDist * halfFovTan;
     const worldSpanX = worldSpanY * (w / Math.max(1, h));
 
     const nextHubX = Math.max(-1.6, Math.min(0.4, ndcX * worldSpanX * 0.5));
-    const nextHubY = Math.max(-0.95, Math.min(0.45, ndcY * worldSpanY * 0.5 - 0.15));
+    const nextHubY = Math.max(-0.95, Math.min(0.45, ndcY * worldSpanY * 0.5 - 0.14));
 
-    // Size 3D ellipse radii to fit strictly within the open canvas region without overlaps
+    // Size 3D ellipse radii for elevated top-down framing with wide vertical separation
     const maxPillHalfW = 74;
     const maxPillHalfH = 17;
-    const screenRx = Math.max(135, openW * 0.5 - maxPillHalfW - 8);
-    const screenRy = Math.max(76, openH * 0.5 - maxPillHalfH - 6);
-    orbitRx = Math.max(1.2, Math.min(2.65, (screenRx / Math.max(1, w)) * worldSpanX));
-    orbitRz = Math.max(0.85, Math.min(1.65, orbitRx * 0.58));
+    const screenRx = Math.max(145, openW * 0.5 - maxPillHalfW - 8);
+    const screenRy = Math.max(92, openH * 0.5 - maxPillHalfH - 4);
+    orbitRx = Math.max(1.3, Math.min(2.65, (screenRx / Math.max(1, w)) * worldSpanX));
+    orbitRz = Math.max(1.05, Math.min(1.85, orbitRx * 0.68));
 
     syncHubPosition(nextHubX, nextHubY);
     cachedBounds = { w, h, minX, maxX, pillMinY, maxY, openCx, openCy, screenRx, screenRy };
@@ -712,8 +786,16 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     const hud = ensureWorkstationHud();
     const hudW = Math.max(180, hud.offsetWidth || 220);
     const hudH = Math.max(24, hud.offsetHeight || 28);
+    // Project 3D workstation upper clearance anchor and place USER badge cleanly ABOVE the mesh & rings
+    scratchProj.copy(hudWorldAnchor).project(camera);
+    const anchorScreenY = (-scratchProj.y * 0.5 + 0.5) * h;
     const hudX = Math.max(minX, Math.min(maxX - hudW, openCx - hudW * 0.5));
-    const hudY = Math.max(pillMinY, Math.min(maxY - hudH, openCy - hudH * 0.5));
+    const hudY = Math.max(
+      pillMinY + 2,
+      Math.min(openCy - hudH - 46, Math.round(anchorScreenY - hudH - 8))
+    );
+    const hudCx = hudX + hudW * 0.5;
+    const hudCy = hudY + hudH * 0.5;
     hud.style.transform = `translate3d(${Math.round(hudX)}px, ${Math.round(hudY)}px, 0)`;
 
     const alpha = dtSec >= 0.99 ? 1.0 : 1.0 - Math.exp(-8.0 * dtSec);
@@ -727,30 +809,41 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       const pw = Math.max(100, btn.offsetWidth || 120);
       const ph = Math.max(24, btn.offsetHeight || 28);
 
-      // Project 3D node position and anchor evenly on the tilted ellipse inside open bounds
+      // Project 3D node position and anchor evenly on the elevated ellipse inside open bounds
       scratchProj.copy(node.pos).project(camera);
       const projX = (scratchProj.x * 0.5 + 0.5) * w;
       const projY = (-scratchProj.y * 0.5 + 0.5) * h;
 
       // Blend smoothly with fixed angular ellipse inside bounds so pills never clip obstacles
       const a = node.baseAngle + orbitAngle;
-      const safeRx = Math.min(screenRx, Math.max(125, (maxX - minX) * 0.5 - pw * 0.5 - 6));
-      const safeRy = Math.min(screenRy, Math.max(76, (maxY - pillMinY) * 0.5 - ph * 0.5 - 4));
+      const safeRx = Math.min(screenRx, Math.max(130, (maxX - minX) * 0.5 - pw * 0.5 - 6));
+      const safeRy = Math.min(screenRy, Math.max(88, (maxY - pillMinY) * 0.5 - ph * 0.5 - 4));
       const ellipX = openCx + Math.cos(a) * safeRx;
       const ellipY = openCy + Math.sin(a) * safeRy;
-      let rawCx = ellipX * 0.88 + projX * 0.12;
-      let rawCy = ellipY * 0.88 + projY * 0.12;
+      let rawCx = ellipX * 0.84 + projX * 0.16;
+      let rawCy = ellipY * 0.84 + projY * 0.16;
 
-      // Continuous analytical C1 clearance ellipse around center workstation HUD
-      const minClearX = hudW * 0.5 + pw * 0.5 + 14;
-      const minClearY = hudH * 0.5 + ph * 0.5 + 12;
-      const dx = rawCx - openCx;
-      const dy = rawCy - openCy;
-      const q = (dx * dx) / (minClearX * minClearX) + (dy * dy) / (minClearY * minClearY);
-      if (q < 1.0 && q > 0.0001) {
-        const s = 1.0 / Math.sqrt(q);
-        rawCx = openCx + dx * s;
-        rawCy = openCy + dy * s;
+      // Continuous analytical C1 clearance around workstation center AND raised USER badge
+      const meshClearX = 95 + pw * 0.5 + 12;
+      const meshClearY = 36 + ph * 0.5 + 10;
+      const dxM = rawCx - openCx;
+      const dyM = rawCy - openCy;
+      const qM = (dxM * dxM) / (meshClearX * meshClearX) + (dyM * dyM) / (meshClearY * meshClearY);
+      if (qM < 1.0 && qM > 0.0001) {
+        const s = 1.0 / Math.sqrt(qM);
+        rawCx = openCx + dxM * s;
+        rawCy = openCy + dyM * s;
+      }
+
+      const hudClearX = hudW * 0.5 + pw * 0.5 + 14;
+      const hudClearY = hudH * 0.5 + ph * 0.5 + 12;
+      const dxH = rawCx - hudCx;
+      const dyH = rawCy - hudCy;
+      const qH = (dxH * dxH) / (hudClearX * hudClearX) + (dyH * dyH) / (hudClearY * hudClearY);
+      if (qH < 1.0 && qH > 0.0001) {
+        const s = 1.0 / Math.sqrt(qH);
+        rawCx = hudCx + dxH * s;
+        rawCy = hudCy + dyH * s;
       }
 
       const targetX = Math.max(minX, Math.min(maxX - pw, rawCx - pw * 0.5));
@@ -833,9 +926,142 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     beamMat.color.setHex(palette.secondary);
     packetMat.color.setHex(palette.secondary);
     partMat.color.setHex(palette.primary);
+    currentPrimaryHex = palette.primary;
+    currentSecondaryHex = palette.secondary;
+    currentAlertHex = palette.alert;
     armedColor.setHex(palette.secondary);
     missingColor.setHex(palette.alert);
     themeGlideKick = 0.6;
+  }
+
+  function triggerSafeTestSequence() {
+    if (reducedMotion || currentNodes.length === 0) return;
+    const targetIdx = currentNodes.length > 2 ? 1 : 0;
+    const tgt = currentNodes[targetIdx];
+    safeTestSeq.active = true;
+    safeTestSeq.elapsed = 0;
+    safeTestSeq.targetIdx = targetIdx;
+    safeTestSeq.spawnX = tgt.pos.x + (tgt.pos.x >= hubX ? 1.85 : -1.85);
+    safeTestSeq.spawnY = hubY + 1.45;
+    safeTestSeq.spawnZ = tgt.pos.z + 1.15;
+    alertWaveProgress = 0.0;
+    boostUntil = performance.now() + 2400;
+  }
+
+  function updateSafeTestSequence(dtSec) {
+    if (!safeTestSeq.active) return;
+    safeTestSeq.elapsed += dtSec;
+    const el = safeTestSeq.elapsed;
+    const tgt = currentNodes[safeTestSeq.targetIdx];
+    if (!tgt || el >= safeTestSeq.duration) {
+      safeTestSeq.active = false;
+      attackArcLines.visible = false;
+      attackSpikeMesh.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.setHex(currentSecondaryHex);
+      return;
+    }
+
+    const sx = safeTestSeq.spawnX;
+    const sy = safeTestSeq.spawnY;
+    const sz = safeTestSeq.spawnZ;
+    const tx = tgt.pos.x;
+    const ty = tgt.pos.y;
+    const tz = tgt.pos.z;
+    const midX = (sx + tx) * 0.5;
+    const midY = Math.max(sy, ty) + 0.72;
+    const midZ = (sz + tz) * 0.5;
+
+    // Update crimson attack arc geometry cleanly (0 alloc)
+    for (let s = 0; s < ATTACK_ARC_SEGS; s += 1) {
+      const t0 = s / ATTACK_ARC_SEGS;
+      const t1 = (s + 1) / ATTACK_ARC_SEGS;
+      const u0 = 1.0 - t0;
+      const u1 = 1.0 - t1;
+      const o = s * 6;
+      attackArcArr[o] = u0 * u0 * sx + 2 * u0 * t0 * midX + t0 * t0 * tx;
+      attackArcArr[o + 1] = u0 * u0 * sy + 2 * u0 * t0 * midY + t0 * t0 * ty;
+      attackArcArr[o + 2] = u0 * u0 * sz + 2 * u0 * t0 * midZ + t0 * t0 * tz;
+      attackArcArr[o + 3] = u1 * u1 * sx + 2 * u1 * t1 * midX + t1 * t1 * tx;
+      attackArcArr[o + 4] = u1 * u1 * sy + 2 * u1 * t1 * midY + t1 * t1 * ty;
+      attackArcArr[o + 5] = u1 * u1 * sz + 2 * u1 * t1 * midZ + t1 * t1 * tz;
+    }
+    attackArcAttr.needsUpdate = true;
+    attackArcLines.visible = true;
+    attackSpikeMesh.visible = true;
+
+    if (el < 0.7) {
+      // Phase 1: Attack (0.0 - 0.7s)
+      const p = Math.min(1.0, el / 0.7);
+      const ease = 1.0 - Math.pow(1.0 - p, 3);
+      const u = 1.0 - ease;
+      attackSpikeMesh.position.set(
+        u * u * sx + 2 * u * ease * midX + ease * ease * tx,
+        u * u * sy + 2 * u * ease * midY + ease * ease * ty,
+        u * u * sz + 2 * u * ease * midZ + ease * ease * tz
+      );
+      attackSpikeMesh.rotation.set(el * 6.0, el * 4.5, 0);
+      attackSpikeMesh.scale.setScalar(1.0 + Math.sin(p * Math.PI) * 0.28);
+      attackSpikeMat.opacity = 0.96;
+      attackArcMat.opacity = 0.2 + p * 0.72;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      alertWaveMat.color.setHex(0xff1e42);
+    } else if (el < 1.5) {
+      // Phase 2: Intercept & Freeze (0.7 - 1.5s)
+      const p = (el - 0.7) / 0.8;
+      attackSpikeMesh.position.set(tx, ty + 0.1, tz);
+      attackSpikeMesh.rotation.set(el * 1.4, el * 1.1, 0);
+      attackSpikeMesh.scale.setScalar(0.95);
+      attackSpikeMat.opacity = 0.92;
+      attackArcMat.opacity = 0.75 * (1.0 - p * 0.55);
+
+      counterBeamArr[0] = hubX;
+      counterBeamArr[1] = hubY + 0.14;
+      counterBeamArr[2] = 0;
+      counterBeamArr[3] = tx;
+      counterBeamArr[4] = ty;
+      counterBeamArr[5] = tz;
+      counterBeamAttr.needsUpdate = true;
+      counterBeamLine.visible = true;
+      counterBeamMat.opacity = 0.94 - p * 0.15;
+
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.rotation.set(el * 2.2, -el * 2.8, el * 0.9);
+      const cageScale = 0.55 + Math.min(1.0, p * 2.5) * 0.55;
+      containmentCageMesh.scale.setScalar(cageScale);
+      containmentCageMesh.visible = true;
+      containmentCageMat.opacity = 0.92;
+
+      shieldOuterMat.color.setHex(0x00f0ff);
+      shieldInnerMat.color.setHex(0x38bdf8);
+      shieldOuterMat.opacity = 0.92;
+      shieldInnerMat.opacity = 0.95;
+      shieldOuterRing.rotation.z += dtSec * 1.45;
+      shieldInnerRing.rotation.z -= dtSec * 1.85;
+      alertWaveMat.color.setHex(0x00f0ff);
+    } else {
+      // Phase 3: Neutralized (1.5 - 2.2s)
+      const p = (el - 1.5) / 0.7;
+      const fade = Math.max(0.0, 1.0 - p);
+      attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
+      attackSpikeMesh.scale.setScalar(Math.max(0.01, 0.95 * fade));
+      attackSpikeMat.opacity = fade * 0.85;
+      attackArcMat.opacity = fade * 0.35;
+      counterBeamLine.visible = fade > 0.05;
+      counterBeamMat.opacity = fade * 0.75;
+      containmentCageMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
+      containmentCageMesh.scale.setScalar(1.1 + p * 0.35);
+      containmentCageMesh.visible = fade > 0.05;
+      containmentCageMat.opacity = fade * 0.85;
+
+      scratchColor.setHex(0x00f0ff).lerp(armedColor, p);
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.copy(scratchColor);
+      alertWaveMat.color.setHex(currentAlertHex);
+    }
   }
 
   function setBrightness(level) {
@@ -914,6 +1140,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       partInstanced.rotation.y -= dtSec * 0.028;
 
       updateOrbitTransforms(t);
+      updateSafeTestSequence(dtSec);
 
       if (alertWaveProgress < 1.0) {
         alertWaveProgress = Math.min(1.0, alertWaveProgress + dtSec * 1.15);
@@ -1059,6 +1286,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       updateProjectedPills(1.0);
     },
     triggerChromaPulse,
+    triggerSafeTestSequence,
     getFps: () => fps,
     dispose() {
       stopLoop();
@@ -1091,6 +1319,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       shieldInnerMat.dispose();
       alertWaveGeo.dispose();
       alertWaveMat.dispose();
+      attackArcGeo.dispose();
+      attackArcMat.dispose();
+      attackSpikeGeo.dispose();
+      attackSpikeMat.dispose();
+      counterBeamGeo.dispose();
+      counterBeamMat.dispose();
+      containmentCageGeo.dispose();
+      containmentCageMat.dispose();
       partGeo.dispose();
       partMat.dispose();
       renderer.dispose();

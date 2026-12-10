@@ -51,6 +51,10 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+    WTS_CURRENT_SERVER_HANDLE,
+};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
@@ -263,6 +267,8 @@ pub struct UiSnapshot {
     pub seen_processes: Vec<SeenProcessEntry>,
     pub learning_days_remaining: u64,
     pub enforcement_mode: String,
+    pub host_user: String,
+    pub host_name: String,
     pub pending_incidents: Vec<AlertRecord>,
 }
 
@@ -1158,6 +1164,7 @@ fn process_bait_hit(
     trusted_path: &Path,
     recent_alert_dedup: &mut HashMap<(u32, u64, String), Instant>,
     touched_by_proc: &mut HashMap<(u32, u64), Vec<String>>,
+    pre_frozen: bool,
 ) {
     let category = decoy_categories
         .read()
@@ -1391,12 +1398,13 @@ fn process_bait_hit(
                 detection_latency_ms: det_ms + 5,
                 network_cut: false,
             };
-            response::apply_active_response(
+            response::apply_active_response_with_state(
                 &mut alert,
                 &cfg_snapshot,
                 flight_recorder,
                 webhook,
                 Some(data_dir),
+                pre_frozen,
             );
             response::append_debug_log(
                 data_dir,
@@ -1432,11 +1440,98 @@ fn process_bait_hit(
     }
 }
 
+fn make_pre_ack_freeze_cb(
+    data_dir: PathBuf,
+    shared_config: Arc<RwLock<AgentConfig>>,
+    decoy_categories: Arc<RwLock<HashMap<String, String>>>,
+    sys_prefixes: Arc<response::SystemPrefixes>,
+) -> audit::PreAckFreezeFn {
+    Arc::new(move |raw_path: &str, opener_pids: &[u32], deadline: Instant| {
+        if Instant::now() >= deadline {
+            return Vec::new();
+        }
+        let Ok(cfg) = shared_config.read().map(|g| g.clone()) else {
+            return Vec::new();
+        };
+        if cfg
+            .learning_mode_until_unix
+            .is_some_and(|until| now_unix_secs() < until)
+        {
+            return Vec::new();
+        }
+        if matches!(cfg.protection_tier, response::ProtectionTier::AlertOnly) {
+            return Vec::new();
+        }
+        let norm = audit::normalize_win_path(raw_path);
+        let category = decoy_categories
+            .read()
+            .ok()
+            .and_then(|m| m.get(&norm).cloned())
+            .unwrap_or_default();
+        if category.starts_with("wallet-") && !cfg.wallet_bait_enabled {
+            return Vec::new();
+        }
+        let self_pid = std::process::id();
+        let mut frozen = Vec::new();
+        for &pid in opener_pids {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let attr = attribution::attribute_process_fast(pid, "", None);
+            let confirmed = attr.create_time_ticks.is_some() && !attr.pid_reused;
+            if !matches!(
+                response::classify_reader_for_category(
+                    &attr,
+                    &sys_prefixes,
+                    &category,
+                    &cfg.trusted_rules,
+                ),
+                response::ReaderVerdict::Alert
+            ) {
+                continue;
+            }
+            let Some(ct) = attr.create_time_ticks else {
+                continue;
+            };
+            let exe = attr.verified_exe_path.as_deref();
+            if !response::should_freeze_for_config(&cfg, confirmed, pid, exe, self_pid, 60) {
+                continue;
+            }
+            match response::suspend_verified_process_tree(pid, ct) {
+                Ok(tree_pids) => {
+                    frozen.push(pid);
+                    for tp in tree_pids {
+                        if !frozen.contains(&tp) {
+                            frozen.push(tp);
+                        }
+                    }
+                    response::append_debug_log(
+                        &data_dir,
+                        &format!(
+                            "oplock_pre_ack_freeze pid={} exe={} path={raw_path}",
+                            pid,
+                            exe.unwrap_or(&attr.event_process_name)
+                        ),
+                    );
+                }
+                Err(err) => {
+                    response::append_debug_log(
+                        &data_dir,
+                        &format!("oplock_pre_ack_freeze_skip pid={pid} err={err}"),
+                    );
+                }
+            }
+        }
+        frozen
+    })
+}
+
 fn heal_telemetry_sensors(
     data_dir: &Path,
     oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>,
     oplock_queue: &Arc<Mutex<VecDeque<audit::OplockBreakEvent>>>,
     record_signal: HANDLE,
+    pre_ack_cb: &audit::PreAckFreezeFn,
 ) {
     if !audit::is_file_system_audit_enabled().unwrap_or(true) {
         let _ = audit::enable_file_system_audit_policy();
@@ -1461,10 +1556,11 @@ fn heal_telemetry_sensors(
         .and_then(|g| g.as_ref().map(|om| om.active_count()))
         .unwrap_or(0);
     if !existing_paths.is_empty() && active_oplocks < existing_paths.len() {
-        let fresh = audit::OplockMonitor::start_with_sink(
+        let fresh = audit::OplockMonitor::start_with_pre_ack(
             &existing_paths,
             Some(oplock_queue.clone()),
             record_signal.0 as isize,
+            Some(pre_ack_cb.clone()),
         );
         let new_cnt = fresh.active_count();
         if let Ok(mut g) = oplock_mon.lock() {
@@ -1514,11 +1610,21 @@ fn run_monitor_loop(
             .map_err(|e| format!("CreateEventW(record_signal) failed: {e}"))?
     };
 
+    let shared_config = Arc::new(RwLock::new(response::load_config(data_dir)));
+    let sys_prefixes = Arc::new(response::SystemPrefixes::from_env());
+    let pre_ack_cb = make_pre_ack_freeze_cb(
+        data_dir.to_path_buf(),
+        shared_config.clone(),
+        decoy_categories.clone(),
+        sys_prefixes.clone(),
+    );
+
     let oplock_queue = Arc::new(Mutex::new(VecDeque::new()));
-    let oplock_mon = Arc::new(Mutex::new(Some(audit::OplockMonitor::start_with_sink(
+    let oplock_mon = Arc::new(Mutex::new(Some(audit::OplockMonitor::start_with_pre_ack(
         &oplock_raw_paths,
         Some(oplock_queue.clone()),
         record_signal.0 as isize,
+        Some(pre_ack_cb.clone()),
     ))));
 
     let queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -1547,11 +1653,9 @@ fn run_monitor_loop(
         }
     };
 
-    let shared_config = Arc::new(RwLock::new(response::load_config(data_dir)));
     let flight_recorder = Arc::new(Mutex::new(FlightRecorder::default()));
     let heuristics = Arc::new(Mutex::new(HeuristicTracker::default()));
     let seen_processes = Arc::new(Mutex::new(HashMap::<String, SeenProcessEntry>::new()));
-    let sys_prefixes = response::SystemPrefixes::from_env();
     let webhook = Arc::new(response::WebhookWorker::spawn(flight_recorder.clone()));
     let alert_hub = AlertPushHub::new()?;
     let (alert_cascade_tx, alert_cascade_thread) =
@@ -1562,11 +1666,12 @@ fn run_monitor_loop(
         .ok()
         .and_then(|g| g.as_ref().map(|om| om.active_count()))
         .unwrap_or(0);
-    let startup_status = compute_live_status(
+    let startup_status = compute_live_status_cached(
         data_dir,
         sub_healthy.load(Ordering::Acquire),
         startup_oplock_cnt,
         Some(std::process::id()),
+        true,
     );
     response::append_debug_log(
         data_dir,
@@ -1657,6 +1762,7 @@ fn run_monitor_loop(
             sub_healthy: sub_healthy.clone(),
             oplock_mon: oplock_mon.clone(),
             oplock_queue: oplock_queue.clone(),
+            pre_ack_cb: pre_ack_cb.clone(),
             record_signal_raw: record_signal.0 as isize,
             shared_config: shared_config.clone(),
             decoy_categories: decoy_categories.clone(),
@@ -1799,6 +1905,7 @@ fn run_monitor_loop(
                     break;
                 };
                 for pid in ev.opener_pids {
+                    let pre_frozen = ev.pre_frozen_pids.contains(&pid);
                     process_bait_hit(
                         data_dir,
                         console_log,
@@ -1824,6 +1931,7 @@ fn run_monitor_loop(
                         &trusted_path,
                         &mut recent_alert_dedup,
                         &mut touched_by_proc,
+                        pre_frozen,
                     );
                 }
             }
@@ -1858,6 +1966,7 @@ fn run_monitor_loop(
                     &trusted_path,
                     &mut recent_alert_dedup,
                     &mut touched_by_proc,
+                    false,
                 );
             }
         } else if wait.0 != WAIT_TIMEOUT.0 {
@@ -1896,7 +2005,13 @@ fn run_monitor_loop(
 
         if wait.0 == WAIT_TIMEOUT.0 || last_watchdog.elapsed() >= Duration::from_secs(30) {
             last_watchdog = Instant::now();
-            heal_telemetry_sensors(data_dir, &oplock_mon, &oplock_queue, record_signal);
+            heal_telemetry_sensors(
+                data_dir,
+                &oplock_mon,
+                &oplock_queue,
+                record_signal,
+                &pre_ack_cb,
+            );
         }
     }
 
@@ -2072,6 +2187,7 @@ struct IpcContext {
     sub_healthy: Arc<AtomicBool>,
     oplock_mon: Arc<Mutex<Option<audit::OplockMonitor>>>,
     oplock_queue: Arc<Mutex<VecDeque<audit::OplockBreakEvent>>>,
+    pre_ack_cb: audit::PreAckFreezeFn,
     record_signal_raw: isize,
     shared_config: Arc<RwLock<AgentConfig>>,
     decoy_categories: Arc<RwLock<HashMap<String, String>>>,
@@ -2624,6 +2740,8 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 seen_processes: seen_list,
                 learning_days_remaining,
                 enforcement_mode,
+                host_user: resolve_interactive_identity(data_dir).0,
+                host_name: resolve_interactive_identity(data_dir).1,
                 pending_incidents: response::load_pending_incidents(data_dir),
             }))
         }
@@ -3258,10 +3376,11 @@ fn release_oplock_monitor(oplock_mon: &Arc<Mutex<Option<audit::OplockMonitor>>>)
 
 fn rearm_oplock_monitor(ctx: &IpcContext) {
     if let Ok(dm) = load_decoy_map(&ctx.data_dir) {
-        let fresh = audit::OplockMonitor::start_with_sink(
+        let fresh = audit::OplockMonitor::start_with_pre_ack(
             &dm.raw_paths,
             Some(ctx.oplock_queue.clone()),
             ctx.record_signal_raw,
+            Some(ctx.pre_ack_cb.clone()),
         );
         if let Ok(mut g) = ctx.oplock_mon.lock() {
             *g = Some(fresh);
@@ -4238,6 +4357,133 @@ fn shared_config_clone(shared: &RwLock<AgentConfig>) -> Arc<RwLock<AgentConfig>>
     Arc::new(RwLock::new(snap))
 }
 
+fn is_usable_interactive_user(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    !upper.ends_with('$')
+        && upper != "SYSTEM"
+        && upper != "LOCAL SERVICE"
+        && upper != "NETWORK SERVICE"
+        && upper != "DWM-1"
+        && upper != "UMFD-0"
+        && upper != "UMFD-1"
+        && upper != "PUBLIC"
+        && upper != "DEFAULT"
+        && upper != "DEFAULT USER"
+        && upper != "ALL USERS"
+}
+
+fn username_from_users_path(path: &Path) -> Option<String> {
+    let mut comps = path.components();
+    while let Some(c) = comps.next() {
+        if let std::path::Component::Normal(seg) = c {
+            if seg.to_string_lossy().eq_ignore_ascii_case("Users") {
+                if let Some(std::path::Component::Normal(user_seg)) = comps.next() {
+                    let user = user_seg.to_string_lossy().trim().to_string();
+                    if is_usable_interactive_user(&user) {
+                        return Some(user);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_active_console_username() -> Option<String> {
+    // SAFETY: WTSGetActiveConsoleSessionId returns 0xFFFFFFFF if no physical console session is attached.
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return None;
+    }
+    let mut buf = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: WTS_CURRENT_SERVER_HANDLE queries local Terminal Services; buf is freed with WTSFreeMemory.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSUserName,
+            &mut buf,
+            &mut bytes,
+        )
+    };
+    if ok.is_err() || buf.is_null() {
+        return None;
+    }
+    let user = unsafe {
+        let len = (bytes as usize) / std::mem::size_of::<u16>();
+        let slice = std::slice::from_raw_parts(buf.0, len);
+        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let name = String::from_utf16_lossy(&slice[..nul]);
+        WTSFreeMemory(buf.0 as *mut _);
+        name
+    };
+    is_usable_interactive_user(&user).then(|| user.trim().to_string())
+}
+
+fn resolve_interactive_identity_with(
+    console_user: Option<&str>,
+    env_user: Option<&str>,
+    user_profile: Option<&str>,
+    computer_name: Option<&str>,
+    data_dir: &Path,
+) -> (String, String) {
+    let user = console_user
+        .map(str::trim)
+        .filter(|u| is_usable_interactive_user(u))
+        .map(str::to_string)
+        .or_else(|| {
+            env_user
+                .map(str::trim)
+                .filter(|u| is_usable_interactive_user(u))
+                .map(str::to_string)
+        })
+        .or_else(|| username_from_users_path(data_dir))
+        .or_else(|| {
+            decoys::load_manifest_from_dir(data_dir)
+                .ok()
+                .flatten()
+                .and_then(|m| {
+                    m.entries
+                        .iter()
+                        .find_map(|d| username_from_users_path(Path::new(&d.path)))
+                })
+        })
+        .or_else(|| {
+            user_profile
+                .and_then(|p| Path::new(p).file_name())
+                .map(|s| s.to_string_lossy().trim().to_string())
+                .filter(|u| is_usable_interactive_user(u))
+        })
+        .unwrap_or_else(|| "OPERATOR".to_string());
+
+    let host = computer_name
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "WORKSTATION".to_string());
+
+    (user, host)
+}
+
+fn resolve_interactive_identity(data_dir: &Path) -> (String, String) {
+    let console = query_active_console_username();
+    let env_user = std::env::var("USERNAME").ok();
+    let profile = std::env::var("USERPROFILE").ok();
+    let host = std::env::var("COMPUTERNAME").ok();
+    resolve_interactive_identity_with(
+        console.as_deref(),
+        env_user.as_deref(),
+        profile.as_deref(),
+        host.as_deref(),
+        data_dir,
+    )
+}
+
 fn to_wide_nul_str(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()
@@ -4355,5 +4601,50 @@ mod tests {
         let st = compute_live_status(&missing_dir, false, 0, None);
         assert_eq!(st.overall, "DEGRADED");
         assert_eq!(st.active_watch_count, 0);
+    }
+
+    #[test]
+    fn resolve_interactive_identity_never_returns_system_or_hardcodes() {
+        let fake_data = Path::new(r"C:\Users\DemoOperator\AppData\Local\WinTripwire");
+        let (u1, h1) = resolve_interactive_identity_with(
+            None,
+            Some("SYSTEM"),
+            Some(r"C:\WINDOWS\system32\config\systemprofile"),
+            None,
+            fake_data,
+        );
+        assert_eq!(u1, "DemoOperator");
+        assert_eq!(h1, "WORKSTATION");
+        assert!(!u1.eq_ignore_ascii_case("SYSTEM"));
+
+        let (u2, h2) = resolve_interactive_identity_with(
+            Some("ActiveConsoleUser"),
+            Some("WORKSTATION$"),
+            None,
+            Some("CORP-LAPTOP-01"),
+            Path::new(r"C:\ProgramData\WinTripwire"),
+        );
+        assert_eq!(u2, "ActiveConsoleUser");
+        assert_eq!(h2, "CORP-LAPTOP-01");
+
+        // Ensure runtime UI/host files never contain hardcoded user/host placeholder strings.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let checked_files = [
+            "ui/src/app.js",
+            "ui/src/scene.js",
+            "ui/server.js",
+            "app/src-tauri/src/lib.rs",
+        ];
+        for rel in checked_files {
+            let body = fs::read_to_string(repo_root.join(rel)).unwrap();
+            assert!(
+                !body.contains("CYBERDECK"),
+                "{rel} must not contain hardcoded CYBERDECK host string"
+            );
+            assert!(
+                !body.contains("USER // SYSTEM"),
+                "{rel} must not contain hardcoded SYSTEM user string"
+            );
+        }
     }
 }
