@@ -1,9 +1,4 @@
-mod attribution;
-mod audit;
-mod decoys;
-mod heuristics;
-mod monitor;
-mod response;
+use tripwire_core::{audit, decoys, monitor, response};
 
 use std::env;
 use std::path::{Path, PathBuf};

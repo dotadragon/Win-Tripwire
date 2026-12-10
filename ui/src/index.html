@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#060911" />
+  <meta name="theme-color" content="#0C0C0E" />
   <title>Win-Tripwire — Decoy Perimeter</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23060911'/%3E%3Cpath d='M16 4L27 9V17C27 22.8 22.1 27.1 16 28.5C9.9 27.1 5 22.8 5 17V9L16 4Z' fill='none' stroke='%233b82f6' stroke-width='2.2'/%3E%3Cpolygon points='16,10 21,16 16,22 11,16' fill='%230ea5e9'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230C0C0E'/%3E%3Cpath d='M16 4L27 9V17C27 22.8 22.1 27.1 16 28.5C9.9 27.1 5 22.8 5 17V9L16 4Z' fill='none' stroke='%23FFB020' stroke-width='2.2'/%3E%3Cpolygon points='16,10 21,16 16,22 11,16' fill='%23FFB020'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/app.css" />
   <script defer src="/app.js"></script>
 </head>
@@ -68,7 +68,8 @@
       </div>
     </aside>
 
-    <main class="stage" id="mainStage" data-loading="true">
+    <div class="main-scroll" id="mainScroll">
+      <main class="stage" id="mainStage" data-loading="true">
       <div class="top-utility-bar">
         <div class="toast-banner" id="toastBanner" role="status" aria-live="polite"></div>
         <div class="theme-mode-switch" role="group" aria-label="Console theme">
@@ -611,8 +612,8 @@
             <div class="themes-grid">
               <button type="button" class="glass-card theme-card" data-theme-card="normal">
                 <span class="swatch swatch-blue" aria-hidden="true"></span>
-                <strong>Normal (Obsidian)</strong>
-                <span>Crisp Electric Blue dark security console</span>
+                <strong>Normal (Graphite Mono)</strong>
+                <span>Neutral zinc monochrome with signal amber telemetry</span>
               </button>
               <button type="button" class="glass-card theme-card" data-theme-card="edgerunners">
                 <span class="swatch swatch-edge" aria-hidden="true"></span>
@@ -646,6 +647,7 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <dialog id="previewModal" class="glass-card modal-dialog" aria-labelledby="previewModalTitle">

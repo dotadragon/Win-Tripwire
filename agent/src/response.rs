@@ -269,6 +269,10 @@ impl FlightRecorder {
         self.entries.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn recent(&self, limit: usize) -> Vec<FlightEntry> {
         let skip = self.entries.len().saturating_sub(limit);
         self.entries.iter().skip(skip).cloned().collect()

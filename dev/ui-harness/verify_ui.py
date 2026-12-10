@@ -300,11 +300,17 @@ def main() -> int:
                     const cs = getComputedStyle(document.documentElement);
                     const bodyBg = getComputedStyle(document.body).backgroundColor;
                     const cardBg = getComputedStyle(document.querySelector('.home-right-col .glass-card')).backgroundColor;
+                    const chipBg = getComputedStyle(document.querySelector('.metric-chip')).backgroundColor;
+                    const pillBg = getComputedStyle(document.querySelector('.bait-pill:not(.selected)') || document.querySelector('.bait-pill')).backgroundColor;
+                    const themeDesc = document.querySelector('button[data-theme-card="normal"] span:last-child')?.textContent?.trim() || '';
                     const stops = Array.from(document.querySelectorAll('#homeTierControl .seg-btn')).map(b => b.textContent.trim());
                     return {
                         accent: cs.getPropertyValue('--accent').trim().toUpperCase(),
                         bodyBg,
                         cardBg,
+                        chipBg,
+                        pillBg,
+                        themeDesc,
                         stops,
                     };
                 }"""
@@ -315,6 +321,10 @@ def main() -> int:
                 errors.append(f"Expected Normal canvas bg #0C0C0E (rgb(12, 12, 14)), got '{normal_tokens['bodyBg']}'")
             if normal_tokens["cardBg"] != "rgb(21, 21, 24)":
                 errors.append(f"Expected Normal card bg #151518 (rgb(21, 21, 24)), got '{normal_tokens['cardBg']}'")
+            if normal_tokens["chipBg"] != "rgb(24, 24, 27)" or normal_tokens["pillBg"] != "rgb(24, 24, 27)":
+                errors.append(f"Expected neutral graphite pills #18181B (rgb(24, 24, 27)), got chip={normal_tokens['chipBg']} pill={normal_tokens['pillBg']}")
+            if "blue" in normal_tokens["themeDesc"].lower():
+                errors.append(f"Stale blue theme description found: '{normal_tokens['themeDesc']}'")
             if normal_tokens["stops"] != ["Alert only", "Balanced", "Strict"]:
                 errors.append(f"Expected segmented bar Alert only | Balanced | Strict, got {normal_tokens['stops']}")
 
@@ -497,9 +507,37 @@ def main() -> int:
                 issues = page.evaluate(DOM_AUDIT_JS)
                 errors.extend(f"[{sub_name}] {i}" for i in issues)
                 if sub_name == "traps":
-                    if page.evaluate("() => window.scrollY") <= 50:
-                        errors.append("[settings] Expected Lenis scrollY > 50 after clicking Traps")
+                    scrolled_y = page.evaluate("() => (document.getElementById('mainScroll')?.scrollTop || window.scrollY || 0)")
+                    if scrolled_y <= 50:
+                        errors.append(f"[settings] Expected Lenis scrollTop > 50 after clicking Traps, got {scrolled_y}")
                     page.screenshot(path=str(SHOTS_DIR / "traps.png"))
+
+            # Verify sticky left sidebar & Native IPC footer remain pinned inside viewport after 600px Lenis scroll
+            page.evaluate("() => window.__TRIPWIRE_LENIS__?.scrollTo(600, { immediate: true })")
+            page.wait_for_timeout(150)
+            sticky_rail = page.evaluate(
+                """() => {
+                    const ih = window.innerHeight;
+                    const scrollTop = document.getElementById('mainScroll')?.scrollTop || window.scrollY || 0;
+                    const btns = Array.from(document.querySelectorAll('.rail-sidebar .rail-btn')).map(b => {
+                        const r = b.getBoundingClientRect();
+                        return { name: b.dataset.view, top: r.top, bottom: r.bottom, inView: r.top >= 0 && r.bottom <= ih };
+                    });
+                    const wsEl = document.getElementById('sidebarWsState');
+                    const wsRect = wsEl ? wsEl.getBoundingClientRect() : null;
+                    return {
+                        innerHeight: ih,
+                        scrollTop,
+                        btns,
+                        wsOk: Boolean(wsRect && wsRect.top >= 0 && wsRect.bottom <= ih),
+                        wsBottom: wsRect ? Math.round(wsRect.bottom) : null,
+                    };
+                }"""
+            )
+            print(f"STICKY_RAIL_SCROLLED: scrollTop={sticky_rail['scrollTop']} ih={sticky_rail['innerHeight']} wsBottom={sticky_rail['wsBottom']} wsOk={sticky_rail['wsOk']}")
+            if any(not b["inView"] for b in sticky_rail["btns"]) or not sticky_rail["wsOk"]:
+                errors.append(f"[settings] Sticky sidebar clipped/scrolled out of view: {sticky_rail}")
+            page.screenshot(path=str(SHOTS_DIR / "settings_scrolled.png"))
 
             page.click('button[data-theme-card="edgerunners"]')
             page.wait_for_timeout(180)

@@ -74,7 +74,12 @@ function bootstrapToken() {
 const SESSION_TOKEN = bootstrapToken();
 
 const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const mainScrollEl = document.getElementById("mainScroll");
+const mainStageEl = document.getElementById("mainStage");
+const isCompactLayout = () => window.matchMedia && window.matchMedia("(max-width: 959px)").matches;
 const lenis = new Lenis({
+  wrapper: !isCompactLayout() && mainScrollEl ? mainScrollEl : window,
+  content: !isCompactLayout() && mainStageEl ? mainStageEl : document.documentElement,
   autoRaf: true,
   smoothWheel: !reducedMotion,
   allowNestedScroll: "smooth",
@@ -393,6 +398,7 @@ function switchView(viewName, syncHash = true) {
     window.requestAnimationFrame(() => sceneCtrl.refreshLayout());
   }
   lenis.scrollTo(0, { immediate: true });
+  if (mainScrollEl) mainScrollEl.scrollTop = 0;
   window.scrollTo(0, 0);
   lenis.resize();
 }
@@ -654,7 +660,7 @@ function renderSelfRepairState(check) {
 }
 
 function lockBodyForModal() {
-  state.previewReturnScrollY = window.scrollY;
+  state.previewReturnScrollY = mainScrollEl ? mainScrollEl.scrollTop : window.scrollY;
   document.body.classList.add("modal-open");
   lenis.stop();
 }
@@ -662,7 +668,11 @@ function lockBodyForModal() {
 function unlockBodyAfterModal() {
   document.body.classList.remove("modal-open");
   lenis.start();
-  window.scrollTo(0, state.previewReturnScrollY || 0);
+  if (mainScrollEl) {
+    mainScrollEl.scrollTop = state.previewReturnScrollY || 0;
+  } else {
+    window.scrollTo(0, state.previewReturnScrollY || 0);
+  }
   if (state.previewReturnFocus && typeof state.previewReturnFocus.focus === "function") {
     state.previewReturnFocus.focus();
   }
@@ -1342,6 +1352,7 @@ function setupSettingsScrollspy() {
       setActiveSubNav(bestKey);
     }
   }, {
+    root: !isCompactLayout() && mainScrollEl ? mainScrollEl : null,
     threshold: [0.05, 0.25, 0.5],
     rootMargin: "-110px 0px -45% 0px",
   });

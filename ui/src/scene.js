@@ -81,6 +81,10 @@ float fieldMask(vec2 uv) {
 }
 
 void main() {
+  if (uChroma < 0.05) {
+    gl_FragColor = vec4(uBg, 1.0);
+    return;
+  }
   vec2 delta = (vUv - vec2(0.45, 0.48)) * (0.004 * uChroma);
   float mR = fieldMask(vUv + delta);
   float mG = fieldMask(vUv);
@@ -266,9 +270,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   gridGeo.setAttribute("position", new THREE.Float32BufferAttribute(gridPositions, 3));
   const gridUniforms = {
     uColor: { value: new THREE.Color(THEMES.normal.grid) },
-    uOpacity: { value: 0.12 },
+    uOpacity: { value: 0.10 },
   };
-  let gridBaseOpacity = 0.12;
+  let gridBaseOpacity = 0.10;
   const gridMat = new THREE.ShaderMaterial({
     vertexShader: GRID_VERTEX,
     fragmentShader: GRID_FRAGMENT,
@@ -307,7 +311,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const edgesGeo = new THREE.EdgesGeometry(chassisGeo, 24);
   const edgesMat = new THREE.LineBasicMaterial({
-    color: THEMES.normal.secondary,
+    color: 0xd4d4d8,
     transparent: true,
     opacity: 0.78,
   });
@@ -435,7 +439,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const beamLines = new THREE.LineSegments(beamGeo, beamMat);
   scene.add(beamLines);
 
-  const nodeGeo = new THREE.OctahedronGeometry(0.095, 0);
+  const nodeGeo = new THREE.SphereGeometry(0.052, 16, 12);
   const nodeMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
   const nodeInstanced = new THREE.InstancedMesh(nodeGeo, nodeMat, MAX_NODES);
   nodeInstanced.count = 0;
@@ -443,7 +447,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const PACKETS_PER_NODE = 2;
   const PACKET_COUNT = MAX_NODES * PACKETS_PER_NODE;
-  const packetGeo = new THREE.SphereGeometry(0.032, 6, 6);
+  const packetGeo = new THREE.SphereGeometry(0.026, 10, 8);
   const packetMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.secondary,
     transparent: true,
@@ -953,11 +957,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     renderer.setClearColor(palette.bg, 1);
     if (scene.fog) scene.fog.color.setHex(palette.bg);
     isNormalMode = Boolean(palette.isNormal);
-    gridBaseOpacity = isNormalMode ? 0.12 : 0.24;
+    gridBaseOpacity = isNormalMode ? 0.10 : 0.24;
     gridUniforms.uColor.value.setHex(palette.grid ?? palette.primary);
     gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * (bgUniforms.uGlow.value || 1.0));
     chassisMat.color.setHex(palette.chassis ?? 0x0b1224);
-    edgesMat.color.setHex(palette.secondary);
+    edgesMat.color.setHex(isNormalMode ? 0xd4d4d8 : palette.secondary);
     shieldOuterMat.color.setHex(palette.primary);
     shieldInnerMat.color.setHex(palette.secondary);
     alertWaveMat.color.setHex(palette.alert);

@@ -81,6 +81,7 @@ const SERVICE_NAME_STR: &str = "WinTripwire";
 const SERVICE_NAME: PCWSTR = w!("WinTripwire");
 const SERVICE_DISPLAY_NAME: PCWSTR = w!("Win-Tripwire Decoy Monitor");
 const STATUS_PIPE_STR: &str = r"\\.\pipe\win-tripwire-status";
+const IPC_PIPE_STR: &str = r"\\.\pipe\win-tripwire-ipc";
 const STATUS_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-status");
 const IPC_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-ipc");
 const ALERTS_PIPE_NAME: PCWSTR = w!(r"\\.\pipe\win-tripwire-alerts");
@@ -440,6 +441,66 @@ pub fn compute_live_status(
         detail,
         latest_alert_id: None,
         latest_alert_at_unix: 0,
+    }
+}
+
+pub fn read_best_ipc_token(data_dir: &Path) -> Option<String> {
+    for name in ["ipc.token", "user-ipc.token"] {
+        if let Ok(raw) = fs::read_to_string(data_dir.join(name)) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+pub fn send_ipc_json(req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        match OpenOptions::new().read(true).write(true).open(IPC_PIPE_STR) {
+            Ok(mut pipe) => {
+                let mut wire = serde_json::to_vec(req)
+                    .map_err(|e| format!("Failed serializing IPC request: {e}"))?;
+                wire.push(b'\n');
+                pipe.write_all(&wire)
+                    .and_then(|()| pipe.flush())
+                    .map_err(|e| format!("Failed writing to IPC pipe: {e}"))?;
+                let mut reader = BufReader::new(pipe);
+                let mut line = String::new();
+                let bytes = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("Failed reading IPC response: {e}"))?;
+                if bytes == 0 || line.trim().is_empty() {
+                    return Err("Empty IPC response from WinTripwire service".to_string());
+                }
+                let val = serde_json::from_str::<serde_json::Value>(line.trim())
+                    .map_err(|e| format!("Invalid IPC JSON: {e}"))?;
+                if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                        return Err(err.to_string());
+                    }
+                }
+                return Ok(val);
+            }
+            Err(e) => {
+                let os_err = e.raw_os_error();
+                if Instant::now() < deadline {
+                    if os_err == Some(windows::Win32::Foundation::ERROR_PIPE_BUSY.0 as i32) {
+                        unsafe {
+                            let _ = WaitNamedPipeW(IPC_PIPE_NAME, 250);
+                        }
+                        continue;
+                    }
+                    if os_err == Some(2) {
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                }
+                return Err(format!("Failed opening IPC pipe {IPC_PIPE_STR}: {e}"));
+            }
+        }
     }
 }
 

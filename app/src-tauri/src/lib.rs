@@ -767,6 +767,7 @@ extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn GetLastError() -> u32;
     fn LoadLibraryA(lplibfilename: *const i8) -> isize;
+    fn GetModuleHandleW(lpmodulename: *const u16) -> isize;
     fn GetProcAddress(hmodule: isize, lpprocname: *const i8) -> isize;
     fn OpenProcess(dwdesiredaccess: u32, binherithandle: i32, dwprocessid: u32) -> isize;
     fn CreateMutexW(lpmutexattributes: *const core::ffi::c_void, binitialowner: i32, lpname: *const u16) -> isize;
@@ -797,6 +798,9 @@ extern "system" {
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn SetWindowPos(hwnd: isize, hwndinsertafter: isize, x: i32, y: i32, cx: i32, cy: i32, uflags: u32) -> i32;
+    fn LoadImageW(hinst: isize, name: *const u16, img_type: u32, cx: i32, cy: i32, fuload: u32) -> isize;
+    fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetSystemMetrics(nindex: i32) -> i32;
 }
 
 fn trim_process_working_set() {
@@ -897,6 +901,50 @@ fn play_alert_wav(force: bool) -> bool {
     unsafe { play_fn(wav.as_ptr(), 0, SND_MEMORY | SND_ASYNC | SND_NODEFAULT) != 0 }
 }
 
+fn apply_win32_icons(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CYICON: i32 = 12;
+    const SM_CXSMICON: i32 = 49;
+    const SM_CYSMICON: i32 = 50;
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if hinst == 0 {
+            return;
+        }
+        let res_id = std::ptr::without_provenance::<u16>(1); // MAKEINTRESOURCEW(1) -> RT_GROUP_ICON ID 1
+        let big = LoadImageW(
+            hinst,
+            res_id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_SHARED,
+        );
+        let small = LoadImageW(
+            hinst,
+            res_id,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_SHARED,
+        );
+        if big != 0 {
+            let _ = SendMessageW(hwnd_raw, WM_SETICON, ICON_BIG, big);
+        }
+        if small != 0 {
+            let _ = SendMessageW(hwnd_raw, WM_SETICON, ICON_SMALL, small);
+        }
+    }
+}
+
 fn force_hwnd_foreground(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
@@ -963,7 +1011,7 @@ fn force_hwnd_foreground(hwnd_raw: isize) {
 
 fn embedded_app_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")).unwrap_or_else(|_| {
-        let px = [0x3Bu8, 0x82, 0xF6, 0xFF].repeat(16 * 16);
+        let px = [0xFFu8, 0xB0, 0x20, 0xFF].repeat(16 * 16);
         tauri::image::Image::new_owned(px, 16, 16)
     })
 }
@@ -990,6 +1038,7 @@ fn focus_main_window(app: &tauri::AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         if let Ok(hwnd) = win.hwnd() {
+            apply_win32_icons(hwnd.0 as isize);
             force_hwnd_foreground(hwnd.0 as isize);
         }
         let _ = win.set_focus();
@@ -1000,6 +1049,7 @@ fn focus_main_window(app: &tauri::AppHandle) {
         if let Ok(win) = WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
             let _ = win.set_icon(embedded_app_icon());
             if let Ok(hwnd) = win.hwnd() {
+                apply_win32_icons(hwnd.0 as isize);
                 force_hwnd_foreground(hwnd.0 as isize);
             }
             let _ = win.set_focus();
@@ -1339,6 +1389,9 @@ pub fn run() {
             let icon = embedded_app_icon();
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_icon(icon);
+                if let Ok(hwnd) = win.hwnd() {
+                    apply_win32_icons(hwnd.0 as isize);
+                }
                 if cli_incident_id.is_some() {
                     focus_main_window(app.handle());
                 }
