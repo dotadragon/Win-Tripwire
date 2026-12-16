@@ -182,23 +182,23 @@ function ensureStartMenuShortcuts() {
     : fs.existsSync(DESKTOP_DIST_EXE)
       ? DESKTOP_DIST_EXE
       : null;
-  const wtwExe = fs.existsSync(path.join(REPO_ROOT, "bin", "wtw.exe"))
-    ? path.join(REPO_ROOT, "bin", "wtw.exe")
-    : null;
+  const cliExe = fs.existsSync(path.join(PACKAGE_ROOT, "Win-Tripwire.exe"))
+    ? path.join(PACKAGE_ROOT, "Win-Tripwire.exe")
+    : desktopExe;
   const ps = [
     "$ws = New-Object -ComObject WScript.Shell;",
     "$progs = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs';",
     "$ui = $env:WTW_UI_EXE;",
     "if ($ui -and (Test-Path $ui)) { $s = $ws.CreateShortcut((Join-Path $progs 'Win-Tripwire.lnk')); $s.TargetPath = $ui; $s.WorkingDirectory = (Split-Path $ui); $s.IconLocation = \"$ui,0\"; $s.Save(); }",
     "$cli = $env:WTW_CLI_EXE;",
-    "if ($cli -and (Test-Path $cli)) { $s2 = $ws.CreateShortcut((Join-Path $progs 'WTW.lnk')); $s2.TargetPath = $cli; $s2.WorkingDirectory = (Split-Path $cli); $s2.Save(); }",
+    "if ($cli -and (Test-Path $cli)) { $s2 = $ws.CreateShortcut((Join-Path $progs 'WTW.lnk')); $s2.TargetPath = $cli; $s2.WorkingDirectory = (Split-Path $cli); $s2.IconLocation = \"$cli,0\"; $s2.Save(); }",
   ].join(" ");
   spawnSync(systemPowerShellPath(), ["-NoProfile", "-Command", ps], {
     stdio: "ignore",
     env: {
       ...process.env,
       WTW_UI_EXE: desktopExe || "",
-      WTW_CLI_EXE: wtwExe || "",
+      WTW_CLI_EXE: cliExe || "",
     },
   });
 }

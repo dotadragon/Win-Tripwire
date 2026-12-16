@@ -3,13 +3,13 @@ import { initTripwireScene } from "./scene.js";
 
 const THEME_PALETTES = {
   normal: {
-    accent: "#FAFAFA",
-    accentBright: "#E4E4E7",
-    accentInk: "#0C0C0E",
-    cyan: "#A1A1AA",
+    accent: "#D6E0E2",
+    accentBright: "#B4C2C8",
+    accentInk: "#182A2B",
+    cyan: "#7C8E90",
     magenta: "#F43F5E",
-    bg: "#0C0C0E",
-    bg2: "#0C0C0E",
+    bg: "#182A2B",
+    bg2: "#182A2B",
     mode: "normal",
   },
   edgerunners: {
@@ -120,6 +120,9 @@ const state = {
   wsTimer: 0,
   modalAutoCloseTimer: 0,
   modalBusy: false,
+  tourStep: 0,
+  tourAutoEvaluated: false,
+  tourSafeResult: "",
   disposed: false,
   soundMuted: localStorage.getItem("tripwire_alert_sound_muted") === "1",
 };
@@ -283,6 +286,16 @@ const els = {
   modalInspectFullBtn: document.getElementById("modalInspectFullBtn"),
   incidentModalCloseBtn: document.getElementById("incidentModalCloseBtn"),
   incidentActionFeedback: document.getElementById("incidentActionFeedback"),
+  welcomeTourModal: document.getElementById("welcomeTourModal"),
+  tourStepCounter: document.getElementById("tourStepCounter"),
+  tourDots: document.getElementById("tourDots"),
+  tourStepTitle: document.getElementById("tourStepTitle"),
+  tourStepBody: document.getElementById("tourStepBody"),
+  tourStepInteractive: document.getElementById("tourStepInteractive"),
+  tourBackBtn: document.getElementById("tourBackBtn"),
+  tourNextBtn: document.getElementById("tourNextBtn"),
+  tourSkipBtn: document.getElementById("tourSkipBtn"),
+  replayTourBtn: document.getElementById("replayTourBtn"),
 };
 
 const sceneCtrl = initTripwireScene(els.canvas, els.pillsLayer, (baitPath) => {
@@ -1838,6 +1851,7 @@ function wireControls() {
   if (els.upkeepRepairBtn) {
     els.upkeepRepairBtn.addEventListener("click", runRepairFlow);
   }
+  window.__TRIPWIRE_RUN_REPAIR__ = runRepairFlow;
 
   if (els.alertSoundToggle) {
     els.alertSoundToggle.addEventListener("click", async () => {
@@ -1913,6 +1927,7 @@ function wireControls() {
         sceneCtrl.triggerSafeTestSequence(totalMs);
       }
       showToast(msg, !res.ok);
+      return { ok: Boolean(res.ok), detail: inlineSummary };
     } catch (err) {
       const errMsg = err?.message || String(err);
       els.safeTestResultText.textContent = errMsg;
@@ -1921,6 +1936,7 @@ function wireControls() {
         els.homeSafeTestResult.classList.remove("accent-text");
       }
       showToast(errMsg, true);
+      return { ok: false, detail: errMsg };
     } finally {
       if (els.homeSafeTestBtn) {
         els.homeSafeTestBtn.disabled = false;
@@ -1928,6 +1944,8 @@ function wireControls() {
       }
     }
   }
+
+  window.__TRIPWIRE_RUN_SAFE_TEST__ = runSafeTest;
 
   document.getElementById("homeSafeTestBtn").addEventListener("click", runSafeTest);
   document.getElementById("settingsSafeTestBtn").addEventListener("click", runSafeTest);
@@ -2328,6 +2346,258 @@ async function resolveAndOpenModal(payloadOrAlert) {
   }
 }
 
+const TOUR_STORAGE_KEY = "wtw_tour_completed_v1";
+
+const WELCOME_TOUR_STEPS = [
+  {
+    title: "System Ready Check",
+    body: "Win-Tripwire runs a lightweight Windows service that arms credential decoys with NTFS SACLs and kernel Oplock traps—even when this desktop window is closed.",
+    interactive: "system_check",
+  },
+  {
+    title: "Non-Destructive Credential Baits",
+    body: "The 3D orbital stage visualizes exact-filename canary decoys across browser profiles, Discord LevelDB, crypto wallets, SSH keys, and .env files. Real user files are never overwritten or modified.",
+    interactive: "pills_note",
+  },
+  {
+    title: "Protection Levels: Alert Only / Balanced / Strict",
+    body: "Oplock traps fire before a single byte is read. Balanced suspends suspicious readers via NtSuspendProcess, while Strict freezes the process tree immediately and blocks outbound network via WFP.",
+    interactive: "tiers_note",
+  },
+  {
+    title: "Traps & Stealth Mode",
+    body: "Clipboard crypto-swap monitoring and the loopback Stratum Miner Trap catch stealth stealers. Closing this window exits the UI cleanly (zero tray clutter) while the ~3.5 MB Windows Service guards 24/7 and pops alerts to the foreground.",
+    interactive: "stealth_note",
+  },
+  {
+    title: "Try a Live Safe Test",
+    body: "Run an isolated Oplock + Event 4663 read verification right now. Watch the Crimson attack strike the bait node, get intercepted, and neutralize in under 100 ms.",
+    interactive: "safe_test",
+  },
+  {
+    title: "Incident Actions & wtw CLI",
+    body: "When an unknown binary touches a bait, Win-Tripwire opens 1-click containment controls and exports forensic reports. You can also manage everything from Windows Terminal via the wtw CLI.",
+    interactive: "cli_note",
+  },
+];
+
+function renderWelcomeTourStep() {
+  if (!els.welcomeTourModal) return;
+  const idx = Math.max(0, Math.min(WELCOME_TOUR_STEPS.length - 1, state.tourStep));
+  state.tourStep = idx;
+  const step = WELCOME_TOUR_STEPS[idx];
+
+  setText(els.tourStepCounter, `STEP ${idx + 1} / ${WELCOME_TOUR_STEPS.length}`);
+  setText(els.tourStepTitle, step.title);
+  setText(els.tourStepBody, step.body);
+
+  els.tourDots.replaceChildren();
+  WELCOME_TOUR_STEPS.forEach((_, dotIdx) => {
+    const dot = document.createElement("button");
+    dot.type = "button";
+    dot.className = `tour-dot${dotIdx === idx ? " active" : ""}`;
+    dot.setAttribute("aria-label", `Go to step ${dotIdx + 1}`);
+    dot.addEventListener("click", () => {
+      state.tourStep = dotIdx;
+      renderWelcomeTourStep();
+    });
+    els.tourDots.appendChild(dot);
+  });
+
+  els.tourBackBtn.disabled = idx === 0;
+  setText(els.tourNextBtn, idx === WELCOME_TOUR_STEPS.length - 1 ? "Finish Setup" : "Next");
+  els.tourNextBtn.className = "tour-btn-mono";
+
+  const slot = els.tourStepInteractive;
+  slot.replaceChildren();
+  if (step.interactive === "system_check") {
+    const st = state.snapshot?.status || {};
+    const serviceOk = Boolean(st.monitor_pid);
+    const saclVerified = st.sacl_verified_count || 0;
+    const saclExpected = st.sacl_expected_count || 0;
+    const baitsOk = saclExpected > 0 && saclVerified >= saclExpected;
+    const auditOk = Boolean(st.auditpol_file_system_success);
+    const rows = [
+      ["WinTripwire Service", serviceOk ? `RUNNING (PID ${st.monitor_pid})` : "OFFLINE", serviceOk],
+      ["Decoy Baits & SACLs", saclExpected ? `${saclVerified}/${saclExpected} armed` : "Not initialized", baitsOk],
+      ["Audit Policy (4663)", auditOk ? "File System ON" : "Disabled", auditOk],
+      ["Stealth Mode", "Zero-tray background guard active", true],
+    ];
+    for (const [label, val, ok] of rows) {
+      const row = document.createElement("div");
+      row.className = "tour-check-row";
+      const k = document.createElement("span");
+      k.textContent = label;
+      const b = document.createElement("span");
+      b.className = `tour-check-badge mono${ok ? "" : " warn"}`;
+      b.textContent = val;
+      row.append(k, b);
+      slot.appendChild(row);
+    }
+    if (!serviceOk || !baitsOk || !auditOk) {
+      const bar = document.createElement("div");
+      bar.className = "tour-actions-row";
+      const repairBtn = document.createElement("button");
+      repairBtn.type = "button";
+      repairBtn.id = "tourRepairBtn";
+      repairBtn.className = "tour-btn-mono";
+      repairBtn.textContent = "Repair / Arm";
+      repairBtn.addEventListener("click", async () => {
+        repairBtn.disabled = true;
+        repairBtn.textContent = "Arming…";
+        try {
+          if (typeof window.__TRIPWIRE_RUN_REPAIR__ === "function") {
+            await window.__TRIPWIRE_RUN_REPAIR__();
+          }
+        } finally {
+          renderWelcomeTourStep();
+        }
+      });
+      const hint = document.createElement("span");
+      hint.className = "muted";
+      hint.textContent = "Or run `wtw doctor --fix` as Administrator.";
+      bar.append(repairBtn, hint);
+      slot.appendChild(bar);
+    }
+  } else if (step.interactive === "safe_test") {
+    const row = document.createElement("div");
+    row.className = "tour-actions-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "tourSafeTestBtn";
+    btn.className = "tour-btn-mono";
+    btn.textContent = "Run Safe Test Now";
+    const resSpan = document.createElement("span");
+    resSpan.id = "tourSafeTestResult";
+    resSpan.className = "mono muted";
+    resSpan.textContent = state.tourSafeResult || "Expects < 100 ms kernel Oplock confirmation.";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Running…";
+      try {
+        if (typeof window.__TRIPWIRE_RUN_SAFE_TEST__ === "function") {
+          const out = await window.__TRIPWIRE_RUN_SAFE_TEST__();
+          state.tourSafeResult = out?.detail || "Completed";
+          resSpan.textContent = state.tourSafeResult;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Safe Test Now";
+      }
+    });
+    row.append(btn, resSpan);
+    slot.appendChild(row);
+  } else {
+    const tips = {
+      pills_note: [
+        ["Chrome / Edge / Brave", "Isolated decoy profile Login Data + Cookies"],
+        ["Discord / Crypto Wallets", "000001.ldb token bait · Exodus / Electrum shells"],
+        ["Developer Secrets", "SSH backup key · AWS credentials · Documents .env"],
+      ],
+      tiers_note: [
+        ["Alert only", "Logs forensic incident & raises immediate popup"],
+        ["Balanced", "Suspends suspicious unsigned readers automatically"],
+        ["Strict (Recommended)", "Freezes process tree + blocks outbound WFP sockets"],
+      ],
+      stealth_note: [
+        ["Clipboard Watcher", "Catches BTC / ETH / SOL / TRX / XMR address swaps"],
+        ["Miner Trap", "Loopback Stratum socket catches stealth miners"],
+        ["Zero Tray Bloat", "Closing Win-Tripwire leaves GUI off; service auto-pops on catch"],
+      ],
+      cli_note: [
+        ["UI Actions", "Kill Process Tree · Freeze · Cut Network · Trust App · Full Report"],
+        ["Terminal CLI", "wtw status · wtw test · wtw alerts · wtw release"],
+        ["Replay Anytime", "Settings -> Display & Theme -> Replay Welcome Tour"],
+      ],
+    }[step.interactive] || [];
+    for (const [kText, vText] of tips) {
+      const row = document.createElement("div");
+      row.className = "tour-check-row";
+      const k = document.createElement("strong");
+      k.textContent = kText;
+      const v = document.createElement("span");
+      v.className = "muted";
+      v.textContent = vText;
+      row.append(k, v);
+      slot.appendChild(row);
+    }
+  }
+}
+
+function openWelcomeTour(startStep = 0) {
+  if (!els.welcomeTourModal || els.incidentActionModal?.open) return;
+  if (state.activeView !== "home") switchView("home");
+  state.tourStep = startStep;
+  renderWelcomeTourStep();
+  if (!els.welcomeTourModal.open) {
+    state.previewReturnFocus = document.activeElement;
+    lockBodyForModal();
+    if (typeof els.welcomeTourModal.showModal === "function") {
+      els.welcomeTourModal.showModal();
+    } else {
+      els.welcomeTourModal.setAttribute("open", "");
+    }
+  }
+}
+
+function closeWelcomeTour(markDone = true) {
+  if (markDone) {
+    localStorage.setItem(TOUR_STORAGE_KEY, "1");
+  }
+  if (!els.welcomeTourModal) return;
+  if (typeof els.welcomeTourModal.close === "function") {
+    if (els.welcomeTourModal.open) els.welcomeTourModal.close();
+  } else {
+    els.welcomeTourModal.removeAttribute("open");
+  }
+  unlockBodyAfterModal();
+}
+
+function wireWelcomeTourControls() {
+  if (!els.welcomeTourModal) return;
+  els.tourBackBtn?.addEventListener("click", () => {
+    if (state.tourStep > 0) {
+      state.tourStep -= 1;
+      renderWelcomeTourStep();
+    }
+  });
+  els.tourNextBtn?.addEventListener("click", () => {
+    if (state.tourStep < WELCOME_TOUR_STEPS.length - 1) {
+      state.tourStep += 1;
+      renderWelcomeTourStep();
+    } else {
+      closeWelcomeTour(true);
+    }
+  });
+  els.tourSkipBtn?.addEventListener("click", () => closeWelcomeTour(true));
+  els.replayTourBtn?.addEventListener("click", () => openWelcomeTour(0));
+  els.welcomeTourModal.addEventListener("cancel", () => {
+    localStorage.setItem(TOUR_STORAGE_KEY, "1");
+    unlockBodyAfterModal();
+  });
+  els.welcomeTourModal.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      els.tourNextBtn?.click();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      els.tourBackBtn?.click();
+    } else if (e.key === "Escape") {
+      closeWelcomeTour(true);
+    }
+  });
+}
+
+function maybeAutoLaunchWelcomeTour(firstRunFlag = false) {
+  if (state.tourAutoEvaluated) return;
+  state.tourAutoEvaluated = true;
+  const queryFirstRun = new URLSearchParams(window.location.search).get("firstRun") === "1";
+  const neverCompleted = localStorage.getItem(TOUR_STORAGE_KEY) !== "1";
+  if ((firstRunFlag || queryFirstRun || neverCompleted) && !els.incidentActionModal?.open) {
+    openWelcomeTour(0);
+  }
+}
+
 async function startNativeBridge() {
   els.sidebarWsState.textContent = "Native IPC";
   if (window.__TAURI__?.event?.listen) {
@@ -2358,6 +2628,7 @@ async function startNativeBridge() {
   try {
     const check = await window.__TAURI__.core.invoke("tripwire_self_check");
     renderSelfRepairState(check);
+    maybeAutoLaunchWelcomeTour(Boolean(check?.first_run));
   } catch {
   }
   state.pollTimer = window.setInterval(async () => {
@@ -2391,6 +2662,7 @@ window.addEventListener("beforeunload", () => {
 
 window.addEventListener("hashchange", applyHashRoute);
 wireControls();
+wireWelcomeTourControls();
 applyHashRoute();
 apiFetch("/api/snapshot")
   .then((snap) => {
@@ -2403,6 +2675,9 @@ apiFetch("/api/snapshot")
       const latestPending = pending[pending.length - 1];
       showCriticalAlertBanner(latestPending, false);
       openIncidentActionModal(latestPending);
+    }
+    if (!IS_TAURI) {
+      maybeAutoLaunchWelcomeTour(false);
     }
     if (!IS_TAURI && snap.service_offline && snap.status?.overall !== "ARMED") {
       renderSelfRepairState({

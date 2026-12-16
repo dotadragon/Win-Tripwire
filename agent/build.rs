@@ -6,11 +6,13 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=../app/src-tauri/icons/icon.ico");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let rc_path = manifest_dir.join("app.rc");
     let manifest_path = manifest_dir.join("app.manifest");
+    let ico_path = manifest_dir.join("..").join("app").join("src-tauri").join("icons").join("icon.ico");
     let target = env::var("TARGET").unwrap_or_default();
 
     if target.contains("windows-gnu") {
@@ -28,11 +30,61 @@ fn main() {
     let rc_src = fs::read_to_string(&rc_path).expect("failed to read app.rc");
     let manifest_bytes = fs::read(&manifest_path).expect("failed to read app.manifest");
     let version_bytes = build_version_info_from_rc(&rc_src);
-    let coff_bytes = build_coff_rsrc_object(&version_bytes, &manifest_bytes);
+    let mut items: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    if let Ok(ico_bytes) = fs::read(&ico_path) {
+        if let Some(parsed) = parse_ico_resources(&ico_bytes) {
+            for (id, bytes) in parsed.images {
+                items.push((3, id as u32, bytes)); // RT_ICON
+            }
+            items.push((14, 1, parsed.group)); // RT_GROUP_ICON ID 1
+        }
+    }
+    items.push((16, 1, version_bytes)); // RT_VERSION
+    items.push((24, 1, manifest_bytes)); // RT_MANIFEST
+    let coff_bytes = build_coff_rsrc_object(&items);
 
     let obj_path = out_dir.join("tripwire_rsrc.o");
     fs::write(&obj_path, coff_bytes).expect("failed to write tripwire_rsrc.o");
     println!("cargo:rustc-link-arg={}", obj_path.display());
+}
+
+struct ParsedIco {
+    images: Vec<(u16, Vec<u8>)>,
+    group: Vec<u8>,
+}
+
+fn parse_ico_resources(ico: &[u8]) -> Option<ParsedIco> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([ico[0], ico[1]]);
+    let res_type = u16::from_le_bytes([ico[2], ico[3]]);
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+    if reserved != 0 || res_type != 1 || count == 0 {
+        return None;
+    }
+    let dir_end = 6usize + (count as usize) * 16;
+    if ico.len() < dir_end {
+        return None;
+    }
+
+    let mut group = Vec::with_capacity(6 + (count as usize) * 14);
+    group.extend_from_slice(&ico[0..6]);
+
+    let mut images = Vec::with_capacity(count as usize);
+    for idx in 0..(count as usize) {
+        let entry = &ico[6 + idx * 16..6 + (idx + 1) * 16];
+        let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let image_off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        if image_off.checked_add(bytes_in_res).is_none_or(|end| end > ico.len()) {
+            return None;
+        }
+        let res_id = (idx + 1) as u16;
+        group.extend_from_slice(&entry[0..12]);
+        group.extend_from_slice(&res_id.to_le_bytes());
+        images.push((res_id, ico[image_off..image_off + bytes_in_res].to_vec()));
+    }
+    Some(ParsedIco { images, group })
 }
 
 fn try_windres(rc_path: &Path, out_dir: &Path) -> Option<PathBuf> {
@@ -233,109 +285,117 @@ fn push_dir_entry(buf: &mut Vec<u8>, id: u32, offset: u32, is_subdir: bool) {
     push_u32(buf, val);
 }
 
-fn build_coff_rsrc_object(version_bytes: &[u8], manifest_bytes: &[u8]) -> Vec<u8> {
-    // Resource tree layout (IDs sorted ascending: RT_VERSION=16, RT_MANIFEST=24):
-    //   0x00: Root dir (16 + 2*8 = 32 bytes)
-    //   0x20: Type 16 Name dir (16 + 8 = 24 bytes)
-    //   0x38: Type 24 Name dir (16 + 8 = 24 bytes)
-    //   0x50: Type 16 Lang dir (16 + 8 = 24 bytes)
-    //   0x68: Type 24 Lang dir (16 + 8 = 24 bytes)
-    //   0x80: DataEntry 16 (16 bytes) -> OffsetToData field at 0x80
-    //   0x90: DataEntry 24 (16 bytes) -> OffsetToData field at 0x90
-    //   0xA0: Version payload (padded to 4)
-    //   ...:  Manifest payload (padded to 4)
-    let type16_name_off = 0x20u32;
-    let type24_name_off = 0x38u32;
-    let type16_lang_off = 0x50u32;
-    let type24_lang_off = 0x68u32;
-    let data16_entry_off = 0x80u32;
-    let data24_entry_off = 0x90u32;
-    let payload16_off = 0xA0u32;
+type ResGroup<'a> = (u32, Vec<(u32, &'a [u8])>);
 
-    let mut rsrc = Vec::new();
-    push_resource_dir(&mut rsrc, 2);
-    push_dir_entry(&mut rsrc, 16, type16_name_off, true);
-    push_dir_entry(&mut rsrc, 24, type24_name_off, true);
+fn build_coff_rsrc_object(raw_items: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut items: Vec<(u32, u32, &[u8])> = raw_items
+        .iter()
+        .map(|(t, id, b)| (*t, *id, b.as_slice()))
+        .collect();
+    items.sort_by_key(|(t, id, _)| (*t, *id));
 
-    push_resource_dir(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 1, type16_lang_off, true);
+    let mut groups: Vec<ResGroup<'_>> = Vec::new();
+    for (t, id, data) in items {
+        if let Some(last) = groups.last_mut().filter(|(gt, _)| *gt == t) {
+            last.1.push((id, data));
+        } else {
+            groups.push((t, vec![(id, data)]));
+        }
+    }
 
-    push_resource_dir(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 1, type24_lang_off, true);
+    let total_items: usize = groups.iter().map(|(_, list)| list.len()).sum();
+    let root_size = 16 + groups.len() * 8;
+    let name_dirs_size: usize = groups.iter().map(|(_, list)| 16 + list.len() * 8).sum();
+    let lang_dirs_size = total_items * (16 + 8);
+    let data_entries_size = total_items * 16;
+    let payloads_start = root_size + name_dirs_size + lang_dirs_size + data_entries_size;
 
-    push_resource_dir(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 0x0409, data16_entry_off, false);
+    let mut rsrc = Vec::with_capacity(payloads_start + 65536);
 
-    push_resource_dir(&mut rsrc, 1);
-    push_dir_entry(&mut rsrc, 0x0409, data24_entry_off, false);
+    push_resource_dir(&mut rsrc, groups.len() as u16);
+    let mut cursor = root_size;
+    for (typ, list) in &groups {
+        push_dir_entry(&mut rsrc, *typ, cursor as u32, true);
+        cursor += 16 + list.len() * 8;
+    }
 
-    let mut payload16 = version_bytes.to_vec();
-    pad4(&mut payload16);
-    let payload24_off = payload16_off + (payload16.len() as u32);
+    let mut lang_cursor = root_size + name_dirs_size;
+    for (_, list) in &groups {
+        push_resource_dir(&mut rsrc, list.len() as u16);
+        for (id, _) in list {
+            push_dir_entry(&mut rsrc, *id, lang_cursor as u32, true);
+            lang_cursor += 24;
+        }
+    }
 
-    // DataEntry 16
-    push_u32(&mut rsrc, payload16_off);
-    push_u32(&mut rsrc, version_bytes.len() as u32);
-    push_u32(&mut rsrc, 0);
-    push_u32(&mut rsrc, 0);
+    let mut data_entry_cursor = root_size + name_dirs_size + lang_dirs_size;
+    for (_, list) in &groups {
+        for _ in list {
+            push_resource_dir(&mut rsrc, 1);
+            push_dir_entry(&mut rsrc, 0x0409, data_entry_cursor as u32, false);
+            data_entry_cursor += 16;
+        }
+    }
 
-    // DataEntry 24
-    push_u32(&mut rsrc, payload24_off);
-    push_u32(&mut rsrc, manifest_bytes.len() as u32);
-    push_u32(&mut rsrc, 0);
-    push_u32(&mut rsrc, 0);
+    let mut reloc_offsets = Vec::with_capacity(total_items);
+    let mut payload_off = payloads_start;
+    for (_, list) in &groups {
+        for (_, data) in list {
+            let entry_off = rsrc.len() as u32;
+            reloc_offsets.push(entry_off);
+            push_u32(&mut rsrc, payload_off as u32);
+            push_u32(&mut rsrc, data.len() as u32);
+            push_u32(&mut rsrc, 0);
+            push_u32(&mut rsrc, 0);
+            payload_off += (data.len() + 3) & !3;
+        }
+    }
 
-    debug_assert_eq!(rsrc.len(), payload16_off as usize);
-    rsrc.extend_from_slice(&payload16);
-    rsrc.extend_from_slice(manifest_bytes);
-    pad4(&mut rsrc);
+    for (_, list) in &groups {
+        for (_, data) in list {
+            rsrc.extend_from_slice(data);
+            pad4(&mut rsrc);
+        }
+    }
 
     let raw_data_ptr = 20u32 + 40u32;
     let reloc_ptr = raw_data_ptr + (rsrc.len() as u32);
-    let symtab_ptr = reloc_ptr + 2 * 10u32;
+    let symtab_ptr = reloc_ptr + (reloc_offsets.len() as u32) * 10;
 
-    let mut coff = Vec::new();
-    // COFF File Header (20 bytes)
-    push_u16(&mut coff, 0x8664); // IMAGE_FILE_MACHINE_AMD64
-    push_u16(&mut coff, 1); // NumberOfSections
-    push_u32(&mut coff, 0); // TimeDateStamp
+    let mut coff = Vec::with_capacity(symtab_ptr as usize + 32);
+    push_u16(&mut coff, 0x8664);
+    push_u16(&mut coff, 1);
+    push_u32(&mut coff, 0);
     push_u32(&mut coff, symtab_ptr);
-    push_u32(&mut coff, 1); // NumberOfSymbols
-    push_u16(&mut coff, 0); // SizeOfOptionalHeader
-    push_u16(&mut coff, 0); // Characteristics
+    push_u32(&mut coff, 1);
+    push_u16(&mut coff, 0);
+    push_u16(&mut coff, 0);
 
-    // Section Header ".rsrc" (40 bytes)
     coff.extend_from_slice(b".rsrc\0\0\0");
-    push_u32(&mut coff, 0); // VirtualSize
-    push_u32(&mut coff, 0); // VirtualAddress
-    push_u32(&mut coff, rsrc.len() as u32); // SizeOfRawData
-    push_u32(&mut coff, raw_data_ptr); // PointerToRawData
-    push_u32(&mut coff, reloc_ptr); // PointerToRelocations
-    push_u32(&mut coff, 0); // PointerToLinenumbers
-    push_u16(&mut coff, 2); // NumberOfRelocations
-    push_u16(&mut coff, 0); // NumberOfLinenumbers
-    push_u32(&mut coff, 0x4000_0040); // IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+    push_u32(&mut coff, 0);
+    push_u32(&mut coff, 0);
+    push_u32(&mut coff, rsrc.len() as u32);
+    push_u32(&mut coff, raw_data_ptr);
+    push_u32(&mut coff, reloc_ptr);
+    push_u32(&mut coff, 0);
+    push_u16(&mut coff, reloc_offsets.len() as u16);
+    push_u16(&mut coff, 0);
+    push_u32(&mut coff, 0x4000_0040);
 
     coff.extend_from_slice(&rsrc);
 
-    // COFF Relocations (10 bytes each): IMAGE_REL_AMD64_ADDR32NB (0x0003)
-    push_u32(&mut coff, data16_entry_off);
-    push_u32(&mut coff, 0); // SymbolTableIndex 0 (.rsrc)
-    push_u16(&mut coff, 0x0003);
+    for off in reloc_offsets {
+        push_u32(&mut coff, off);
+        push_u32(&mut coff, 0);
+        push_u16(&mut coff, 0x0003);
+    }
 
-    push_u32(&mut coff, data24_entry_off);
-    push_u32(&mut coff, 0);
-    push_u16(&mut coff, 0x0003);
-
-    // Symbol table (18 bytes): ".rsrc" static section symbol
     coff.extend_from_slice(b".rsrc\0\0\0");
-    push_u32(&mut coff, 0); // Value
-    push_u16(&mut coff, 1); // SectionNumber (1-based)
-    push_u16(&mut coff, 0); // Type
-    coff.push(3); // IMAGE_SYM_CLASS_STATIC
-    coff.push(0); // NumberOfAuxSymbols
-
-    // String table length (4 bytes, minimal empty string table)
+    push_u32(&mut coff, 0);
+    push_u16(&mut coff, 1);
+    push_u16(&mut coff, 0);
+    coff.push(3);
+    coff.push(0);
     push_u32(&mut coff, 4);
 
     coff

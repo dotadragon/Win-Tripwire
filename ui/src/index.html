@@ -608,7 +608,10 @@
           </section>
 
           <section id="sub-display" class="settings-section" data-section="display">
-            <h2 class="section-heading">Display &amp; Theme</h2>
+            <div class="card-head">
+              <h2 class="section-heading">Display &amp; Theme</h2>
+              <button type="button" class="btn-secondary btn-compact" id="replayTourBtn">Replay Welcome Tour</button>
+            </div>
             <div class="themes-grid">
               <button type="button" class="glass-card theme-card" data-theme-card="normal">
                 <span class="swatch swatch-blue" aria-hidden="true"></span>
@@ -696,6 +699,21 @@
     <div class="incident-modal-footer">
       <button type="button" class="btn-secondary btn-compact" id="modalTrustProcBtn">Trust App</button>
       <button type="button" class="btn-secondary btn-compact" id="modalInspectFullBtn">View Full Report</button>
+    </div>
+  </dialog>
+
+  <dialog id="welcomeTourModal" class="glass-card modal-dialog welcome-tour-modal" aria-labelledby="tourStepTitle">
+    <div class="tour-header">
+      <span class="tour-kicker mono" id="tourStepCounter">STEP 1 / 6</span>
+      <button type="button" class="btn-secondary btn-compact" id="tourSkipBtn">Skip Tour</button>
+    </div>
+    <div class="tour-dots" id="tourDots" role="tablist" aria-label="Welcome Tour Steps"></div>
+    <h2 id="tourStepTitle" class="tour-title">System Ready Check</h2>
+    <p id="tourStepBody" class="tour-body"></p>
+    <div id="tourStepInteractive" class="tour-interactive"></div>
+    <div class="tour-footer">
+      <button type="button" class="btn-secondary" id="tourBackBtn">Back</button>
+      <button type="button" class="btn-primary" id="tourNextBtn">Next</button>
     </div>
   </dialog>
 </body>

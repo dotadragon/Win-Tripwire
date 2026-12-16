@@ -1,0 +1,66 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    name: Build Windows x64 Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and NSIS artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            agent\target
+            app\src-tauri\target
+          key: win-x64-${{ hashFiles('agent/Cargo.toml', 'app/src-tauri/Cargo.toml', 'package.json') }}
+          restore-keys: |
+            win-x64-
+
+      - name: Install frontend & Tauri CLI dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint and test Rust agent + CLI
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path agent/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build UI, Agent, WTW CLI, and NSIS Installer
+        shell: pwsh
+        run: |
+          npm run build:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Attach artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Win-Tripwire-Setup.exe
+            dist/Win-Tripwire.exe
+            dist/SHA256SUMS.txt

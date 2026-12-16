@@ -1,84 +1,110 @@
-﻿# Win-Tripwire
+# Win-Tripwire
 
-Win-Tripwire is an open-source, lightweight Windows deception and active-response tool powered by a **user-mode Rust Windows Service + Native NTFS Oplock (`FSCTL_REQUEST_OPLOCK`) & Event 4663 / Event 4719 SACL** monitoring architecture, paired with a compact Tauri v2 / WebView2 Command Deck UI.
+Win-Tripwire is an open-source, lightweight Windows deception and containment tool powered by a **user-mode Rust Windows Service (`tripwire-agent.exe`) + Native NTFS Oplock (`FSCTL_REQUEST_OPLOCK`) & Event 4663 / Event 4719 SACL** sensors, paired with a native **Tauri v2 / WebView2** desktop Command Deck (`Win-Tripwire.exe`) and standalone Rust terminal CLI (`wtw.exe`).
 
-Instead of competing as a full kernel EDR or virus scanner, Win-Tripwire plants **non-destructive canary decoys** in common target directories (browser profiles, crypto wallets, developer `.env` / `.ssh` / cloud credentials, and chat/game session paths) and watches them with dual user-mode sensors so unauthorized reads trigger fast process attribution and optional containment.
+Instead of competing as a full kernel EDR or signature scanner, Win-Tripwire plants **non-destructive canary decoys** in common infostealer target locations (browser profiles, Discord LevelDB, crypto wallets, SSH keys, cloud credentials, and developer `.env` files). When an unverified process opens a bait file, a kernel NTFS Oplock break triggers instant PID attribution and optional containment before bytes are exfiltrated.
 
 ---
 
-## Architecture
+## Quick Start (One-Click Windows Installer)
 
-1. **Elevated Windows Service (`tripwire-agent.exe` -> `WinTripwire`)**
-   - **Primary Sensor (< 20 ms):** Native NTFS **Oplock (`FSCTL_REQUEST_OPLOCK`)** completion port (`CreateIoCompletionPort` / `GetQueuedCompletionStatus`) combined with `NtQueryInformationFile(FileProcessIdsUsingFileInformation)` for immediate reader PID attribution.
-   - **Backup & Tamper Sensor:** Live Windows Security Log **`EvtSubscribe`** for **Event 4663** (NTFS read audit SACLs) and **Event 4719** (System audit policy modification tamper detection with automatic policy re-arm).
-   - **Auto-Heal Watchdog (30s):** Re-arms dropped Oplock handles and resubscribes `EvtSubscribe` automatically if interrupted.
-   - **PID + CreateTime Attribution:** Verifies `QueryFullProcessImageNameW`, process `CreateTime` (`GetProcessTimes`), `NtQueryInformationProcess(ProcessBasicInformation)` parent PID, SHA-256 binary digest (`BCrypt`), PE command-line & IOC extraction, and Authenticode signature verification (`WinVerifyTrust`).
-   - **Containment Actions:** Suspends/resumes/terminates verified process trees (`NtSuspendProcess` / `NtResumeProcess` / `TerminateProcess`) with `PID + CreateTime` verification and protected-OS-process guards, plus optional per-executable outbound blocking via **Windows Filtering Platform (WFP)**.
-   - **4-Tier Alert Cascade:**
-     1. Direct Named Pipe push (`\\.\pipe\win-tripwire-alerts`) with 500 ms ACK to running `Win-Tripwire.exe`.
-     2. Session 0 -> Session 1 auto-spawn (`WTSGetActiveConsoleSessionId` -> `WTSQueryUserToken` -> `CreateProcessAsUserW`) when the tray/UI app is closed.
-     3. Interactive Session 1 fallback dialog (`WTSSendMessageW`).
-     4. Durable unacknowledged incident queue (`pending_incidents.json`).
+End users **do not need Node.js, Rust, or developer tools**:
 
-2. **Desktop Command Deck (`Win-Tripwire.exe`)**
-   - Tauri v2 + WebView2 UI with Three.js orbital sensor view, incident timeline, one-click containment modal (**Kill Process**, **Keep Frozen**, **Cut / Release Network**, **Allow Once / Trust**), and tray idle memory trimming (`< 12 MB` private working set when minimized/idle).
-   - Strict CSP (`script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'`) and DOM-safe `textContent` rendering for all untrusted process telemetry.
+1. Download **`Win-Tripwire-Setup.exe`** (and verify against `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/dotadragon/Win-Tripwire/releases).
+2. Run **`Win-Tripwire-Setup.exe`** and accept the Windows Administrator prompt:
+   - Automatically downloads Microsoft Edge WebView2 Runtime if missing.
+   - Installs `Win-Tripwire.exe`, `bin\tripwire-agent.exe`, and `bin\wtw.exe` into `C:\Program Files\Win-Tripwire\`.
+   - Arms non-destructive decoys for the active interactive user, enables NTFS File System read auditing, starts the hardened `WinTripwire` service, registers `bin\` in `PATH`, and creates Start Menu shortcuts (`Win-Tripwire` & `WTW`).
+   - Launches **Win-Tripwire** into the interactive 6-step **Welcome Tour** and lets you run a live `<100 ms` safe probe immediately.
 
-3. **CLI & Lifecycle Manager (`bin/cli.js`)**
-   - Handles initialization (`init`), live health status (`status`), WFP failsafe cleanup (`release`), and clean decoy/service removal (`uninstall`).
+To cleanly remove everything later, run **Uninstall Win-Tripwire** from Windows Installed Apps (runs `wtw.exe uninstall --silent` automatically).
+
+---
+
+## `wtw` Terminal CLI (Zero Node.js Dependency)
+
+The standalone Rust CLI (`wtw.exe`) works in PowerShell, Windows Terminal, and Command Prompt:
+
+```powershell
+# Everyday checks
+wtw status              # Service PID, SACLs/Oplocks, mode, caught count, RAM
+wtw test                # Live <100 ms isolated Oplock + Event 4663 safe probe
+wtw alerts --limit 10   # Recent caught processes & latencies
+wtw doctor --fix        # Verify & repair service, auditing, SACLs, Oplocks & PATH
+wtw ui                  # Launch Win-Tripwire Command Deck GUI
+
+# Incident response
+wtw kill <id|latest>    # Terminate offending process tree
+wtw resume <id|latest>  # Resume frozen process tree & lift WFP block
+wtw release [id]        # Release active WFP outbound isolation filters
+wtw trust <id|latest>   # Trust binary by SHA-256 + Authenticode signer
+wtw report <id|latest>  # Print forensic timeline & IOC summary
+
+# Lifecycle & traps
+wtw mode [alert|balanced|strict]
+wtw clipboard [on|off]
+wtw miner [on|off]
+wtw baits [--rearm]
+wtw install             # Arm decoys, SACLs & WinTripwire Windows Service
+wtw uninstall           # Stop/delete service, release WFP, clean decoys & shortcuts
+```
+
+---
+
+## Architecture & Stealth Service Design
+
+1. **Stealth Desktop GUI (`Win-Tripwire.exe`):**
+   - Closing the window exits `Win-Tripwire.exe` cleanly (zero persistent tray icon or background WebView2 RAM overhead).
+   - Protection continues 24/7 inside the `WinTripwire` Windows Service (~3–5 MB RAM).
+   - On detection, the agent fires a **Windows 11 Toast Notification** and uses Session 0 -> Session 1 `CreateProcessAsUserW` to bring `Win-Tripwire.exe --incident <id>` to the foreground with the 1-click containment modal (**Kill Process Tree**, **Keep Frozen**, **Cut / Release Network**, **Allow Once**, **Trust App**, **View Full Report**).
+
+2. **Sensors & Containment (`tripwire-agent.exe`):**
+   - **Primary Sensor (< 20 ms):** `FSCTL_REQUEST_OPLOCK` (`CreateIoCompletionPort` / `GetQueuedCompletionStatus`) with pre-ACK PID resolution (`NtQueryInformationFile`) and process-tree suspension (`NtSuspendProcess`).
+   - **Backup & Tamper Sensor:** Live Windows Security Log `EvtSubscribe` for Event 4663 (NTFS read SACLs) and Event 4719 (audit policy tamper auto-rearm), plus a 30s auto-heal watchdog.
+   - **Additional Detectors:** Clipboard crypto-hijack watcher (`BTC`/`ETH`/`SOL`/`TRX`/`XMR`), loopback Stratum Miner Trap, 256-slot Flight Recorder, and optional **Windows Filtering Platform (WFP)** per-executable outbound blocks (`Strict` mode applies process-tree freeze + automatic WFP outbound block).
 
 ---
 
 ## Non-Destructive Decoy Paths
 
 Win-Tripwire **never overwrites, truncates, re-permissions, or attaches SACLs to pre-existing user files**.
-- During `init`, if a target path (such as an existing Chrome profile, Discord database, Exodus wallet, `.ssh` key, or `.env.backup`) already exists on disk and is not already tracked as a Win-Tripwire canary (`created: true` in `C:\ProgramData\win-tripwire\manifest.json`), Win-Tripwire relocates its decoy to a non-colliding sibling canary name (`<stem>.tripwire-canary<ext>`) in the same folder.
-- Existing personal files remain untouched and untracked; `uninstall` removes only decoys and empty directories created by Win-Tripwire.
+- Exact-filename decoys (e.g., browser `Login Data` / `Cookies`, Discord `*.ldb`, Exodus `seed.seco`, Electrum `default_wallet`) are placed in non-colliding sibling/profile directories (`Profile 0` or next free profile / numbered `.ldb`).
+- Uninstalling removes only decoys and empty folders recorded with `created: true` in `C:\ProgramData\win-tripwire\manifest.json`.
 
 ---
 
 ## Security & Trust Model
 
-- **Hardened Named Pipe & Bearer Auth:** Write IPC operations over `\\.\pipe\win-tripwire-ipc` require Administrator (`LocalSystem` / `BUILTIN\Administrators`) SID or a per-session random bearer token (`ipc.token` / `user-ipc.token`).
-- **Cryptographic Trust Pinning:** Trusting an application records its normalized path, **SHA-256 hash**, and **`WinVerifyTrust` signer status**. Modifying a trusted binary on disk invalidates trust automatically. Scripting hosts and Windows LOLBins (`powershell.exe`, `pwsh.exe`, `cmd.exe`, `wscript.exe`, `cscript.exe`, `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `certutil.exe`, `bitsadmin.exe`, `python.exe`, `pythonw.exe`, `node.exe`) cannot be blindly trusted.
-- **Hardened Service DACL:** `WinTripwire` grants `Full Control` only to `LocalSystem` and `BUILTIN\Administrators` and `Read-Only` status query access to `Authenticated Users`.
+- **Hardened Named Pipe & Bearer Auth:** Write IPC commands on `\\.\pipe\win-tripwire-ipc` require Administrator (`LocalSystem` / `BUILTIN\Administrators`) SID or a per-session bearer token.
+- **Cryptographic Trust Pinning:** `Trust App` pins normalized path, **SHA-256 hash**, and **`WinVerifyTrust` signer**. Scripting hosts and LOLBins (`powershell.exe`, `pwsh.exe`, `cmd.exe`, `wscript.exe`, `cscript.exe`, `mshta.exe`, `rundll32.exe`, `regsvr32.exe`, `certutil.exe`, `bitsadmin.exe`, `python.exe`, `pythonw.exe`, `node.exe`) are rejected from blind allowlisting.
+- **Hardened Service DACL:** `WinTripwire` grants `Full Control` only to `LocalSystem` and `BUILTIN\Administrators`, and `Read-Only` status access to `Authenticated Users`.
 
 ---
 
 ## Threat Model & Limitations (What It Cannot Catch)
 
-Win-Tripwire runs entirely in **user mode** (`LocalSystem` service + Windows Event Log + NTFS Oplock handles). It is an early-warning deception layer and **cannot catch**:
-- **Raw volume / MFT / disk-sector reads:** Tools or malware opening `\\.\PhysicalDrive*` or parsing raw NTFS/Volume Shadow Copy snapshots bypass user-mode file-handle open semantics, Oplock breaks, and Event 4663 SACLs.
-- **Kernel-mode drivers / direct syscalls (BYOVD):** A kernel driver or privileged rootkit can suppress ETW/EventLog delivery, detach Oplocks, or terminate user-mode services directly.
-- **Process injection into already-allowlisted system binaries:** Code injected into trusted OS processes (e.g., an already running AV/indexer process) may evade path/hash allowlists unless caught by behavioral heuristics.
-- **`SYSTEM`-level attackers:** An attacker who already holds `NT AUTHORITY\SYSTEM` privileges can stop services, strip SACLs, or alter security policies before accessing real credentials.
+Win-Tripwire operates in **user mode** (`LocalSystem` service + NTFS Oplocks + Windows Event Log). As an early-warning deception layer, it **cannot catch**:
+- **Raw volume / MFT / disk-sector reads:** Parsing `\\.\PhysicalDrive*` or Volume Shadow Copies bypasses Win32 file handles, Oplocks, and Event 4663 SACLs.
+- **Kernel-mode drivers / rootkits (BYOVD):** Privileged kernel code can suppress ETW/EventLog delivery, close Oplock handles, or terminate user-mode services.
+- **Injection into allowlisted binaries:** Payloads injected inside trusted signed applications can inherit their identity unless caught by behavioral heuristics.
+- **`SYSTEM`-level compromise:** An attacker who already owns `NT AUTHORITY\SYSTEM` can disable services or modify audit policy before touching credentials.
 
 ---
 
-## Quick Start (Administrator PowerShell)
+## Developer Build (Windows)
 
 ```powershell
-# Install dependencies and build UI + Rust binaries
+# Prerequisites: Rust (x86_64-pc-windows-gnu or x86_64-pc-windows-msvc) + Node.js >= 18
 npm install
-npm run build:ui
-cargo build --release --manifest-path agent/Cargo.toml
-npm run build:app
-
-# Initialize decoys, audit policies, and the WinTripwire service
-node .\bin\cli.js init
-
-# Check live telemetry status
-node .\bin\cli.js status
-
-# Release all WFP network isolation rules if needed
-node .\bin\cli.js release
-
-# Remove decoys and stop/remove service cleanly
-node .\bin\cli.js uninstall
+cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path agent/Cargo.toml
+npm run build:release    # Produces dist/Win-Tripwire-Setup.exe + dist/Win-Tripwire.exe + dist/SHA256SUMS.txt
 ```
+
+Dev CLI helper (`bin/cli.js`): `node .\bin\cli.js init`, `node .\bin\cli.js status`, `node .\bin\cli.js release`, `node .\bin\cli.js uninstall`.
 
 ---
 
 ## License
 
-Licensed under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for vulnerability disclosure details and architectural boundaries.
+Licensed under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for vulnerability reporting and architectural boundaries.

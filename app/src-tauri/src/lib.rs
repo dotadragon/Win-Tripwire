@@ -23,6 +23,7 @@ static RAM_CACHE: OnceLock<Mutex<(u32, Instant, u64)>> = OnceLock::new();
 static ALERT_WAV_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 static PLAY_SOUND_FN: OnceLock<Option<PlaySoundWFn>> = OnceLock::new();
 static ALERT_SOUND_MUTED: OnceLock<AtomicBool> = OnceLock::new();
+static FIRST_RUN_FLAG: AtomicBool = AtomicBool::new(false);
 
 type PlaySoundWFn = unsafe extern "system" fn(*const u8, isize, u32) -> i32;
 
@@ -1188,7 +1189,12 @@ fn tripwire_preview_synthetic(category: String) -> Result<Value, String> {
 
 #[tauri::command]
 fn tripwire_self_check() -> Result<Value, String> {
-    Ok(compute_health_check())
+    let mut val = compute_health_check();
+    let first_run = FIRST_RUN_FLAG.swap(false, Ordering::AcqRel);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("first_run".to_string(), json!(first_run));
+    }
+    Ok(val)
 }
 
 #[tauri::command]
@@ -1271,24 +1277,28 @@ fn tripwire_open_virustotal(sha256: String) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_cli_incident_arg() -> Option<String> {
+fn parse_cli_args() -> (Option<String>, bool) {
+    let mut incident_id = None;
+    let mut first_run = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        if arg == "--incident" {
+        if arg == "--first-run" {
+            first_run = true;
+        } else if arg == "--incident" {
             if let Some(id) = args.next() {
                 let trimmed = id.trim().to_string();
                 if !trimmed.is_empty() {
-                    return Some(trimmed);
+                    incident_id = Some(trimmed);
                 }
             }
         } else if let Some(rest) = arg.strip_prefix("--incident=") {
             let trimmed = rest.trim().to_string();
             if !trimmed.is_empty() {
-                return Some(trimmed);
+                incident_id = Some(trimmed);
             }
         }
     }
-    None
+    (incident_id, first_run)
 }
 
 fn dispatch_foreground_alert(handle: &tauri::AppHandle, alert_val: Value) {
@@ -1352,7 +1362,8 @@ fn to_wide_z(s: &str) -> Vec<u16> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let cli_incident_id = parse_cli_incident_arg();
+    let (cli_incident_id, first_run) = parse_cli_args();
+    FIRST_RUN_FLAG.store(first_run, Ordering::Release);
     let mutex_name = to_wide_z("Local\\WinTripwireDesktopSingleInstance");
     let instance_mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     let already_running = instance_mutex != 0 && unsafe { GetLastError() } == 183;

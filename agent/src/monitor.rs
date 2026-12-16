@@ -51,10 +51,6 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::RemoteDesktop::{
-    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
-    WTS_CURRENT_SERVER_HANDLE,
-};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW,
@@ -556,9 +552,13 @@ fn try_query_pipe_status() -> Option<LiveStatus> {
 pub fn install_and_start_service(data_dir: &Path) -> Result<(), String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed resolving current executable path: {e}"))?;
+    install_and_start_service_for(&exe_path, data_dir)
+}
+
+pub fn install_and_start_service_for(service_exe: &Path, data_dir: &Path) -> Result<(), String> {
     let bin_cmd = format!(
         "\"{}\" service --data-dir \"{}\"",
-        exe_path.display(),
+        service_exe.display(),
         data_dir.display()
     );
     let bin_wide = to_wide_nul_str(&bin_cmd);
@@ -4527,25 +4527,6 @@ fn shared_config_clone(shared: &RwLock<AgentConfig>) -> Arc<RwLock<AgentConfig>>
     Arc::new(RwLock::new(snap))
 }
 
-fn is_usable_interactive_user(candidate: &str) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    !upper.ends_with('$')
-        && upper != "SYSTEM"
-        && upper != "LOCAL SERVICE"
-        && upper != "NETWORK SERVICE"
-        && upper != "DWM-1"
-        && upper != "UMFD-0"
-        && upper != "UMFD-1"
-        && upper != "PUBLIC"
-        && upper != "DEFAULT"
-        && upper != "DEFAULT USER"
-        && upper != "ALL USERS"
-}
-
 fn username_from_users_path(path: &Path) -> Option<String> {
     let mut comps = path.components();
     while let Some(c) = comps.next() {
@@ -4553,7 +4534,7 @@ fn username_from_users_path(path: &Path) -> Option<String> {
             if seg.to_string_lossy().eq_ignore_ascii_case("Users") {
                 if let Some(std::path::Component::Normal(user_seg)) = comps.next() {
                     let user = user_seg.to_string_lossy().trim().to_string();
-                    if is_usable_interactive_user(&user) {
+                    if decoys::is_usable_interactive_user(&user) {
                         return Some(user);
                     }
                 }
@@ -4561,38 +4542,6 @@ fn username_from_users_path(path: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn query_active_console_username() -> Option<String> {
-    // SAFETY: WTSGetActiveConsoleSessionId returns 0xFFFFFFFF if no physical console session is attached.
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == u32::MAX {
-        return None;
-    }
-    let mut buf = PWSTR::null();
-    let mut bytes = 0u32;
-    // SAFETY: WTS_CURRENT_SERVER_HANDLE queries local Terminal Services; buf is freed with WTSFreeMemory.
-    let ok = unsafe {
-        WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE,
-            session_id,
-            WTSUserName,
-            &mut buf,
-            &mut bytes,
-        )
-    };
-    if ok.is_err() || buf.is_null() {
-        return None;
-    }
-    let user = unsafe {
-        let len = (bytes as usize) / std::mem::size_of::<u16>();
-        let slice = std::slice::from_raw_parts(buf.0, len);
-        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        let name = String::from_utf16_lossy(&slice[..nul]);
-        WTSFreeMemory(buf.0 as *mut _);
-        name
-    };
-    is_usable_interactive_user(&user).then(|| user.trim().to_string())
 }
 
 fn resolve_interactive_identity_with(
@@ -4604,12 +4553,12 @@ fn resolve_interactive_identity_with(
 ) -> (String, String) {
     let user = console_user
         .map(str::trim)
-        .filter(|u| is_usable_interactive_user(u))
+        .filter(|u| decoys::is_usable_interactive_user(u))
         .map(str::to_string)
         .or_else(|| {
             env_user
                 .map(str::trim)
-                .filter(|u| is_usable_interactive_user(u))
+                .filter(|u| decoys::is_usable_interactive_user(u))
                 .map(str::to_string)
         })
         .or_else(|| username_from_users_path(data_dir))
@@ -4627,7 +4576,7 @@ fn resolve_interactive_identity_with(
             user_profile
                 .and_then(|p| Path::new(p).file_name())
                 .map(|s| s.to_string_lossy().trim().to_string())
-                .filter(|u| is_usable_interactive_user(u))
+                .filter(|u| decoys::is_usable_interactive_user(u))
         })
         .unwrap_or_else(|| "OPERATOR".to_string());
 
@@ -4641,7 +4590,7 @@ fn resolve_interactive_identity_with(
 }
 
 fn resolve_interactive_identity(data_dir: &Path) -> (String, String) {
-    let console = query_active_console_username();
+    let console = decoys::query_active_console_username();
     let env_user = std::env::var("USERNAME").ok();
     let profile = std::env::var("USERPROFILE").ok();
     let host = std::env::var("COMPUTERNAME").ok();

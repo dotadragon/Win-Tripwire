@@ -4,9 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use tripwire_core::{audit, decoys, monitor, response};
+use windows::core::w;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleMode, SetConsoleOutputCP, CONSOLE_MODE,
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -139,12 +144,12 @@ fn print_cmd_help(c: Ansi, cmd: &str) -> bool {
         "release" => "wtw release [id] — Release WFP outbound isolation filters for <id> or all Win-Tripwire filters.",
         "report" => "wtw report <id> [--json] — Print detailed process forensics, timeline, and hashes for <id>.",
         "reports" => "wtw reports — List caught alerts and exported incident report files.",
-        "install" => "wtw install — Run elevated agent init (plant exact-filename decoys, SACLs, AuditPol, service).",
+        "install" => "wtw install [--silent] — Install service, arm decoys/SACLs/Oplocks, register PATH & Start Menu shortcuts.",
         "baits" => "wtw baits [--rearm] [--json] — List armed decoys; --rearm replants any missing bait.",
         "mode" => "wtw mode [alert|balanced|strict] — Show or set protection tier over IPC.",
         "clipboard" => "wtw clipboard [on|off] — Show or toggle crypto clipboard hijack monitor.",
         "miner" => "wtw miner [on|off] — Show or toggle Stratum loopback miner trap.",
-        "uninstall" => "wtw uninstall — Release WFP filters, stop & remove service, remove planted decoys.",
+        "uninstall" => "wtw uninstall [--silent] — Release WFP filters, remove service, decoys, PATH & Start Menu shortcuts.",
         _ => return false,
     };
     println!("{}", c.white(msg));
@@ -450,37 +455,95 @@ fn cmd_test(c: Ansi, as_json: bool) -> Result<i32, String> {
     Ok(if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { 0 } else { 2 })
 }
 
-fn check_bin_in_user_path(bin_dir: &Path) -> bool {
-    let target = bin_dir.to_string_lossy().trim_end_matches('\\').to_ascii_lowercase();
+fn query_reg_path_contains(reg_key: &str, target_lower: &str) -> bool {
     let out = Command::new("reg.exe")
-        .args(["query", r"HKCU\Environment", "/v", "Path"])
+        .args(["query", reg_key, "/v", "Path"])
         .output();
     if let Ok(o) = out {
         let text = String::from_utf8_lossy(&o.stdout);
         return text
             .split(';')
-            .any(|seg| seg.trim().trim_end_matches('\\').to_ascii_lowercase() == target);
+            .any(|seg| seg.trim().trim_end_matches('\\').to_ascii_lowercase() == target_lower);
     }
     false
 }
 
-fn add_bin_to_user_path(bin_dir: &Path) -> Result<bool, String> {
-    if check_bin_in_user_path(bin_dir) {
+fn check_bin_in_user_path(bin_dir: &Path) -> bool {
+    let target = bin_dir
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    query_reg_path_contains(r"HKCU\Environment", &target)
+        || query_reg_path_contains(
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            &target,
+        )
+}
+
+fn broadcast_env_change() {
+    let wide = w!("Environment");
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(wide.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            1500,
+            None,
+        );
+    }
+}
+
+fn update_registry_path(bin_dir: &Path, add: bool, machine_scope: bool) -> Result<bool, String> {
+    let target = bin_dir.to_string_lossy().trim_end_matches('\\').to_string();
+    let target_lower = target.to_ascii_lowercase();
+    let reg_key = if machine_scope {
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+    } else {
+        r"HKCU\Environment"
+    };
+    let already = query_reg_path_contains(reg_key, &target_lower);
+    if add && already {
         return Ok(false);
     }
-    let dir_str = bin_dir.to_string_lossy().into_owned();
-    let ps_script = "$d=$env:WTW_BIN_DIR; $cur=[Environment]::GetEnvironmentVariable('Path','User'); \
-        $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -and ($_.TrimEnd('\\') -ine $d.TrimEnd('\\'))}}; \
-        $next=(@($parts)+@($d)) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,'User')";
+    if !add && !already {
+        return Ok(false);
+    }
+    let scope = if machine_scope { "Machine" } else { "User" };
+    let ps_script = if add {
+        "$d=$env:WTW_BIN_DIR; $s=$env:WTW_SCOPE; $cur=[Environment]::GetEnvironmentVariable('Path',$s); \
+         $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -and ($_.TrimEnd('\\') -ine $d.TrimEnd('\\'))}}; \
+         $next=(@($parts)+@($d)) -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,$s)"
+    } else {
+        "$d=$env:WTW_BIN_DIR; $s=$env:WTW_SCOPE; $cur=[Environment]::GetEnvironmentVariable('Path',$s); \
+         $parts=@(); if($cur){$parts=$cur -split ';' | Where-Object {$_ -and ($_.TrimEnd('\\') -ine $d.TrimEnd('\\'))}}; \
+         $next=$parts -join ';'; [Environment]::SetEnvironmentVariable('Path',$next,$s)"
+    };
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .env("WTW_BIN_DIR", &dir_str)
+        .env("WTW_BIN_DIR", &target)
+        .env("WTW_SCOPE", scope)
         .output()
-        .map_err(|e| format!("Failed updating User PATH: {e}"))?;
+        .map_err(|e| format!("Failed updating {scope} PATH: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    broadcast_env_change();
     Ok(true)
+}
+
+fn add_bin_to_user_path(bin_dir: &Path) -> Result<bool, String> {
+    let machine_ok = update_registry_path(bin_dir, true, true).unwrap_or(false);
+    let user_ok = if env::var("USERNAME")
+        .map(|u| decoys::is_usable_interactive_user(&u))
+        .unwrap_or(false)
+    {
+        update_registry_path(bin_dir, true, false).unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(machine_ok || user_ok)
 }
 
 fn cmd_doctor(c: Ansi, data_dir: &Path, fix: bool) -> Result<i32, String> {
@@ -763,53 +826,115 @@ fn parse_on_off(val: &str) -> Result<bool, String> {
     }
 }
 
-fn create_start_menu_shortcuts() {
-    let ui_exe = locate_sibling_exe("Win-Tripwire.exe")
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let wtw_exe = env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
+fn create_start_menu_shortcuts(user_appdata: &Path) {
+    let Some(ui_exe) = locate_sibling_exe("Win-Tripwire.exe") else {
+        return;
+    };
+    let ui_str = ui_exe.display().to_string();
+    let user_progs = user_appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    let _ = fs::create_dir_all(&user_progs);
     let ps = "$ws = New-Object -ComObject WScript.Shell; \
-        $progs = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; \
-        $ui = $env:WTW_UI_EXE; \
-        if ($ui -and (Test-Path $ui)) { $s = $ws.CreateShortcut((Join-Path $progs 'Win-Tripwire.lnk')); $s.TargetPath = $ui; $s.WorkingDirectory = (Split-Path $ui); $s.IconLocation = \"$ui,0\"; $s.Save() }; \
-        $cli = $env:WTW_CLI_EXE; \
-        if ($cli -and (Test-Path $cli)) { $s2 = $ws.CreateShortcut((Join-Path $progs 'WTW.lnk')); $s2.TargetPath = $cli; $s2.WorkingDirectory = (Split-Path $cli); $s2.Save() }";
+        $ui = $env:WTW_UI_EXE; $dir = $env:WTW_PROGS_DIR; \
+        foreach ($name in @('Win-Tripwire.lnk', 'WTW.lnk')) { \
+          $s = $ws.CreateShortcut((Join-Path $dir $name)); \
+          $s.TargetPath = $ui; $s.WorkingDirectory = (Split-Path $ui); $s.IconLocation = \"$ui,0\"; $s.Save() \
+        }";
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .env("WTW_UI_EXE", ui_exe)
-        .env("WTW_CLI_EXE", wtw_exe)
+        .env("WTW_UI_EXE", &ui_str)
+        .env("WTW_PROGS_DIR", user_progs)
         .output();
 }
 
-fn cmd_agent_lifecycle(subcmd: &str) -> Result<i32, String> {
+fn remove_start_menu_shortcuts() {
+    let mut roots = Vec::new();
+    if let Ok(paths) = decoys::UserPaths::from_env() {
+        roots.push(paths.appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+    }
+    if let Ok(appdata) = env::var("APPDATA") {
+        roots.push(PathBuf::from(appdata).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+    }
+    if let Ok(pdata) = env::var("ProgramData") {
+        roots.push(PathBuf::from(pdata).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
+    }
+    for root in roots {
+        for name in ["Win-Tripwire.lnk", "WTW.lnk"] {
+            let _ = fs::remove_file(root.join(name));
+        }
+    }
+}
+
+fn cmd_install(c: Ansi, data_dir: &Path, args: &[String]) -> Result<i32, String> {
+    let silent = args.iter().any(|a| a == "--silent");
     let agent = locate_sibling_exe("tripwire-agent.exe")
         .ok_or_else(|| "tripwire-agent.exe not found next to wtw.exe.".to_string())?;
-    let mut cmd = Command::new(&agent);
-    if subcmd == "install" {
-        cmd.arg("init");
-        if let Ok(p) = env::var("USERPROFILE") {
-            cmd.args(["--user-profile", &p]);
+    let paths = decoys::UserPaths::from_args_or_env(args)?;
+    decoys::ensure_protected_data_dir(data_dir)?;
+    let _ = response::backup_state_files(data_dir);
+
+    let report = decoys::init_decoys_in_dir(&paths, data_dir)?;
+    audit::enable_file_system_audit_policy()?;
+    let mut sacl_count = 0usize;
+    if let Some(manifest) = decoys::load_manifest_from_dir(data_dir)? {
+        for entry in &manifest.entries {
+            audit::attach_read_sacl(Path::new(&entry.path))?;
+            sacl_count += 1;
         }
-        if let Ok(p) = env::var("APPDATA") {
-            cmd.args(["--appdata", &p]);
-        }
-        if let Ok(p) = env::var("LOCALAPPDATA") {
-            cmd.args(["--local-appdata", &p]);
-        }
-    } else {
-        cmd.arg("uninstall");
     }
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Failed invoking {}: {e}", agent.display()))?;
-    let code = status.code().unwrap_or(1);
-    if subcmd == "install" && code == 0 {
-        create_start_menu_shortcuts();
+
+    monitor::install_and_start_service_for(&agent, data_dir)?;
+    if let Some(bin_dir) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let _ = add_bin_to_user_path(&bin_dir);
     }
-    Ok(code)
+    create_start_menu_shortcuts(&paths.appdata);
+
+    if !silent {
+        println!(
+            "{} Installed WinTripwire service ({}), armed {sacl_count} SACLs ({} new, {} existing), registered PATH & shortcuts.",
+            c.cyan("[OK]"),
+            agent.display(),
+            report.planted,
+            report.skipped_existing
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_uninstall(c: Ansi, data_dir: &Path, args: &[String]) -> Result<i32, String> {
+    let silent = args.iter().any(|a| a == "--silent");
+    let _ = response::release_all_wfp_filters();
+    monitor::stop_and_delete_service()?;
+
+    let sys_root = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let schtasks = sys_root.join("System32").join("schtasks.exe");
+    if schtasks.is_file() {
+        let _ = Command::new(schtasks)
+            .args(["/Delete", "/TN", "Win-Tripwire Tray", "/F"])
+            .output();
+    }
+
+    let report = decoys::uninstall_decoys_in_dir(data_dir)?;
+    if let Some(bin_dir) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        let _ = update_registry_path(&bin_dir, false, true);
+        let _ = update_registry_path(&bin_dir, false, false);
+    }
+    remove_start_menu_shortcuts();
+
+    if !silent {
+        println!(
+            "{} Uninstalled WinTripwire service, removed {} decoy file(s) & {} folder(s), cleaned PATH & shortcuts.",
+            c.cyan("[OK]"),
+            report.removed_files,
+            report.removed_dirs
+        );
+    }
+    Ok(0)
 }
 
 fn main() {
@@ -864,8 +989,8 @@ fn main() {
             None => Err("Usage: wtw report <alert_id|prefix|index|latest>".to_string()),
         },
         "reports" => cmd_reports(c, &data_dir).map(|()| 0),
-        "install" => cmd_agent_lifecycle("install"),
-        "uninstall" => cmd_agent_lifecycle("uninstall"),
+        "install" => cmd_install(c, &data_dir, rest),
+        "uninstall" => cmd_uninstall(c, &data_dir, rest),
         "baits" => cmd_baits(c, &data_dir, rest).map(|()| 0),
         "mode" | "clipboard" | "miner" => {
             cmd_set_toggle_or_mode(c, &data_dir, cmd, rest.first().map(String::as_str)).map(|()| 0)
