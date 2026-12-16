@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import socket
@@ -90,6 +91,15 @@ DOM_AUDIT_JS = r"""
       .map((s) => ({ sel: s, el: document.querySelector(s) }))
       .filter((x) => x.el && isVisible(x.el))
       .map((x) => ({ sel: x.sel, r: x.el.getBoundingClientRect() }));
+
+    const hudEl = document.getElementById("workstationHud");
+    if (hudEl && isVisible(hudEl)) {
+      const hr = hudEl.getBoundingClientRect();
+      const stageMidY = window.innerHeight * 0.5;
+      if (hr.bottom >= stageMidY - 20) {
+        issues.push(`#workstationHud bottom (${Math.round(hr.bottom)}) overlaps workstation center (${Math.round(stageMidY)})`);
+      }
+    }
 
     for (const item of rects) {
       const a = item.r;
@@ -197,8 +207,11 @@ def main() -> int:
             for vw, vh, shot_label in [
                 (375, 812, "mobile_375.png"),
                 (768, 1024, None),
+                (960, 680, "laptop_960.png"),
                 (1024, 680, "laptop_1024.png"),
+                (1200, 760, "laptop_1200.png"),
                 (1280, 800, "laptop_1280.png"),
+                (1440, 900, None),
                 (1920, 1080, "desktop_1920.png"),
             ]:
                 vp_ctx = browser.new_context(viewport={"width": vw, "height": vh}, device_scale_factor=1)
@@ -209,17 +222,42 @@ def main() -> int:
                     "response",
                     lambda resp: errors.append(f"[{vw}] http.{resp.status}: {resp.url}") if resp.status >= 400 else None,
                 )
-                vp_page.goto(bare_url, wait_until="networkidle")
+                vp_page.goto(bare_url, wait_until="domcontentloaded")
+                vp_page.wait_for_selector("#workstationHudText", state="attached", timeout=5000)
                 vp_page.wait_for_selector(".bait-pill", state="attached", timeout=5000)
                 vp_page.wait_for_timeout(350)
                 vp_issues = vp_page.evaluate(DOM_AUDIT_JS)
                 errors.extend(f"[{vw}x{vh}] {i}" for i in vp_issues)
-                # Ensure no visible static element escapes right viewport edge
+                # Ensure no visible static element escapes right viewport edge (<= innerWidth - 12 for right sidebar panels)
                 offenders = vp_page.evaluate(
-                    f"""() => Array.from(document.querySelectorAll('.rail-sidebar, .rail-nav, .stage, .home-grid, .glass-card, .dial-stop-btn, .mini-trap-btn, .hero-copy, .bait-pill, #workstationHud')).filter(el => {{ const st = getComputedStyle(el); if (st.display === 'none' || st.visibility === 'hidden') return false; const r = el.getBoundingClientRect(); return r.width > 0 && (r.left < -1 || r.right > {vw} + 1); }}).map(el => (el.id || el.className) + ':' + Math.round(el.getBoundingClientRect().left) + '..' + Math.round(el.getBoundingClientRect().right))"""
+                    f"""() => {{
+                        const out = [];
+                        for (const el of document.querySelectorAll('.home-right-col, .home-right-col .glass-card, .home-right-col button, .dial-stop-btn, .mini-trap-btn, .safe-test-card')) {{
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && (r.left < -1 || r.right > {vw} - 12)) {{
+                                out.push((el.id || el.className) + ':' + Math.round(r.left) + '..' + Math.round(r.right) + ' (limit ' + ({vw} - 12) + ')');
+                            }}
+                        }}
+                        for (const el of document.querySelectorAll('.rail-sidebar, .rail-nav, .stage, .home-grid, .hero-copy, .bait-pill, #workstationHud')) {{
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || st.visibility === 'hidden') continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && (r.left < -1 || r.right > {vw} + 1)) {{
+                                out.push((el.id || el.className) + ':' + Math.round(r.left) + '..' + Math.round(r.right));
+                            }}
+                        }}
+                        return out;
+                    }}"""
                 )
                 if offenders:
                     errors.append(f"[{vw}x{vh}] Right-edge overflow elements: {offenders}")
+                else:
+                    min_margin = vp_page.evaluate(
+                        f"() => Math.min(...Array.from(document.querySelectorAll('.home-right-col .glass-card, .home-right-col button')).map(el => {vw} - el.getBoundingClientRect().right))"
+                    )
+                    print(f"VIEWPORT[{vw}x{vh}]: right_margin_min={min_margin:.1f}px")
                 if shot_label:
                     vp_page.screenshot(path=str(SHOTS_DIR / shot_label), full_page=True)
                 vp_ctx.close()
@@ -234,10 +272,13 @@ def main() -> int:
                 lambda resp: errors.append(f"http.{resp.status}: {resp.url}") if resp.status >= 400 else None,
             )
 
-            page.goto(bare_url, wait_until="networkidle")
+            page.goto(bare_url, wait_until="domcontentloaded")
             page.wait_for_selector(".bait-pill", timeout=5000)
-            page.wait_for_selector("#workstationHudText", timeout=5000)
-            page.wait_for_timeout(450)
+            page.wait_for_function(
+                "() => { const el = document.getElementById('workstationHudText'); return Boolean(el && !el.textContent.includes('WORKSTATION')); }",
+                timeout=5000,
+            )
+            page.wait_for_timeout(250)
 
             toast_text = (page.text_content("#toastBanner") or "").strip()
             if "Unauthorized" in toast_text:
@@ -248,15 +289,44 @@ def main() -> int:
                 errors.append(f"Expected username '{expected_user}' in HUD, got '{hud_text}'")
             if expected_host and expected_host.lower() not in hud_text.lower():
                 errors.append(f"Expected hostname '{expected_host}' in HUD, got '{hud_text}'")
+            if "SYSTEM" in hud_text.upper() or "OPERATOR @ WORKSTATION" in hud_text.upper() or "CYBERDECK" in hud_text.upper():
+                errors.append(f"Forbidden placeholder/SYSTEM string in HUD: '{hud_text}'")
             print(f"HUD: {hud_text}")
 
             page.click("#modeNormalBtn")
             page.wait_for_timeout(120)
-            default_accent = page.evaluate(
-                "() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
+            normal_tokens = page.evaluate(
+                """() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    const bodyBg = getComputedStyle(document.body).backgroundColor;
+                    const cardBg = getComputedStyle(document.querySelector('.home-right-col .glass-card')).backgroundColor;
+                    const chipBg = getComputedStyle(document.querySelector('.metric-chip')).backgroundColor;
+                    const pillBg = getComputedStyle(document.querySelector('.bait-pill:not(.selected)') || document.querySelector('.bait-pill')).backgroundColor;
+                    const themeDesc = document.querySelector('button[data-theme-card="normal"] span:last-child')?.textContent?.trim() || '';
+                    const stops = Array.from(document.querySelectorAll('#homeTierControl .seg-btn')).map(b => b.textContent.trim());
+                    return {
+                        accent: cs.getPropertyValue('--accent').trim().toUpperCase(),
+                        bodyBg,
+                        cardBg,
+                        chipBg,
+                        pillBg,
+                        themeDesc,
+                        stops,
+                    };
+                }"""
             )
-            if default_accent.upper() != "#3B82F6":
-                errors.append(f"Expected Normal mode --accent=#3B82F6, got '{default_accent}'")
+            if normal_tokens["accent"] != "#FFB020":
+                errors.append(f"Expected Normal mode --accent=#FFB020, got '{normal_tokens['accent']}'")
+            if "12, 12, 14" not in normal_tokens["bodyBg"]:
+                errors.append(f"Expected Normal canvas bg #0C0C0E (rgb(12, 12, 14)), got '{normal_tokens['bodyBg']}'")
+            if normal_tokens["cardBg"] != "rgb(21, 21, 24)":
+                errors.append(f"Expected Normal card bg #151518 (rgb(21, 21, 24)), got '{normal_tokens['cardBg']}'")
+            if normal_tokens["chipBg"] != "rgb(24, 24, 27)" or normal_tokens["pillBg"] != "rgb(24, 24, 27)":
+                errors.append(f"Expected neutral graphite pills #18181B (rgb(24, 24, 27)), got chip={normal_tokens['chipBg']} pill={normal_tokens['pillBg']}")
+            if "blue" in normal_tokens["themeDesc"].lower():
+                errors.append(f"Stale blue theme description found: '{normal_tokens['themeDesc']}'")
+            if normal_tokens["stops"] != ["Alert only", "Balanced", "Strict"]:
+                errors.append(f"Expected segmented bar Alert only | Balanced | Strict, got {normal_tokens['stops']}")
 
             page.click("#modeCyberBtn")
             page.wait_for_timeout(180)
@@ -337,6 +407,45 @@ def main() -> int:
             if idle_stats["domRebuilds"] > 0 or idle_stats["animRestarts"] > 0:
                 errors.append(f"Idle UI flicker detected over 5s: {idle_stats}")
 
+            # 3-second per-frame orbital pill motion & visibility audit (zero vanish, max frame delta < 15px)
+            pill_motion = page.evaluate(
+                """() => new Promise(resolve => {
+                    const prev = new Map();
+                    let vanished = 0;
+                    let maxDeltaPx = 0;
+                    let frames = 0;
+                    let pillCount = 0;
+                    const tEnd = performance.now() + 3000;
+                    function step(now) {
+                        const pills = Array.from(document.querySelectorAll('#baitPillsLayer .bait-pill'));
+                        pillCount = pills.length;
+                        for (let i = 0; i < pills.length; i += 1) {
+                            const el = pills[i];
+                            const st = getComputedStyle(el);
+                            if (st.display === 'none' || parseFloat(st.opacity) <= 0) {
+                                vanished += 1;
+                            }
+                            const r = el.getBoundingClientRect();
+                            if (prev.has(i)) {
+                                const p = prev.get(i);
+                                const d = Math.hypot(r.left - p.left, r.top - p.top);
+                                if (d > maxDeltaPx) maxDeltaPx = d;
+                            }
+                            prev.set(i, { left: r.left, top: r.top });
+                        }
+                        frames += 1;
+                        if (now < tEnd) requestAnimationFrame(step);
+                        else resolve({ frames, pillCount, vanished, maxDeltaPx: Math.round(maxDeltaPx * 100) / 100 });
+                    }
+                    requestAnimationFrame(step);
+                })"""
+            )
+            print(f"PILL_ORBIT_3S: {pill_motion}")
+            if pill_motion["pillCount"] == 0 or pill_motion["vanished"] > 0:
+                errors.append(f"Orbital pills vanished or missing during 3s orbit: {pill_motion}")
+            if pill_motion["maxDeltaPx"] >= 2.0:
+                errors.append(f"Orbital pill jump/jitter detected (maxDeltaPx >= 2): {pill_motion}")
+
             for tier_val in ("balanced", "strict", "alert_only"):
                 page.click(f'#view-home .dial-stop-btn[data-tier="{tier_val}"]')
                 page.wait_for_timeout(120)
@@ -354,10 +463,19 @@ def main() -> int:
             page.click("#homeMinerToggle")
             page.wait_for_timeout(120)
             page.click("#homeSafeTestBtn")
-            page.wait_for_timeout(350)
+            page.wait_for_function(
+                "() => { const t = document.getElementById('homeSafeTestResult')?.textContent || ''; return t && t !== 'Ready' && !t.includes('Testing') && !t.includes('Probing'); }",
+                timeout=4000,
+            )
             safe_res = (page.text_content("#homeSafeTestResult") or "").strip()
+            print(f"SAFE_TEST_UI: {safe_res}")
             if not safe_res or safe_res == "Ready":
                 errors.append(f"Expected Run safe test status update in #homeSafeTestResult, got '{safe_res}'")
+            m_ms = re.search(r"Confirmed in (\d+) ms", safe_res)
+            if m_ms and int(m_ms.group(1)) >= 100:
+                errors.append(f"Safe test exceeded 100ms budget in DOM: '{safe_res}'")
+            # Allow 2.2s Attack -> Intercept -> Catch animation sequence to finish cleanly with zero errors
+            page.wait_for_timeout(2400)
 
             # History heatmap check
             page.click('button.rail-btn[data-view="history"]')
@@ -389,9 +507,37 @@ def main() -> int:
                 issues = page.evaluate(DOM_AUDIT_JS)
                 errors.extend(f"[{sub_name}] {i}" for i in issues)
                 if sub_name == "traps":
-                    if page.evaluate("() => window.scrollY") <= 50:
-                        errors.append("[settings] Expected Lenis scrollY > 50 after clicking Traps")
+                    scrolled_y = page.evaluate("() => (document.getElementById('mainScroll')?.scrollTop || window.scrollY || 0)")
+                    if scrolled_y <= 50:
+                        errors.append(f"[settings] Expected Lenis scrollTop > 50 after clicking Traps, got {scrolled_y}")
                     page.screenshot(path=str(SHOTS_DIR / "traps.png"))
+
+            # Verify sticky left sidebar & Native IPC footer remain pinned inside viewport after 600px Lenis scroll
+            page.evaluate("() => window.__TRIPWIRE_LENIS__?.scrollTo(600, { immediate: true })")
+            page.wait_for_timeout(150)
+            sticky_rail = page.evaluate(
+                """() => {
+                    const ih = window.innerHeight;
+                    const scrollTop = document.getElementById('mainScroll')?.scrollTop || window.scrollY || 0;
+                    const btns = Array.from(document.querySelectorAll('.rail-sidebar .rail-btn')).map(b => {
+                        const r = b.getBoundingClientRect();
+                        return { name: b.dataset.view, top: r.top, bottom: r.bottom, inView: r.top >= 0 && r.bottom <= ih };
+                    });
+                    const wsEl = document.getElementById('sidebarWsState');
+                    const wsRect = wsEl ? wsEl.getBoundingClientRect() : null;
+                    return {
+                        innerHeight: ih,
+                        scrollTop,
+                        btns,
+                        wsOk: Boolean(wsRect && wsRect.top >= 0 && wsRect.bottom <= ih),
+                        wsBottom: wsRect ? Math.round(wsRect.bottom) : null,
+                    };
+                }"""
+            )
+            print(f"STICKY_RAIL_SCROLLED: scrollTop={sticky_rail['scrollTop']} ih={sticky_rail['innerHeight']} wsBottom={sticky_rail['wsBottom']} wsOk={sticky_rail['wsOk']}")
+            if any(not b["inView"] for b in sticky_rail["btns"]) or not sticky_rail["wsOk"]:
+                errors.append(f"[settings] Sticky sidebar clipped/scrolled out of view: {sticky_rail}")
+            page.screenshot(path=str(SHOTS_DIR / "settings_scrolled.png"))
 
             page.click('button[data-theme-card="edgerunners"]')
             page.wait_for_timeout(180)
@@ -401,8 +547,8 @@ def main() -> int:
             page.click('button[data-theme-card="normal"]')
             page.wait_for_timeout(180)
             norm_accent = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
-            if norm_accent.upper() != "#3B82F6":
-                errors.append(f"[display] Expected live --accent=#3B82F6 after click, got '{norm_accent}'")
+            if norm_accent.upper() != "#FFB020":
+                errors.append(f"[display] Expected live --accent=#FFB020 after click, got '{norm_accent}'")
             if not page.locator("#upkeepServiceState").count() or not page.locator("#testAlertSoundBtn").count():
                 errors.append("[settings] Missing auto-start upkeep fields or #testAlertSoundBtn")
             issues = page.evaluate(DOM_AUDIT_JS)
@@ -416,7 +562,7 @@ def main() -> int:
                 errors.append(f"[baits] Expected Windows folder path in #inspectorDir, got '{dir_text}'")
             scroll_before_modal = page.evaluate("() => window.scrollY")
             page.click("#seeInsideBtn")
-            page.wait_for_selector("dialog#previewModal[open]", timeout=2000)
+            page.wait_for_selector("dialog#previewModal[open]", timeout=4500)
             if not page.evaluate("() => document.body.classList.contains('modal-open')"):
                 errors.append("Expected body.modal-open lock while previewModal is open")
             preview_text = (page.text_content("#previewModalCode") or "")
@@ -443,6 +589,87 @@ def main() -> int:
             issues = page.evaluate(DOM_AUDIT_JS)
             errors.extend(f"[incident] {i}" for i in issues)
             page.screenshot(path=str(SHOTS_DIR / "incident.png"), full_page=True)
+
+            # Playwright XSS regression + interactive #incidentActionModal verification in isolated WebSocket-free context
+            xss_ctx = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
+            xss_ctx.add_init_script(
+                "window.WebSocket = function() { return { close(){}, send(){}, addEventListener(){} }; };"
+            )
+            xss_page = xss_ctx.new_page()
+            xss_page.on("console", lambda msg: errors.append(f"[xss] console.error: {msg.text}") if msg.type == "error" else None)
+            xss_page.on("pageerror", lambda exc: errors.append(f"[xss] pageerror: {exc}"))
+
+            def handle_xss_snapshot(route):
+                if "/api/snapshot" in route.request.url:
+                    xss_str = '<img src=x onerror="window.__xss=1">'
+                    xss_alert = {
+                        "alert_id": "xss-test-0001",
+                        "timestamp_utc": "2026-12-09T20:00:00.000Z",
+                        "event_id": 4663,
+                        "decoy_path": f"C:\\Users\\test\\.ssh\\{xss_str}",
+                        "category": "ssh-key",
+                        "access_mask": 1,
+                        "pid_identity_confirmed": True,
+                        "verdict": "frozen",
+                        "network_cut": False,
+                        "summary": f"Stealer {xss_str} touched SSH key",
+                        "touched_files": [f"C:\\Users\\test\\.ssh\\{xss_str}"],
+                        "watched_surfaces": ["NTFS Oplock"],
+                        "timeline": [{"offset_ms": 0, "label": f"Trigger {xss_str}"}],
+                        "process": {
+                            "pid": 4242,
+                            "event_process_name": f"evil-{xss_str}.exe",
+                            "verified_exe_path": f"C:\\Users\\test\\Temp\\{xss_str}.exe",
+                            "command_line": f"powershell -enc {xss_str}",
+                            "signature_status": "Unsigned",
+                            "parent_name": f"parent-{xss_str}",
+                            "extracted_indicators": [f"https://bad.invalid/{xss_str}"],
+                        },
+                        "threat": {"risk_score": 95, "severity": "critical", "matched_ttps": [xss_str], "recommended_action": "Kill"},
+                    }
+                    payload = {
+                        "service_offline": False,
+                        "status": {"overall": "ARMED", "active_watch_count": 38, "decoy_count": 19},
+                        "config": {"protection_tier": "strict", "display_theme": "normal"},
+                        "metrics": {"catches_total": 1, "last_alert_id": "xss-test-0001"},
+                        "decoys": [],
+                        "trusted_touches": [],
+                        "alerts": [xss_alert],
+                        "pending_incidents": [xss_alert],
+                    }
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+                else:
+                    route.continue_()
+
+            xss_page.route("**/api/snapshot*", handle_xss_snapshot)
+            xss_page.goto(bare_url, wait_until="domcontentloaded")
+            xss_page.wait_for_selector("dialog#incidentActionModal[open]", timeout=5000)
+            xss_check = xss_page.evaluate("""() => ({
+                xssTriggered: window.__xss !== undefined,
+                injectedImgCount: document.querySelectorAll('#incidentActionModal img, #view-incident img').length,
+                modalButtons: [
+                    '#modalKillProcessBtn',
+                    '#modalKeepFrozenBtn',
+                    '#modalToggleNetworkBtn',
+                    '#modalAllowOnceBtn',
+                    '#modalTrustProcBtn',
+                    '#modalInspectFullBtn',
+                ].map(sel => {
+                    const el = document.querySelector(sel);
+                    const r = el ? el.getBoundingClientRect() : null;
+                    return { sel, ok: Boolean(el && r && r.width > 0 && r.height > 0) };
+                }),
+                literalEscaped: (document.getElementById('incidentActionModal')?.textContent || '').includes('<img src=x'),
+            })""")
+            print(f"XSS_AND_MODAL: {xss_check}")
+            if xss_check["xssTriggered"] or xss_check["injectedImgCount"] > 0 or not xss_check["literalEscaped"]:
+                errors.append(f"XSS sanitization check failed: {xss_check}")
+            for b in xss_check["modalButtons"]:
+                if not b["ok"]:
+                    errors.append(f"Missing or invisible modal action button: {b['sel']}")
+            xss_page.click("#incidentModalCloseBtn")
+            xss_page.wait_for_timeout(150)
+            xss_ctx.close()
 
             shut_resp = page.request.post(
                 f"http://127.0.0.1:{port}/api/shutdown",

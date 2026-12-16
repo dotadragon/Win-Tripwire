@@ -1,4 +1,6 @@
+use crate::response::now_unix_secs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -18,6 +20,10 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     SetFileTime, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+    WTS_CURRENT_SERVER_HANDLE,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -86,21 +92,125 @@ pub struct UserPaths {
     pub local_appdata: PathBuf,
 }
 
+pub fn is_usable_interactive_user(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    !upper.ends_with('$')
+        && upper != "SYSTEM"
+        && upper != "LOCAL SERVICE"
+        && upper != "NETWORK SERVICE"
+        && upper != "DWM-1"
+        && upper != "UMFD-0"
+        && upper != "UMFD-1"
+        && upper != "PUBLIC"
+        && upper != "DEFAULT"
+        && upper != "DEFAULT USER"
+        && upper != "ALL USERS"
+}
+
+pub fn query_active_console_username() -> Option<String> {
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return None;
+    }
+    let mut buf = PWSTR::null();
+    let mut bytes = 0u32;
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session_id,
+            WTSUserName,
+            &mut buf,
+            &mut bytes,
+        )
+    };
+    if ok.is_err() || buf.is_null() {
+        return None;
+    }
+    let user = unsafe {
+        let len = (bytes as usize) / std::mem::size_of::<u16>();
+        let slice = std::slice::from_raw_parts(buf.0, len);
+        let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let name = String::from_utf16_lossy(&slice[..nul]);
+        WTSFreeMemory(buf.0 as *mut _);
+        name
+    };
+    is_usable_interactive_user(&user).then(|| user.trim().to_string())
+}
+
+fn is_non_system_profile_dir(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("\\system32\\config\\") || lower.contains("\\serviceprofiles\\") {
+        return false;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_usable_interactive_user)
+}
+
+fn active_user_profile_fallback() -> Option<PathBuf> {
+    let sys_drive = env::var_os("SystemDrive")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:"));
+    let users_root = sys_drive.join("Users");
+    if let Some(user) = query_active_console_username() {
+        let cand = users_root.join(&user);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(&users_root) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && is_non_system_profile_dir(&p) && p.join("AppData").is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 impl UserPaths {
     pub fn from_env() -> Result<Self, String> {
         Self::from_args_or_env(&[])
     }
 
     pub fn from_args_or_env(args: &[String]) -> Result<Self, String> {
-        let user_profile = arg_value(args, "--user-profile")
-            .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from))
-            .ok_or_else(|| "USERPROFILE environment variable is missing".to_string())?;
+        let explicit_profile = arg_value(args, "--user-profile").filter(|p| is_non_system_profile_dir(p));
+        let env_profile = env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| is_non_system_profile_dir(p));
+
+        let user_profile = explicit_profile
+            .or(env_profile)
+            .or_else(active_user_profile_fallback)
+            .ok_or_else(|| "Active interactive user profile directory could not be resolved".to_string())?;
+
         let appdata = arg_value(args, "--appdata")
-            .or_else(|| env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from))
-            .ok_or_else(|| "APPDATA environment variable is missing".to_string())?;
+            .filter(|p| is_non_system_profile_dir(p) || p.starts_with(&user_profile))
+            .or_else(|| {
+                env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.starts_with(&user_profile))
+            })
+            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+
         let local_appdata = arg_value(args, "--local-appdata")
-            .or_else(|| env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from))
-            .ok_or_else(|| "LOCALAPPDATA environment variable is missing".to_string())?;
+            .filter(|p| is_non_system_profile_dir(p) || p.starts_with(&user_profile))
+            .or_else(|| {
+                env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.starts_with(&user_profile))
+            })
+            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+
         Ok(Self {
             user_profile,
             appdata,
@@ -251,7 +361,8 @@ pub fn validate_managed_decoy_path(path: &Path, allowed_roots: &[PathBuf]) -> Re
 
 #[derive(Debug)]
 struct DecoySpec {
-    rel_path: PathBuf,
+    preferred_path: PathBuf,
+    fallback_dir: Option<PathBuf>,
     category: &'static str,
     content: Vec<u8>,
 }
@@ -275,24 +386,123 @@ pub fn init_decoys_in_dir(paths: &UserPaths, data_dir: &Path) -> Result<InitRepo
     init_decoys_with_manifest(paths, &manifest_path)
 }
 
-fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<InitReport, String> {
+/// Picks the earliest unused Chromium `Profile N` directory (`Profile 0`..`Profile 29`)
+/// so stealers enumerating profiles hit exact `Login Data`/`Cookies` traps without touching `Default`.
+pub fn select_non_colliding_chromium_profile(
+    user_data_dir: &Path,
+    existing_created: &HashSet<String>,
+) -> PathBuf {
+    for idx in 15..30u8 {
+        let candidate = user_data_dir.join(format!("Profile {idx}"));
+        let prefix = format!("{}\\", candidate.to_string_lossy().to_ascii_lowercase());
+        let owned_by_manifest = existing_created.iter().any(|p| p.starts_with(&prefix));
+        if !candidate.exists() || owned_by_manifest {
+            return candidate;
+        }
+    }
+    user_data_dir.join("Profile 29")
+}
+
+/// Picks the lowest non-colliding LevelDB segment filename (`000001.ldb`..`000099.ldb`)
+/// preserving the exact `.ldb` naming pattern infostealers glob for.
+pub fn select_non_colliding_ldb_path(
+    leveldb_dir: &Path,
+    preferred_idx: u32,
+    existing_created: &HashSet<String>,
+) -> PathBuf {
+    for offset in 0..100u32 {
+        let idx = preferred_idx.saturating_add(offset);
+        let candidate = leveldb_dir.join(format!("{idx:06}.ldb"));
+        let norm = candidate.to_string_lossy().to_ascii_lowercase();
+        if !candidate.exists() || existing_created.contains(&norm) {
+            return candidate;
+        }
+    }
+    leveldb_dir.join(format!("{preferred_idx:06}.ldb"))
+}
+
+/// Resolves a safe decoy path that preserves the exact infostealer-targeted filename.
+/// If `preferred` exists on disk and is not already tracked as a Win-Tripwire-created decoy,
+/// relocates into `fallback_dir/<exact_filename>` (or `fallback_dir/vault-N/<exact_filename>`)
+/// instead of appending synthetic extensions.
+pub fn resolve_non_colliding_exact_decoy(
+    preferred: &Path,
+    fallback_dir: &Path,
+    existing_created: &HashSet<String>,
+) -> Option<PathBuf> {
+    let pref_norm = preferred.to_string_lossy().to_ascii_lowercase();
+    if !preferred.exists() || existing_created.contains(&pref_norm) {
+        return Some(preferred.to_path_buf());
+    }
+    let file_name = preferred.file_name()?;
+    let direct_fallback = fallback_dir.join(file_name);
+    let direct_norm = direct_fallback.to_string_lossy().to_ascii_lowercase();
+    if !direct_fallback.exists() || existing_created.contains(&direct_norm) {
+        return Some(direct_fallback);
+    }
+    for idx in 1..10u8 {
+        let candidate = fallback_dir.join(format!("vault-{idx}")).join(file_name);
+        let norm = candidate.to_string_lossy().to_ascii_lowercase();
+        if !candidate.exists() || existing_created.contains(&norm) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<InitReport, String> {
     let mut manifest = load_or_empty_manifest(manifest_path)?;
+    // Never retain, replant, or attach SACLs to pre-existing non-decoy user files.
+    manifest.entries.retain(|e| e.created);
+    let existing_created: HashSet<String> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.created)
+        .map(|e| e.path.to_ascii_lowercase())
+        .collect();
     manifest.user_profile = Some(paths.user_profile.to_string_lossy().into_owned());
     manifest.appdata = Some(paths.appdata.to_string_lossy().into_owned());
     manifest.local_appdata = Some(paths.local_appdata.to_string_lossy().into_owned());
 
     let user_sid_guard = TokenUserSid::current()?;
-    let owner_sid_str = query_path_owner_sid_string(&paths.user_profile)
-        .or_else(|| user_sid_guard.sid_string());
+    let owner_sid_str = user_sid_guard
+        .sid_string()
+        .filter(|s| s.starts_with("S-1-5-21-"))
+        .or_else(|| {
+            query_path_owner_sid_string(&paths.user_profile)
+                .filter(|s| s.starts_with("S-1-5-21-"))
+        })
+        .or_else(|| user_sid_guard.sid_string())
+        .or_else(|| query_path_owner_sid_string(&paths.user_profile));
 
-    let specs = build_decoy_specs(paths);
+    let specs = build_decoy_specs(paths, &existing_created);
     let now_ticks = current_filetime_ticks();
 
     let mut planted = 0usize;
     let mut skipped_existing = 0usize;
 
     for (idx, spec) in specs.into_iter().enumerate() {
-        let target = spec.rel_path;
+        let target = match spec.fallback_dir.as_deref() {
+            Some(fb) => {
+                let Some(resolved) = resolve_non_colliding_exact_decoy(
+                    &spec.preferred_path,
+                    fb,
+                    &existing_created,
+                ) else {
+                    skipped_existing += 1;
+                    continue;
+                };
+                resolved
+            }
+            None => {
+                let pref_norm = spec.preferred_path.to_string_lossy().to_ascii_lowercase();
+                if spec.preferred_path.exists() && !existing_created.contains(&pref_norm) {
+                    skipped_existing += 1;
+                    continue;
+                }
+                spec.preferred_path
+            }
+        };
         let target_str = target.to_string_lossy().into_owned();
         if target.exists() {
             verify_no_reparse_in_chain(&target, None)?;
@@ -300,7 +510,7 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
             if let Some(existing) = manifest
                 .entries
                 .iter_mut()
-                .find(|e| e.path.eq_ignore_ascii_case(&target_str))
+                .find(|e| e.created && e.path.eq_ignore_ascii_case(&target_str))
             {
                 if existing.dir_path.is_none() {
                     existing.dir_path = Some(dir_path);
@@ -308,25 +518,14 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
                 if existing.file_path.is_none() {
                     existing.file_path = Some(file_path);
                 }
-                if existing.owner_sid.is_none() {
+                if existing.owner_sid.is_none()
+                    || existing.owner_sid.as_deref() == Some("S-1-5-32-544")
+                {
                     existing.owner_sid = owner_sid_str.clone();
                 }
                 if existing.display_label.is_none() {
                     existing.display_label = Some(default_display_label(spec.category).to_string());
                 }
-            } else {
-                manifest.entries.push(DecoyEntry {
-                    path: target_str,
-                    dir_path: Some(dir_path),
-                    file_path: Some(file_path),
-                    category: spec.category.to_string(),
-                    created: false,
-                    top_missing_dir: None,
-                    owner_sid: owner_sid_str.clone(),
-                    planted_at_unix: Some(now_unix_secs()),
-                    file_count: 1,
-                    display_label: Some(default_display_label(spec.category).to_string()),
-                });
             }
             skipped_existing += 1;
             continue;
@@ -353,25 +552,7 @@ fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Result<
         let file = match open_no_reparse_create_new(&target) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let (dir_path, file_path) = split_dir_and_file(&target_str);
-                if !manifest
-                    .entries
-                    .iter()
-                    .any(|e| e.path.eq_ignore_ascii_case(&target_str))
-                {
-                    manifest.entries.push(DecoyEntry {
-                        path: target_str,
-                        dir_path: Some(dir_path),
-                        file_path: Some(file_path),
-                        category: spec.category.to_string(),
-                        created: false,
-                        top_missing_dir: None,
-                        owner_sid: owner_sid_str.clone(),
-                        planted_at_unix: Some(now_unix_secs()),
-                        file_count: 1,
-                        display_label: Some(default_display_label(spec.category).to_string()),
-                    });
-                }
+                // Race with an external file write: never overwrite or claim non-decoy user files.
                 skipped_existing += 1;
                 continue;
             }
@@ -469,9 +650,15 @@ fn uninstall_decoys_from_manifest(manifest_path: &Path) -> Result<UninstallRepor
         let file_path = PathBuf::from(&entry.path);
         validate_managed_decoy_path(&file_path, &allowed_roots)?;
         if file_path.exists() {
-            fs::remove_file(&file_path)
-                .map_err(|e| format!("Failed removing decoy {}: {e}", file_path.display()))?;
-            removed_files += 1;
+            match fs::remove_file(&file_path) {
+                Ok(()) => removed_files += 1,
+                Err(e) if e.raw_os_error() == Some(32) || e.kind() == std::io::ErrorKind::NotFound => {
+                    skipped_missing += 1;
+                }
+                Err(e) => {
+                    return Err(format!("Failed removing decoy {}: {e}", file_path.display()));
+                }
+            }
         } else {
             skipped_missing += 1;
         }
@@ -653,8 +840,8 @@ pub fn replant_bait(data_dir: &Path, target_path: &str) -> Result<DecoyEntry, St
     let entry = manifest
         .entries
         .into_iter()
-        .find(|e| e.path.eq_ignore_ascii_case(target_path))
-        .ok_or_else(|| format!("Decoy not found in manifest: {target_path}"))?;
+        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
+        .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
 
     let target = Path::new(&entry.path);
     validate_managed_decoy_path(target, &allowed_roots)?;
@@ -720,8 +907,8 @@ pub fn preview_bait_content(data_dir: &Path, target_path: &str) -> Result<BaitPr
     let entry = manifest
         .entries
         .into_iter()
-        .find(|e| e.path.eq_ignore_ascii_case(target_path))
-        .ok_or_else(|| format!("Decoy not found in manifest: {target_path}"))?;
+        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
+        .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
 
     let target = Path::new(&entry.path);
     validate_managed_decoy_path(target, &allowed_roots)?;
@@ -773,10 +960,10 @@ pub fn rotate_decoy_names(data_dir: &Path) -> Result<Vec<DecoyEntry>, String> {
                 "wallet-recovery-backup.txt",
                 "cold-vault-recovery-2024.txt",
             ),
-            "ssh-key" => toggle_name(entry.path.as_str(), "id_ed25519_backup", "id_ed25519_prod"),
-            "cloud-creds" => {
-                toggle_name(entry.path.as_str(), "credentials_backup", "credentials_archive")
-            }
+            "ssh-key" => toggle_name(entry.path.as_str(), "id_ed25519", "id_ed25519_prod")
+                .or_else(|| toggle_name(entry.path.as_str(), "id_ed25519_backup", "id_ed25519_prod")),
+            "cloud-creds" => toggle_name(entry.path.as_str(), "credentials", "credentials_archive")
+                .or_else(|| toggle_name(entry.path.as_str(), "credentials_backup", "credentials_archive")),
             _ => None,
         };
         let Some(new_filename) = next_name else {
@@ -825,7 +1012,9 @@ fn toggle_name(full_path: &str, a: &str, b: &str) -> Option<&'static str> {
         Some(match a {
             ".env.backup" => ".env.backup",
             "wallet-recovery-backup.txt" => "wallet-recovery-backup.txt",
+            "id_ed25519" => "id_ed25519",
             "id_ed25519_backup" => "id_ed25519_backup",
+            "credentials" => "credentials",
             "credentials_backup" => "credentials_backup",
             _ => return None,
         })
@@ -849,29 +1038,33 @@ fn format_binary_preview(bytes: &[u8]) -> String {
     format!("Binary header ({} bytes read):\nASCII: {ascii}\nHEX:   {hex}", bytes.len())
 }
 
-fn now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn default_display_label(category: &str) -> &'static str {
     match category {
         "browser-chrome" => "Chrome profile",
         "browser-edge" => "Edge profile",
+        "browser-brave" => "Brave profile",
+        "browser-opera" => "Opera profile",
+        "browser-vivaldi" => "Vivaldi profile",
+        "browser-yandex" => "Yandex profile",
+        "wallet-metamask" => "MetaMask vault",
+        "ftp-filezilla" => "FileZilla servers",
+        "git-creds" => "Git credentials",
+        "keepass-db" => "KeePass vault",
+        "backup-codes" => "2FA backup codes",
+        "desktop-passwords" => "Desktop passwords",
         "discord-token" => "Discord token",
         "steam-session" => "Steam session",
         "epic-session" => "Epic Games",
         "social-passwords" => "Social logins",
         "telegram-session" => "Telegram tdata",
         "roblox-cookie" => "Roblox session",
-        "ssh-key" => "SSH backup key",
+        "ssh-key" => "SSH private key",
         "cloud-creds" => "AWS credentials",
         "env-secrets" => "Production .env",
         "wallet-notes" => "Wallet recovery",
         "wallet-exodus" => "Exodus wallet",
         "wallet-electrum" => "Electrum wallet",
+        "wallet-atomic" => "Atomic wallet",
         _ => "Custom bait",
     }
 }
@@ -977,7 +1170,7 @@ fn apply_ownership_and_times_for_tree_sid(
     Ok(())
 }
 
-fn query_path_owner_sid_string(path: &Path) -> Option<String> {
+pub(crate) fn query_path_owner_sid_string(path: &Path) -> Option<String> {
     if !path.exists() {
         return None;
     }
@@ -1165,158 +1358,324 @@ impl TokenUserSid {
     }
 }
 
-fn build_decoy_specs(paths: &UserPaths) -> Vec<DecoySpec> {
-    let chrome_profile = paths
-        .local_appdata
-        .join("Google")
-        .join("Chrome")
-        .join("User Data")
-        .join("Profile 23");
-    let edge_profile = paths
-        .local_appdata
-        .join("Microsoft")
-        .join("Edge")
-        .join("User Data")
-        .join("Profile 23");
+fn dir_owned_by_tripwire(dir: &Path, existing_created: &HashSet<String>) -> bool {
+    let prefix = format!("{}\\", dir.to_string_lossy().to_ascii_lowercase());
+    existing_created.iter().any(|p| p.starts_with(&prefix))
+}
 
-    vec![
-        DecoySpec {
-            rel_path: chrome_profile.join("Login Data"),
+fn is_unoccupied_app_dir(dir: &Path, existing_created: &HashSet<String>) -> bool {
+    !dir.exists() || dir_owned_by_tripwire(dir, existing_created)
+}
+
+fn build_decoy_specs(paths: &UserPaths, existing_created: &HashSet<String>) -> Vec<DecoySpec> {
+    let docs = paths.user_profile.join("Documents");
+    let docs_vault = docs.join("OpsBackupVault");
+    let mut specs = Vec::with_capacity(32);
+
+    // 1. Installed Chromium browsers: unused high-index Profile 15..29 (zero collision with real user profiles)
+    let chrome_user_data = paths.local_appdata.join("Google").join("Chrome").join("User Data");
+    let chrome_profile = select_non_colliding_chromium_profile(&chrome_user_data, existing_created);
+    specs.push(DecoySpec {
+        preferred_path: chrome_profile.join("Login Data"),
+        fallback_dir: None,
+        category: "browser-chrome",
+        content: build_sqlite_header_payload("logins"),
+    });
+    specs.push(DecoySpec {
+        preferred_path: chrome_profile.join("Web Data"),
+        fallback_dir: None,
+        category: "browser-chrome",
+        content: build_sqlite_header_payload("autofill"),
+    });
+    specs.push(DecoySpec {
+        preferred_path: chrome_profile.join("Network").join("Cookies"),
+        fallback_dir: None,
+        category: "browser-chrome",
+        content: build_sqlite_header_payload("cookies"),
+    });
+    if is_unoccupied_app_dir(&chrome_user_data, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: chrome_user_data.join("Local State"),
+            fallback_dir: None,
             category: "browser-chrome",
+            content: build_synthetic_local_state(),
+        });
+    }
+
+    let edge_user_data = paths.local_appdata.join("Microsoft").join("Edge").join("User Data");
+    let edge_profile = select_non_colliding_chromium_profile(&edge_user_data, existing_created);
+    specs.push(DecoySpec {
+        preferred_path: edge_profile.join("Login Data"),
+        fallback_dir: None,
+        category: "browser-edge",
+        content: build_sqlite_header_payload("logins"),
+    });
+    specs.push(DecoySpec {
+        preferred_path: edge_profile.join("Web Data"),
+        fallback_dir: None,
+        category: "browser-edge",
+        content: build_sqlite_header_payload("autofill"),
+    });
+    specs.push(DecoySpec {
+        preferred_path: edge_profile.join("Network").join("Cookies"),
+        fallback_dir: None,
+        category: "browser-edge",
+        content: build_sqlite_header_payload("cookies"),
+    });
+
+    let brave_user_data = paths
+        .local_appdata
+        .join("BraveSoftware")
+        .join("Brave-Browser")
+        .join("User Data");
+    let brave_profile = select_non_colliding_chromium_profile(&brave_user_data, existing_created);
+    specs.push(DecoySpec {
+        preferred_path: brave_profile.join("Login Data"),
+        fallback_dir: None,
+        category: "browser-brave",
+        content: build_sqlite_header_payload("logins"),
+    });
+    specs.push(DecoySpec {
+        preferred_path: brave_profile.join("Network").join("Cookies"),
+        fallback_dir: None,
+        category: "browser-brave",
+        content: build_sqlite_header_payload("cookies"),
+    });
+
+    // 2. Uninstalled browsers & MetaMask extension at EXACT real stealer paths
+    let opera_dir = paths.appdata.join("Opera Software").join("Opera Stable");
+    if is_unoccupied_app_dir(&opera_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: opera_dir.join("Local State"),
+            fallback_dir: None,
+            category: "browser-opera",
+            content: build_synthetic_local_state(),
+        });
+        specs.push(DecoySpec {
+            preferred_path: opera_dir.join("Default").join("Login Data"),
+            fallback_dir: None,
+            category: "browser-opera",
             content: build_sqlite_header_payload("logins"),
-        },
-        DecoySpec {
-            rel_path: chrome_profile.join("Web Data"),
-            category: "browser-chrome",
-            content: build_sqlite_header_payload("autofill"),
-        },
-        DecoySpec {
-            rel_path: chrome_profile.join("Network").join("Cookies"),
-            category: "browser-chrome",
+        });
+        specs.push(DecoySpec {
+            preferred_path: opera_dir.join("Default").join("Network").join("Cookies"),
+            fallback_dir: None,
+            category: "browser-opera",
             content: build_sqlite_header_payload("cookies"),
-        },
-        DecoySpec {
-            rel_path: edge_profile.join("Login Data"),
-            category: "browser-edge",
+        });
+    }
+
+    let vivaldi_dir = paths.local_appdata.join("Vivaldi").join("User Data");
+    if is_unoccupied_app_dir(&vivaldi_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: vivaldi_dir.join("Local State"),
+            fallback_dir: None,
+            category: "browser-vivaldi",
+            content: build_synthetic_local_state(),
+        });
+        specs.push(DecoySpec {
+            preferred_path: vivaldi_dir.join("Default").join("Login Data"),
+            fallback_dir: None,
+            category: "browser-vivaldi",
             content: build_sqlite_header_payload("logins"),
-        },
-        DecoySpec {
-            rel_path: edge_profile.join("Web Data"),
-            category: "browser-edge",
-            content: build_sqlite_header_payload("autofill"),
-        },
-        DecoySpec {
-            rel_path: edge_profile.join("Network").join("Cookies"),
-            category: "browser-edge",
-            content: build_sqlite_header_payload("cookies"),
-        },
-        DecoySpec {
-            rel_path: paths
-                .appdata
-                .join("discord")
-                .join("Local Storage")
-                .join("leveldb")
-                .join("000005.ldb"),
+        });
+        specs.push(DecoySpec {
+            preferred_path: vivaldi_dir
+                .join("Default")
+                .join("Local Extension Settings")
+                .join("nkbihfbeogaeaoehlefnkodbefgpgknn")
+                .join("000047.log"),
+            fallback_dir: None,
+            category: "wallet-metamask",
+            content: build_synthetic_atomic_ldb(),
+        });
+    }
+
+    let yandex_dir = paths
+        .local_appdata
+        .join("Yandex")
+        .join("YandexBrowser")
+        .join("User Data");
+    if is_unoccupied_app_dir(&yandex_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: yandex_dir.join("Default").join("Ya Passman Data"),
+            fallback_dir: None,
+            category: "browser-yandex",
+            content: build_sqlite_header_payload("logins"),
+        });
+    }
+
+    // 3. Crypto wallets & apps at EXACT real stealer paths (skipped automatically if app/folder already exists)
+    let exodus_dir = paths.appdata.join("Exodus");
+    if is_unoccupied_app_dir(&exodus_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: exodus_dir.join("exodus.wallet").join("seed.seco"),
+            fallback_dir: None,
+            category: "wallet-exodus",
+            content: build_synthetic_seco_decoy(),
+        });
+        specs.push(DecoySpec {
+            preferred_path: exodus_dir.join("exodus.wallet").join("passphrase.json"),
+            fallback_dir: None,
+            category: "wallet-exodus",
+            content: b"{\"passphrase\":\"canary-inert-exodus-vault\",\"status\":\"INERT_HONEYPOT\"}\n".to_vec(),
+        });
+    }
+
+    let electrum_dir = paths.appdata.join("Electrum");
+    if is_unoccupied_app_dir(&electrum_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: electrum_dir.join("wallets").join("default_wallet"),
+            fallback_dir: None,
+            category: "wallet-electrum",
+            content: build_synthetic_electrum_decoy(),
+        });
+    }
+
+    let atomic_dir = paths.appdata.join("atomic");
+    if is_unoccupied_app_dir(&atomic_dir, existing_created) {
+        let atomic_ldb = select_non_colliding_ldb_path(
+            &atomic_dir.join("Local Storage").join("leveldb"),
+            63,
+            existing_created,
+        );
+        specs.push(DecoySpec {
+            preferred_path: atomic_ldb,
+            fallback_dir: None,
+            category: "wallet-atomic",
+            content: build_synthetic_atomic_ldb(),
+        });
+    }
+
+    let telegram_dir = paths.appdata.join("Telegram Desktop");
+    if is_unoccupied_app_dir(&telegram_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: telegram_dir.join("tdata").join("key_datas"),
+            fallback_dir: None,
+            category: "telegram-session",
+            content: build_synthetic_telegram_decoy(),
+        });
+    }
+
+    let filezilla_dir = paths.appdata.join("FileZilla");
+    if is_unoccupied_app_dir(&filezilla_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: filezilla_dir.join("sitemanager.xml"),
+            fallback_dir: None,
+            category: "ftp-filezilla",
+            content: b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FileZilla3><Servers><Server><Host>sftp.canary-inert.local</Host><User>ops_vault</User><Pass encoding=\"base64\">VHJpcHdpcmVJbmVydEZUUA==</Pass></Server></Servers></FileZilla3>\n".to_vec(),
+        });
+    }
+
+    let discord_roaming = paths.appdata.join("discord");
+    let discord_local = paths.local_appdata.join("Discord");
+    if !discord_local.exists() && is_unoccupied_app_dir(&discord_roaming, existing_created) {
+        let discord_ldb = select_non_colliding_ldb_path(
+            &discord_roaming.join("Local Storage").join("leveldb"),
+            1,
+            existing_created,
+        );
+        specs.push(DecoySpec {
+            preferred_path: discord_ldb,
+            fallback_dir: None,
             category: "discord-token",
             content: build_synthetic_discord_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .local_appdata
-                .join("WinTripwireBaits")
-                .join("Steam")
-                .join("loginusers.vdf"),
-            category: "steam-session",
-            content: build_synthetic_steam_loginusers_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .local_appdata
-                .join("WinTripwireBaits")
-                .join("Steam")
-                .join("config.vdf"),
-            category: "steam-session",
-            content: build_synthetic_steam_config_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .local_appdata
-                .join("EpicGamesLauncher")
+        });
+    }
+
+    let epic_dir = paths.local_appdata.join("EpicGamesLauncher");
+    if is_unoccupied_app_dir(&epic_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: epic_dir
                 .join("Saved")
                 .join("Config")
                 .join("Windows")
-                .join("GameUserSettings_backup.ini"),
+                .join("GameUserSettings.ini"),
+            fallback_dir: None,
             category: "epic-session",
             content: build_synthetic_epic_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .user_profile
-                .join("Documents")
-                .join("passwords_backup.txt"),
-            category: "social-passwords",
-            content: build_synthetic_social_passwords(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .appdata
-                .join("Telegram Desktop")
-                .join("tdata")
-                .join("key_datas_backup"),
-            category: "telegram-session",
-            content: build_synthetic_telegram_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .local_appdata
-                .join("Roblox")
-                .join("LocalStorage")
-                .join("robloxcookies_backup.dat"),
+        });
+    }
+
+    let roblox_dir = paths.local_appdata.join("Roblox");
+    if is_unoccupied_app_dir(&roblox_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: roblox_dir.join("LocalStorage").join("robloxcookies.dat"),
+            fallback_dir: None,
             category: "roblox-cookie",
             content: build_synthetic_roblox_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths.user_profile.join(".ssh").join("id_ed25519_backup"),
+        });
+    }
+
+    // 4. Developer & file-grabber decoys (NEVER plant ~/.aws/credentials which legit IDEs/SDKs auto-probe)
+    let ssh_dir = paths.user_profile.join(".ssh");
+    if is_unoccupied_app_dir(&ssh_dir, existing_created) {
+        specs.push(DecoySpec {
+            preferred_path: ssh_dir.join("id_ed25519"),
+            fallback_dir: None,
             category: "ssh-key",
             content: build_synthetic_ssh_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths.user_profile.join(".aws").join("credentials_backup"),
-            category: "cloud-creds",
-            content: build_synthetic_cloud_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths.user_profile.join("Documents").join(".env.backup"),
-            category: "env-secrets",
-            content: build_synthetic_env_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .user_profile
-                .join("Documents")
-                .join("wallet-recovery-backup.txt"),
-            category: "wallet-notes",
-            content: build_synthetic_wallet_note(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .appdata
-                .join("Exodus")
-                .join("exodus.wallet")
-                .join("seed.seco"),
-            category: "wallet-exodus",
-            content: build_synthetic_seco_decoy(),
-        },
-        DecoySpec {
-            rel_path: paths
-                .appdata
-                .join("Electrum")
-                .join("wallets")
-                .join("default_wallet_backup"),
-            category: "wallet-electrum",
-            content: build_synthetic_electrum_decoy(),
-        },
-    ]
+        });
+    }
+
+    specs.push(DecoySpec {
+        preferred_path: paths.user_profile.join(".git-credentials"),
+        fallback_dir: None,
+        category: "git-creds",
+        content: b"https://ops-canary:ghp_InertTripwireCanary0000000000000000@github.com\n".to_vec(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join("aws-backup-credentials.txt"),
+        fallback_dir: None,
+        category: "cloud-creds",
+        content: build_synthetic_cloud_decoy(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join("Passwords.txt"),
+        fallback_dir: None,
+        category: "social-passwords",
+        content: build_synthetic_social_passwords(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join("Passwords.kdbx"),
+        fallback_dir: None,
+        category: "keepass-db",
+        content: b"\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5\x01\x00\x03\x00WIN_TRIPWIRE_INERT_KDBX_CANARY\n".to_vec(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join("google 2fa codes.txt"),
+        fallback_dir: None,
+        category: "backup-codes",
+        content: b"Google 2FA Backup Codes (Inert Canary)\n1. 4829 1034\n2. 7710 8821\n3. 9044 2198\n".to_vec(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: paths.user_profile.join("Desktop").join("pass.txt"),
+        fallback_dir: None,
+        category: "desktop-passwords",
+        content: build_synthetic_social_passwords(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join(".env.backup"),
+        fallback_dir: Some(docs_vault.clone()),
+        category: "env-secrets",
+        content: build_synthetic_env_decoy(),
+    });
+    specs.push(DecoySpec {
+        preferred_path: docs.join("wallet-recovery-backup.txt"),
+        fallback_dir: Some(docs_vault),
+        category: "wallet-notes",
+        content: build_synthetic_wallet_note(),
+    });
+
+    specs
+}
+
+fn build_synthetic_local_state() -> Vec<u8> {
+    b"{\"os_crypt\":{\"encrypted_key\":\"djEwSW5lcnRUcmlwd2lyZUNhbmFyeUtleTAwMDAwMDAwMDAwMDAw\"},\"profile\":{\"info_cache\":{\"Profile 0\":{\"name\":\"Ops Vault\",\"user_name\":\"alex@mercer-ops.local\"}}}}\n".to_vec()
+}
+
+fn build_synthetic_atomic_ldb() -> Vec<u8> {
+    b"LevelDB-Atomic-Decoy\n{\"atomic_vault\":\"inert_canary\",\"mnemonic_hint\":\"abandon ability able about above absent absorb abstract absurd abuse access canary-inert-decoy\",\"status\":\"INERT_HONEYPOT\"}\n".to_vec()
 }
 
 fn build_sqlite_header_payload(table_hint: &str) -> Vec<u8> {
@@ -1371,16 +1730,6 @@ fn build_synthetic_discord_decoy() -> Vec<u8> {
     );
     buf.extend_from_slice(body.as_bytes());
     buf
-}
-
-fn build_synthetic_steam_loginusers_decoy() -> Vec<u8> {
-    b"\"users\"\n{\n  \"76561198000000999\"\n  {\n    \"AccountName\" \"steam_canary_09\"\n    \"PersonaName\" \"CanaryVault\"\n    \"RememberPassword\" \"1\"\n    \"WantsOfflineMode\" \"0\"\n    \"AllowAutoLogin\" \"1\"\n    \"InertToken\" \"STEAM-INERT-TRAP-00000000\"\n  }\n}\n"
-        .to_vec()
-}
-
-fn build_synthetic_steam_config_decoy() -> Vec<u8> {
-    b"\"InstallConfigStore\"\n{\n  \"Software\"\n  {\n    \"Valve\"\n    {\n      \"Steam\"\n      {\n        \"AutoLoginUser\" \"steam_canary_09\"\n        \"ConnectCache\"\n        {\n          \"76561198000000999\" \"InertValveCanaryCacheHex000000000000000000000000000000\"\n        }\n      }\n    }\n  }\n}\n"
-        .to_vec()
 }
 
 fn build_synthetic_epic_decoy() -> Vec<u8> {
@@ -1557,43 +1906,79 @@ mod tests {
             local_appdata: local_appdata.clone(),
         };
         let chrome_user_data = local_appdata.join("Google").join("Chrome").join("User Data");
-        fs::create_dir_all(&chrome_user_data)
-            .map_err(|e| format!("create chrome_user_data failed: {e}"))?;
+        fs::create_dir_all(chrome_user_data.join("Default"))
+            .map_err(|e| format!("create chrome Default failed: {e}"))?;
+        // Pre-occupy Profile 15 so selection skips cleanly to Profile 16
+        fs::create_dir_all(chrome_user_data.join("Profile 15"))
+            .map_err(|e| format!("create chrome Profile 15 failed: {e}"))?;
+
+        // Pre-occupy Discord so installed Discord is skipped with zero false positives
+        let discord_leveldb = paths.appdata.join("discord").join("Local Storage").join("leveldb");
+        fs::create_dir_all(&discord_leveldb)
+            .map_err(|e| format!("create discord leveldb failed: {e}"))?;
+        fs::write(discord_leveldb.join("000001.ldb"), b"REAL_USER_DISCORD_LDB")
+            .map_err(|e| format!("write real discord ldb failed: {e}"))?;
 
         let data_dir = local_appdata.join("win-tripwire");
         let report = init_decoys_in_dir(&paths, &data_dir)?;
-        assert!(report.planted >= 16);
-        assert_eq!(report.skipped_existing, 1);
+        assert!(report.planted >= 20, "expected >=20 planted baits, got {}", report.planted);
+        assert_eq!(report.skipped_existing, 0);
 
-        assert!(paths.appdata.join("discord").join("Local Storage").join("leveldb").join("000005.ldb").exists());
-        assert!(paths.local_appdata.join("WinTripwireBaits").join("Steam").join("loginusers.vdf").exists());
-        assert!(paths.local_appdata.join("EpicGamesLauncher").join("Saved").join("Config").join("Windows").join("GameUserSettings_backup.ini").exists());
-        assert!(user_profile.join("Documents").join("passwords_backup.txt").exists());
-        assert!(paths.appdata.join("Telegram Desktop").join("tdata").join("key_datas_backup").exists());
-        assert!(paths.local_appdata.join("Roblox").join("LocalStorage").join("robloxcookies_backup.dat").exists());
+        // Existing user file must NEVER be overwritten; .env.backup relocates into OpsBackupVault.
+        let relocated_env = docs.join("OpsBackupVault").join(".env.backup");
+        assert!(relocated_env.exists());
 
-        // Pre-existing file must remain untouched
+        // High-index Chromium profile skips occupied Profile 15 -> Profile 16
+        assert!(chrome_user_data.join("Profile 16").join("Login Data").exists());
+        // Installed Discord must be skipped completely (no 000002.ldb, real 000001.ldb untouched)
+        assert!(!discord_leveldb.join("000002.ldb").exists());
+        assert_eq!(
+            fs::read(discord_leveldb.join("000001.ldb")).unwrap(),
+            b"REAL_USER_DISCORD_LDB"
+        );
+        // Never create fake WinTripwireBaits folder or ~/.aws/credentials
+        assert!(!paths.local_appdata.join("WinTripwireBaits").exists());
+        assert!(!user_profile.join(".aws").join("credentials").exists());
+
+        // Real stealer paths planted when unoccupied
+        assert!(paths.appdata.join("Exodus").join("exodus.wallet").join("seed.seco").exists());
+        assert!(paths.appdata.join("Electrum").join("wallets").join("default_wallet").exists());
+        assert!(paths.appdata.join("Telegram Desktop").join("tdata").join("key_datas").exists());
+        assert!(paths.appdata.join("FileZilla").join("sitemanager.xml").exists());
+        assert!(paths.appdata.join("Opera Software").join("Opera Stable").join("Default").join("Login Data").exists());
+        assert!(paths.local_appdata.join("Vivaldi").join("User Data").join("Default").join("Login Data").exists());
+        assert!(user_profile.join("Documents").join("Passwords.txt").exists());
+        assert!(user_profile.join("Documents").join("aws-backup-credentials.txt").exists());
+        assert!(user_profile.join(".git-credentials").exists());
+
+        // Pre-existing user file must remain untouched and NOT tracked in manifest.json
         assert_eq!(
             fs::read(&existing_env).map_err(|e| format!("read existing_env failed: {e}"))?,
             b"REAL_USER_DATA=keep_me"
         );
+        let manifest_after_init = load_or_empty_manifest(&data_dir.join("manifest.json"))?;
+        assert!(!manifest_after_init.entries.iter().any(|e| {
+            e.path.eq_ignore_ascii_case(&existing_env.to_string_lossy())
+        }));
 
         // Verify distinct historical timestamps on a planted decoy
-        let ssh_decoy = user_profile.join(".ssh").join("id_ed25519_backup");
+        let ssh_decoy = user_profile.join(".ssh").join("id_ed25519");
         assert!(ssh_decoy.exists());
         let f = File::open(&ssh_decoy).map_err(|e| format!("open ssh_decoy failed: {e}"))?;
         let (ct, mt, at) = read_file_times(&f)?;
         assert!(ct < mt && mt < at);
         drop(f);
 
-        // Uninstall must remove planted decoys and newly created dirs (.ssh),
-        // while keeping Documents, pre-existing .env.backup, and taxes.txt intact.
+        // Uninstall must remove all planted decoys and newly created dirs while keeping real user data
         let un_report = uninstall_decoys_in_dir(&data_dir)?;
         assert_eq!(un_report.removed_files, report.planted);
+        assert!(!relocated_env.exists());
         assert!(!ssh_decoy.exists());
         assert!(!user_profile.join(".ssh").exists());
         assert!(chrome_user_data.exists());
-        assert!(!chrome_user_data.join("Profile 23").exists());
+        assert!(chrome_user_data.join("Profile 15").exists());
+        assert!(!chrome_user_data.join("Profile 16").exists());
+        assert!(discord_leveldb.join("000001.ldb").exists());
         assert!(docs.exists());
         assert!(existing_env.exists());
         assert!(real_note.exists());

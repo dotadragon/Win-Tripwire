@@ -2,18 +2,24 @@ import * as THREE from "three";
 
 const THEMES = {
   normal: {
-    primary: 0x3b82f6,
-    secondary: 0x38bdf8,
-    alert: 0xef4444,
-    bg: 0x060911,
+    primary: 0xD6E0E2,
+    secondary: 0x7C8E90,
+    alert: 0xf43f5e,
+    bg: 0x182A2B,
+    grid: 0x7C8E90,
+    chassis: 0x1F3637,
     chroma: 0.0,
+    isNormal: true,
   },
   emerald_matrix: {
-    primary: 0x3b82f6,
-    secondary: 0x38bdf8,
-    alert: 0xef4444,
-    bg: 0x060911,
+    primary: 0xD6E0E2,
+    secondary: 0x7C8E90,
+    alert: 0xf43f5e,
+    bg: 0x182A2B,
+    grid: 0x7C8E90,
+    chassis: 0x1F3637,
     chroma: 0.0,
+    isNormal: true,
   },
   edgerunners: {
     primary: 0xfcee0a,
@@ -75,6 +81,10 @@ float fieldMask(vec2 uv) {
 }
 
 void main() {
+  if (uChroma < 0.05) {
+    gl_FragColor = vec4(uBg, 1.0);
+    return;
+  }
   vec2 delta = (vUv - vec2(0.45, 0.48)) * (0.004 * uChroma);
   float mR = fieldMask(vUv + delta);
   float mG = fieldMask(vUv);
@@ -85,6 +95,26 @@ void main() {
   col += uSecondary * mG * 0.45;
   col += vec3(uAlert.r * max(0.0, mR - mB) * 1.9, 0.0, uSecondary.b * max(0.0, mB - mR) * 1.6);
   gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+const GRID_VERTEX = `
+varying vec2 vXZ;
+void main() {
+  vXZ = position.xz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const GRID_FRAGMENT = `
+precision mediump float;
+varying vec2 vXZ;
+uniform vec3 uColor;
+uniform float uOpacity;
+void main() {
+  float dist = length(vXZ);
+  float fade = smoothstep(6.2, 1.1, dist);
+  gl_FragColor = vec4(uColor, uOpacity * fade);
 }
 `;
 
@@ -124,7 +154,7 @@ void main() {
   float sB = screenSample(vUv - off);
   vec3 tint = vec3(0.03, 0.05, 0.06);
   tint += uSecondary * sG * 0.76;
-  tint += vec3(uPrimary.r * sR, uPrimary.g * sG, 0.0) * 0.42;
+  tint += vec3(uPrimary.r * sR, uPrimary.g * sG, uPrimary.b * sB) * 0.42;
   tint += vec3(uAlert.r * max(0.0, sR - sB) * 1.5, 0.0, uSecondary.b * max(0.0, sB - sR) * 1.3);
   gl_FragColor = vec4(tint * (0.76 + 0.34 * uGlow), 0.96);
 }
@@ -188,8 +218,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     0.1,
     100
   );
-  const camBasePos = new THREE.Vector3(1.15, 2.35, 7.65);
-  const camTarget = new THREE.Vector3(-0.35, -0.05, 0);
+  // Elevated ~40-degree isometric top-down perspective looking onto workstation, shield rings, and floor grid
+  const camBasePos = new THREE.Vector3(0.55, 4.95, 5.90);
+  const camTarget = new THREE.Vector3(-0.35, -0.06, 0);
   camera.position.copy(camBasePos);
   camera.lookAt(camTarget);
 
@@ -237,10 +268,17 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
   const gridGeo = new THREE.BufferGeometry();
   gridGeo.setAttribute("position", new THREE.Float32BufferAttribute(gridPositions, 3));
-  const gridMat = new THREE.LineBasicMaterial({
-    color: THEMES.normal.primary,
+  const gridUniforms = {
+    uColor: { value: new THREE.Color(THEMES.normal.grid) },
+    uOpacity: { value: 0.10 },
+  };
+  let gridBaseOpacity = 0.10;
+  const gridMat = new THREE.ShaderMaterial({
+    vertexShader: GRID_VERTEX,
+    fragmentShader: GRID_FRAGMENT,
+    uniforms: gridUniforms,
     transparent: true,
-    opacity: 0.24,
+    depthWrite: false,
   });
   const gridLines = new THREE.LineSegments(gridGeo, gridMat);
   gridLines.position.set(-0.35, -0.78, 0);
@@ -264,7 +302,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const chassisGeo = mergeNormalizedParts(chassisParts);
   for (const part of chassisParts) part.dispose();
   const chassisMat = new THREE.MeshBasicMaterial({
-    color: 0x0b1224,
+    color: THEMES.normal.chassis,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
@@ -273,7 +311,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const edgesGeo = new THREE.EdgesGeometry(chassisGeo, 24);
   const edgesMat = new THREE.LineBasicMaterial({
-    color: THEMES.normal.secondary,
+    color: 0xB4C2C8,
     transparent: true,
     opacity: 0.78,
   });
@@ -302,28 +340,79 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   shieldGroup.position.set(-0.35, -0.14, 0);
   scene.add(shieldGroup);
 
-  const shieldOuterGeo = new THREE.TorusGeometry(1.16, 0.016, 8, 48);
+  const shieldOuterGeo = new THREE.TorusGeometry(1.12, 0.014, 12, 72);
   const shieldOuterMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.primary,
     transparent: true,
-    opacity: 0.55,
+    opacity: 0.52,
   });
   const shieldOuterRing = new THREE.Mesh(shieldOuterGeo, shieldOuterMat);
-  shieldOuterRing.rotation.x = Math.PI * 0.42;
+  shieldOuterRing.rotation.x = Math.PI * 0.48;
   shieldGroup.add(shieldOuterRing);
 
-  const shieldInnerGeo = new THREE.TorusGeometry(0.86, 0.015, 6, 8);
+  const shieldInnerGeo = new THREE.TorusGeometry(0.84, 0.012, 12, 72);
   const shieldInnerMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.secondary,
     transparent: true,
-    opacity: 0.62,
-    wireframe: true,
+    opacity: 0.56,
   });
   const shieldInnerRing = new THREE.Mesh(shieldInnerGeo, shieldInnerMat);
-  shieldInnerRing.rotation.x = -Math.PI * 0.36;
+  shieldInnerRing.rotation.x = Math.PI * 0.48;
+  shieldInnerRing.rotation.y = 0.08;
   shieldGroup.add(shieldInnerRing);
 
-  const alertWaveGeo = new THREE.RingGeometry(0.94, 1.04, 48);
+  // Pre-allocated geometries & materials for real-synced Safe Test Attack -> Intercept -> Neutralize sequence
+  const ATTACK_ARC_SEGS = 24;
+  const attackArcArr = new Float32Array(ATTACK_ARC_SEGS * 6);
+  const attackArcGeo = new THREE.BufferGeometry();
+  const attackArcAttr = new THREE.BufferAttribute(attackArcArr, 3);
+  attackArcGeo.setAttribute("position", attackArcAttr);
+  attackArcGeo.setDrawRange(0, ATTACK_ARC_SEGS * 2);
+  let isNormalMode = true;
+  const attackArcMat = new THREE.LineBasicMaterial({
+    color: 0xf43f5e,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const attackArcLines = new THREE.LineSegments(attackArcGeo, attackArcMat);
+  attackArcLines.visible = false;
+  scene.add(attackArcLines);
+
+  const attackSpikeGeo = new THREE.OctahedronGeometry(0.115, 0);
+  const attackSpikeMat = new THREE.MeshBasicMaterial({
+    color: 0xf43f5e,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const attackSpikeMesh = new THREE.Mesh(attackSpikeGeo, attackSpikeMat);
+  attackSpikeMesh.visible = false;
+  scene.add(attackSpikeMesh);
+
+  const counterBeamArr = new Float32Array(6);
+  const counterBeamGeo = new THREE.BufferGeometry();
+  const counterBeamAttr = new THREE.BufferAttribute(counterBeamArr, 3);
+  counterBeamGeo.setAttribute("position", counterBeamAttr);
+  const counterBeamMat = new THREE.LineBasicMaterial({
+    color: THEMES.normal.primary,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const counterBeamLine = new THREE.Line(counterBeamGeo, counterBeamMat);
+  counterBeamLine.visible = false;
+  scene.add(counterBeamLine);
+
+  const containmentCageGeo = new THREE.IcosahedronGeometry(0.24, 0);
+  const containmentCageMat = new THREE.MeshBasicMaterial({
+    color: THEMES.normal.primary,
+    wireframe: true,
+    transparent: true,
+    opacity: 0.0,
+  });
+  const containmentCageMesh = new THREE.Mesh(containmentCageGeo, containmentCageMat);
+  containmentCageMesh.visible = false;
+  scene.add(containmentCageMesh);
+
+  const alertWaveGeo = new THREE.RingGeometry(0.94, 1.04, 64);
   const alertWaveMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.alert,
     transparent: true,
@@ -336,7 +425,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   scene.add(alertWaveMesh);
 
   const MAX_NODES = 8;
-  const beamArr = new Float32Array(MAX_NODES * 6);
+  const ARC_SEGS = 16;
+  const beamArr = new Float32Array(MAX_NODES * ARC_SEGS * 6);
   const beamGeo = new THREE.BufferGeometry();
   const beamAttr = new THREE.BufferAttribute(beamArr, 3);
   beamGeo.setAttribute("position", beamAttr);
@@ -349,7 +439,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const beamLines = new THREE.LineSegments(beamGeo, beamMat);
   scene.add(beamLines);
 
-  const nodeGeo = new THREE.OctahedronGeometry(0.095, 0);
+  const nodeGeo = new THREE.SphereGeometry(0.052, 16, 12);
   const nodeMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
   const nodeInstanced = new THREE.InstancedMesh(nodeGeo, nodeMat, MAX_NODES);
   nodeInstanced.count = 0;
@@ -357,7 +447,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const PACKETS_PER_NODE = 2;
   const PACKET_COUNT = MAX_NODES * PACKETS_PER_NODE;
-  const packetGeo = new THREE.SphereGeometry(0.032, 6, 6);
+  const packetGeo = new THREE.SphereGeometry(0.026, 10, 8);
   const packetMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.secondary,
     transparent: true,
@@ -399,6 +489,10 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
   partInstanced.instanceMatrix.needsUpdate = true;
 
+  let hubX = -0.35;
+  let hubY = -0.14;
+  let orbitRx = 2.25;
+  let orbitRz = 1.15;
   let currentNodes = [];
   let selectedPath = "";
   let hostUser = "OPERATOR";
@@ -407,9 +501,46 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   let activeChroma = 0.0;
   let hoveredNodeIdx = -1;
   let orbitAngle = 0;
+  let orbitVelocity = 0.07;
   let alertWaveProgress = 1.0;
   let themeGlideKick = 0.0;
+  let baseShieldOuterOpacity = 0.52;
+  let baseShieldInnerOpacity = 0.56;
+  let currentPrimaryHex = THEMES.normal.primary;
+  let currentSecondaryHex = THEMES.normal.secondary;
+  let currentAlertHex = THEMES.normal.alert;
+  let activeThreatGroup = "";
+  let activeThreatPath = "";
+  const safeTestSeq = {
+    active: false,
+    elapsed: 0,
+    duration: 2.2,
+    targetIdx: 0,
+    spawnX: -2.4,
+    spawnY: 1.45,
+    spawnZ: 1.85,
+  };
+  const actionSeq = {
+    active: false,
+    kind: "kill",
+    elapsed: 0,
+    duration: 1.4,
+    targetIdx: 0,
+  };
   const pillButtons = [];
+  let cachedBounds = null;
+
+  function syncHubPosition(nextHubX, nextHubY) {
+    hubX = nextHubX;
+    hubY = nextHubY;
+    gridLines.position.set(hubX, -0.78, 0);
+    workstationGroup.position.set(hubX, hubY - 0.04, 0);
+    shieldGroup.position.set(hubX, hubY, 0);
+    alertWaveMesh.position.set(hubX, hubY - 0.08, 0);
+    pcWorldCenter.set(hubX, hubY - 0.04, 0);
+    hudWorldAnchor.set(hubX, hubY + 0.92, 0);
+    camTarget.set(hubX * 0.45, -0.06, 0);
+  }
 
   function ensureWorkstationHud() {
     if (workstationHudEl) return workstationHudEl;
@@ -435,7 +566,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     if (textEl) {
       textEl.textContent = `USER // ${hostUser} @ ${hostName}`;
     }
-    updateProjectedPills();
+    measureOpenBounds();
+    updateProjectedPills(1.0);
   }
 
   function categoryGroupMeta(rawCat, fallbackLabel) {
@@ -459,46 +591,76 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       beamGeo.setDrawRange(0, 0);
       return;
     }
-    const rx = 2.65;
-    const rz = 1.85;
+    const rx = orbitRx;
+    const rz = orbitRz;
     let pIdx = 0;
+    let bOffset = 0;
     for (let idx = 0; idx < count; idx += 1) {
       const node = currentNodes[idx];
       const a = node.baseAngle + orbitAngle;
       const ox = Math.cos(a) * rx;
       const oz = Math.sin(a) * rz;
-      const tiltY = oz * 0.19 + Math.sin(timeSec * 1.45 + idx * 0.9) * 0.075;
-      const x = -0.35 + ox;
-      const y = -0.14 + tiltY;
-      const z = oz * 0.96;
+      const tiltY = oz * 0.14 + Math.sin(timeSec * 0.8 + idx * 0.9) * 0.035;
+      const x = hubX + ox;
+      const y = hubY + tiltY;
+      const z = oz * 0.92;
       node.pos.set(x, y, z);
 
-      const hoverBoost = idx === hoveredNodeIdx ? 1.32 : 1.0;
+      const threatPulse = node.threat ? (0.5 + 0.5 * Math.sin(timeSec * 6.5)) : 0;
+      const hoverBoost = (idx === hoveredNodeIdx ? 1.32 : 1.0) * (1.0 + threatPulse * 0.22);
       scratchObj.position.set(x, y, z);
-      scratchObj.rotation.set(timeSec * 0.65 + idx, a * 1.5, 0);
+      scratchObj.rotation.set(timeSec * 0.45 + idx, a * 1.2, 0);
       scratchObj.scale.setScalar(hoverBoost);
       scratchObj.updateMatrix();
       nodeInstanced.setMatrixAt(idx, scratchObj.matrix);
 
-      scratchColor.copy(node.missing ? missingColor : armedColor);
+      if (safeTestSeq.active && idx === safeTestSeq.targetIdx) {
+        if (safeTestSeq.elapsed < 0.72) {
+          scratchColor.setHex(0xff1e42);
+        } else if (safeTestSeq.elapsed < 1.55) {
+          scratchColor.setHex(isNormalMode ? 0xD6E0E2 : 0x00f0ff);
+        } else {
+          const blend = (safeTestSeq.elapsed - 1.55) / 0.65;
+          scratchColor.setHex(isNormalMode ? 0xD6E0E2 : 0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
+        }
+      } else if (actionSeq.active && idx === actionSeq.targetIdx) {
+        const p = Math.min(1, actionSeq.elapsed / actionSeq.duration);
+        const startHex = actionSeq.kind === "netcut" || actionSeq.kind === "freeze" ? (isNormalMode ? 0xD6E0E2 : 0x00f0ff) : 0xf43f5e;
+        scratchColor.setHex(startHex).lerp(armedColor, Math.min(1, p * 1.15));
+      } else if (node.threat) {
+        scratchColor.setHex(0xf43f5e).lerp(missingColor, threatPulse * 0.4);
+      } else {
+        scratchColor.copy(node.missing ? missingColor : armedColor);
+      }
       nodeInstanced.setColorAt(idx, scratchColor);
 
-      const base = idx * 6;
-      beamArr[base] = -0.35;
-      beamArr[base + 1] = -0.14;
-      beamArr[base + 2] = 0;
-      beamArr[base + 3] = x;
-      beamArr[base + 4] = y;
-      beamArr[base + 5] = z;
+      // Quadratic Bezier curved telemetry arc from bait node to workstation hub (zero per-frame alloc)
+      const cx = (x + hubX) * 0.5;
+      const cy = Math.max(y, hubY) + 0.46;
+      const cz = z * 0.5;
+      for (let s = 0; s < ARC_SEGS; s += 1) {
+        const t0 = s / ARC_SEGS;
+        const t1 = (s + 1) / ARC_SEGS;
+        const u0 = 1.0 - t0;
+        const u1 = 1.0 - t1;
+        beamArr[bOffset] = u0 * u0 * x + 2 * u0 * t0 * cx + t0 * t0 * hubX;
+        beamArr[bOffset + 1] = u0 * u0 * y + 2 * u0 * t0 * cy + t0 * t0 * hubY;
+        beamArr[bOffset + 2] = u0 * u0 * z + 2 * u0 * t0 * cz;
+        beamArr[bOffset + 3] = u1 * u1 * x + 2 * u1 * t1 * cx + t1 * t1 * hubX;
+        beamArr[bOffset + 4] = u1 * u1 * y + 2 * u1 * t1 * cy + t1 * t1 * hubY;
+        beamArr[bOffset + 5] = u1 * u1 * z + 2 * u1 * t1 * cz;
+        bOffset += 6;
+      }
 
       for (let k = 0; k < PACKETS_PER_NODE; k += 1) {
-        const prog = (timeSec * 0.48 + idx * 0.17 + k * 0.5) % 1.0;
-        const px = x + (-0.35 - x) * prog;
-        const py = y + (-0.14 - y) * prog;
-        const pz = z * (1.0 - prog);
+        const prog = (timeSec * 0.24 + idx * 0.17 + k * 0.5) % 1.0;
+        const u = 1.0 - prog;
+        const px = u * u * x + 2 * u * prog * cx + prog * prog * hubX;
+        const py = u * u * y + 2 * u * prog * cy + prog * prog * hubY;
+        const pz = u * u * z + 2 * u * prog * cz;
         scratchObj.position.set(px, py, pz);
         scratchObj.rotation.set(0, 0, 0);
-        scratchObj.scale.setScalar(0.85 + Math.sin(prog * Math.PI) * 0.55);
+        scratchObj.scale.setScalar(0.8 + Math.sin(prog * Math.PI) * 0.55);
         scratchObj.updateMatrix();
         packetInstanced.setMatrixAt(pIdx, scratchObj.matrix);
         pIdx += 1;
@@ -512,7 +674,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     packetInstanced.count = pIdx;
     packetInstanced.instanceMatrix.needsUpdate = true;
     beamAttr.needsUpdate = true;
-    beamGeo.setDrawRange(0, count * 2);
+    beamGeo.setDrawRange(0, count * ARC_SEGS * 2);
   }
 
   function syncNodes(decoys, missingSet, activePath) {
@@ -536,13 +698,16 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       if (!existing) {
         grouped.set(meta.groupKey, {
           path: item.path,
+          groupKey: meta.groupKey,
           label: meta.label,
           missing: isMissing,
+          threat: isThreatPath(item.path, meta.groupKey),
           count: 1,
         });
       } else {
         existing.count += 1;
         if (isMissing) existing.missing = true;
+        if (isThreatPath(item.path, meta.groupKey)) existing.threat = true;
         if (item.path.toLowerCase() === selectedPath) existing.path = item.path;
       }
     }
@@ -551,9 +716,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
     currentNodes = list.map((d, idx) => ({
       path: d.path,
+      groupKey: d.groupKey,
       label: d.count > 1 ? `${d.label} (${d.count})` : d.label,
       missing: d.missing,
-      baseAngle: (idx / Math.max(1, count)) * Math.PI * 2 + 0.3,
+      threat: d.threat,
+      baseAngle: (idx / Math.max(1, count)) * Math.PI * 2 + 0.35,
       pos: new THREE.Vector3(),
     }));
 
@@ -572,9 +739,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     shown.forEach((node, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `bait-pill${node.path.toLowerCase() === selectedPath ? " selected" : ""}`;
+      btn.className = `bait-pill${node.path.toLowerCase() === selectedPath ? " selected" : ""}${node.threat ? " threat" : ""}`;
       const dot = document.createElement("span");
-      dot.className = `bait-dot${node.missing ? " missing" : ""}`;
+      dot.className = `bait-dot${node.missing ? " missing" : ""}${node.threat ? " threat" : ""}`;
       const txt = document.createElement("span");
       txt.textContent = node.label;
       btn.append(dot, txt);
@@ -588,205 +755,178 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         if (onSelectPill) onSelectPill(node.path);
       });
       pillsLayer.appendChild(btn);
-      pillButtons.push({ btn, node, lastX: -9999, lastY: -9999 });
+      pillButtons.push({
+        btn,
+        node,
+        curX: null,
+        curY: null,
+        curScale: 1.0,
+        curOpacity: 1.0,
+      });
     });
-    updateProjectedPills();
+    measureOpenBounds();
+    updateProjectedPills(1.0);
   }
 
-  function updateProjectedPills() {
-    if (!pillsLayer || pillsLayer.classList.contains("hidden")) return;
+  function measureOpenBounds() {
     const w = window.innerWidth;
     const h = window.innerHeight;
     if (w < 960) {
-      pillsLayer.classList.add("compact-hidden");
-      return;
+      cachedBounds = null;
+      return null;
     }
-    pillsLayer.classList.remove("compact-hidden");
-
     const railRect = document.querySelector(".rail-sidebar")?.getBoundingClientRect();
     const heroRect = document.querySelector(".hero-copy")?.getBoundingClientRect();
     const rightRect = document.querySelector(".home-right-col")?.getBoundingClientRect();
     const sparkRect = document.querySelector(".sparkline-card")?.getBoundingClientRect();
 
-    const minX = railRect && railRect.width > 0 && railRect.right < w * 0.4 ? Math.ceil(railRect.right + 16) : 108;
-    const maxX = rightRect && rightRect.width > 0 ? Math.floor(rightRect.left - 18) : w - 380;
-    const minY = 44;
-    const maxY = sparkRect && sparkRect.height > 0 && sparkRect.top > 280
-      ? Math.floor(sparkRect.top - 16)
-      : Math.max(300, h - 220);
-    const pillMinY = heroRect && heroRect.height > 0 && heroRect.bottom + 8 < maxY - 96
-      ? Math.ceil(heroRect.bottom + 8)
-      : Math.max(minY, Math.round(maxY * 0.36));
-
-    const hud = ensureWorkstationHud();
-    scratchProj.copy(hudWorldAnchor).project(camera);
-    const hudW = Math.max(210, hud.offsetWidth || 240);
-    const hudH = Math.max(28, hud.offsetHeight || 30);
-    const rawHudX = (scratchProj.x * 0.5 + 0.5) * w - hudW * 0.5;
-    let hudMinX = minX;
-    let hudMaxX = Math.max(hudMinX, maxX - hudW);
-    let hudX = Math.max(hudMinX, Math.min(hudMaxX, rawHudX));
-    let hudY = Math.max(150, Math.min(maxY - hudH - 8, (-scratchProj.y * 0.5 + 0.5) * h - 18));
-
-    if (heroRect && heroRect.width > 0 && heroRect.height > 0) {
-      const heroClearRight = Math.ceil(heroRect.right + 18);
-      const heroClearBottom = Math.ceil(heroRect.bottom + 14);
-      const overlapsHeroX = hudX < heroClearRight && (hudX + hudW) > (heroRect.left - 12);
-      const overlapsHeroY = hudY < heroClearBottom && (hudY + hudH) > (heroRect.top - 12);
-      if (overlapsHeroX && overlapsHeroY) {
-        if (heroClearRight + hudW <= maxX) {
-          hudX = heroClearRight;
-        } else {
-          hudY = Math.max(hudY, heroClearBottom);
-        }
-      }
+    const minX = railRect && railRect.width > 0 && railRect.right < w * 0.4 ? Math.ceil(railRect.right + 14) : 104;
+    const hasRightCol = rightRect && rightRect.width > 0 && rightRect.left > minX + 240;
+    if (!hasRightCol) {
+      cachedBounds = null;
+      return null;
     }
-    hudX = Math.max(minX, Math.min(Math.max(minX, maxX - hudW), hudX));
-    hudY = Math.max(minY, Math.min(Math.max(minY, maxY - hudH), hudY));
+    const maxX = Math.floor(rightRect.left - 14);
+    const minY = 48;
+    const maxY = sparkRect && sparkRect.height > 0 && sparkRect.top > 280
+      ? Math.floor(sparkRect.top - 12)
+      : Math.max(300, h - 210);
+    const pillMinY = heroRect && heroRect.height > 0 && heroRect.bottom + 12 < maxY - 120
+      ? Math.ceil(heroRect.bottom + 12)
+      : Math.max(minY, Math.round(maxY * 0.34));
+
+    const openW = Math.max(280, maxX - minX);
+    const openH = Math.max(160, maxY - pillMinY);
+    const openCx = (minX + maxX) * 0.5;
+    const openCy = (pillMinY + maxY) * 0.5;
+
+    // Map open rectangle center into world coordinates at z=0 using camera radial distance
+    const ndcX = (openCx / Math.max(1, w)) * 2.0 - 1.0;
+    const ndcY = -(openCy / Math.max(1, h)) * 2.0 + 1.0;
+    const halfFovTan = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    const camDist = Math.hypot(camBasePos.y, camBasePos.z);
+    const worldSpanY = 2.0 * camDist * halfFovTan;
+    const worldSpanX = worldSpanY * (w / Math.max(1, h));
+
+    const nextHubX = Math.max(-1.6, Math.min(0.4, ndcX * worldSpanX * 0.5));
+    const nextHubY = Math.max(-0.95, Math.min(0.45, ndcY * worldSpanY * 0.5 - 0.14));
+
+    // Size 3D ellipse radii for elevated top-down framing with wide vertical separation
+    const maxPillHalfW = 74;
+    const maxPillHalfH = 17;
+    const screenRx = Math.max(145, openW * 0.5 - maxPillHalfW - 8);
+    const screenRy = Math.max(92, openH * 0.5 - maxPillHalfH - 4);
+    orbitRx = Math.max(1.3, Math.min(2.65, (screenRx / Math.max(1, w)) * worldSpanX));
+    orbitRz = Math.max(1.05, Math.min(1.85, orbitRx * 0.68));
+
+    syncHubPosition(nextHubX, nextHubY);
+    cachedBounds = { w, h, minX, maxX, pillMinY, maxY, openCx, openCy, screenRx, screenRy };
+    return cachedBounds;
+  }
+
+  function updateProjectedPills(dtSec = 0.033) {
+    if (!pillsLayer || pillsLayer.classList.contains("hidden")) return;
+    if (window.innerWidth < 960) {
+      pillsLayer.classList.add("compact-hidden");
+      syncHubPosition(-0.2, -0.14);
+      orbitRx = 2.0;
+      orbitRz = 1.2;
+      return;
+    }
+
+    const bounds = cachedBounds || measureOpenBounds();
+    if (!bounds) {
+      pillsLayer.classList.add("compact-hidden");
+      return;
+    }
+    pillsLayer.classList.remove("compact-hidden");
+
+    const { w, h, minX, maxX, pillMinY, maxY, openCx, openCy, screenRx, screenRy } = bounds;
+    const hud = ensureWorkstationHud();
+    const hudW = Math.max(180, hud.offsetWidth || 220);
+    const hudH = Math.max(24, hud.offsetHeight || 28);
+    // Project 3D workstation upper clearance anchor and place USER badge cleanly ABOVE the mesh & rings
+    scratchProj.copy(hudWorldAnchor).project(camera);
+    const anchorScreenY = (-scratchProj.y * 0.5 + 0.5) * h;
+    const hudX = Math.max(minX, Math.min(maxX - hudW, openCx - hudW * 0.5));
+    const hudY = Math.max(
+      pillMinY + 2,
+      Math.min(openCy - hudH - 46, Math.round(anchorScreenY - hudH - 8))
+    );
+    const hudCx = hudX + hudW * 0.5;
+    const hudCy = hudY + hudH * 0.5;
     hud.style.transform = `translate3d(${Math.round(hudX)}px, ${Math.round(hudY)}px, 0)`;
 
-    scratchProj.copy(pcWorldCenter).project(camera);
-    const pcCx = (scratchProj.x * 0.5 + 0.5) * w;
-    const pcCy = (-scratchProj.y * 0.5 + 0.5) * h;
+    const alpha = dtSec >= 0.99 ? 1.0 : 1.0 - Math.exp(-8.0 * dtSec);
+    const minZ = -orbitRz;
+    const maxZ = orbitRz;
+    const zRange = Math.max(0.01, maxZ - minZ);
 
-    const obstacles = [
-      {
-        x: Math.max(minX, hudX - 18),
-        y: Math.max(minY, hudY - 8),
-        w: hudW + 36,
-        h: Math.min(maxY - hudY + 8, hudH + 36),
-      },
-      {
-        x: Math.max(minX, pcCx - 125),
-        y: Math.max(minY, pcCy - 68),
-        w: 250,
-        h: 136,
-      },
-    ];
-    if (heroRect && heroRect.width > 0 && heroRect.height > 0) {
-      obstacles.push({
-        x: heroRect.left - 14,
-        y: heroRect.top - 14,
-        w: heroRect.width + 28,
-        h: heroRect.height + 28,
-      });
-    }
-
-    const boxes = [];
     for (let i = 0; i < pillButtons.length; i += 1) {
       const item = pillButtons[i];
       const { btn, node } = item;
-      const pw = Math.max(108, btn.offsetWidth || 124);
-      const ph = Math.max(26, btn.offsetHeight || 30);
+      const pw = Math.max(100, btn.offsetWidth || 120);
+      const ph = Math.max(24, btn.offsetHeight || 28);
+
+      // Project 3D node position and anchor evenly on the elevated ellipse inside open bounds
       scratchProj.copy(node.pos).project(camera);
-      let px = (scratchProj.x * 0.5 + 0.5) * w - pw * 0.5;
-      let py = (-scratchProj.y * 0.5 + 0.5) * h + 14;
-      px = Math.max(minX, Math.min(maxX - pw, px));
-      py = Math.max(pillMinY, Math.min(maxY - ph, py));
-      boxes.push({ item, btn, x: px, y: py, w: pw, h: ph });
-    }
+      const projX = (scratchProj.x * 0.5 + 0.5) * w;
+      const projY = (-scratchProj.y * 0.5 + 0.5) * h;
 
-    const overlapsBox = (cx, cy, cw, ch, oxPad, oyPad, skipIdx) => {
-      for (const obs of obstacles) {
-        if (
-          Math.min(cx + cw + oxPad, obs.x + obs.w) > Math.max(cx, obs.x) &&
-          Math.min(cy + ch + oyPad, obs.y + obs.h) > Math.max(cy, obs.y)
-        ) {
-          return true;
-        }
-      }
-      for (let k = 0; k < boxes.length; k += 1) {
-        if (k === skipIdx) continue;
-        const other = boxes[k];
-        if (
-          Math.min(cx + cw + oxPad, other.x + other.w + oxPad) > Math.max(cx, other.x) &&
-          Math.min(cy + ch + oyPad, other.y + other.h + oyPad) > Math.max(cy, other.y)
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
+      // Blend smoothly with fixed angular ellipse inside bounds so pills never clip obstacles
+      const a = node.baseAngle + orbitAngle;
+      const safeRx = Math.min(screenRx, Math.max(130, (maxX - minX) * 0.5 - pw * 0.5 - 6));
+      const safeRy = Math.min(screenRy, Math.max(88, (maxY - pillMinY) * 0.5 - ph * 0.5 - 4));
+      const ellipX = openCx + Math.cos(a) * safeRx;
+      const ellipY = openCy + Math.sin(a) * safeRy;
+      let rawCx = ellipX * 0.84 + projX * 0.16;
+      let rawCy = ellipY * 0.84 + projY * 0.16;
 
-    const padX = 14;
-    const padY = 12;
-    for (let pass = 0; pass < 40; pass += 1) {
-      let moved = false;
-      for (let i = 0; i < boxes.length; i += 1) {
-        const a = boxes[i];
-        for (const obs of obstacles) {
-          const ox = Math.min(a.x + a.w + padX, obs.x + obs.w) - Math.max(a.x, obs.x);
-          const oy = Math.min(a.y + a.h + padY, obs.y + obs.h) - Math.max(a.y, obs.y);
-          if (ox > 0 && oy > 0) {
-            moved = true;
-            if (ox < oy * 1.4) {
-              const acx = a.x + a.w * 0.5;
-              const ocx = obs.x + obs.w * 0.5;
-              a.x += acx >= ocx ? ox * 0.65 + 4 : -(ox * 0.65 + 4);
-            } else {
-              const acy = a.y + a.h * 0.5;
-              const ocy = obs.y + obs.h * 0.5;
-              a.y += acy >= ocy ? oy * 0.65 + 4 : -(oy * 0.65 + 4);
-            }
-          }
-        }
-        for (let j = i + 1; j < boxes.length; j += 1) {
-          const b = boxes[j];
-          const ox = Math.min(a.x + a.w + padX, b.x + b.w + padX) - Math.max(a.x, b.x);
-          const oy = Math.min(a.y + a.h + padY, b.y + b.h + padY) - Math.max(a.y, b.y);
-          if (ox > 0 && oy > 0) {
-            moved = true;
-            if (oy <= ox) {
-              const push = oy * 0.55 + 2;
-              if (a.y + a.h * 0.5 <= b.y + b.h * 0.5) {
-                a.y -= push;
-                b.y += push;
-              } else {
-                a.y += push;
-                b.y -= push;
-              }
-            } else {
-              const push = ox * 0.55 + 2;
-              if (a.x + a.w * 0.5 <= b.x + b.w * 0.5) {
-                a.x -= push;
-                b.x += push;
-              } else {
-                a.x += push;
-                b.x -= push;
-              }
-            }
-          }
-        }
-        a.x = Math.max(minX, Math.min(maxX - a.w, a.x));
-        a.y = Math.max(pillMinY, Math.min(maxY - a.h, a.y));
+      // Continuous analytical C1 clearance around workstation center AND raised USER badge
+      const meshClearX = 95 + pw * 0.5 + 12;
+      const meshClearY = 36 + ph * 0.5 + 10;
+      const dxM = rawCx - openCx;
+      const dyM = rawCy - openCy;
+      const qM = (dxM * dxM) / (meshClearX * meshClearX) + (dyM * dyM) / (meshClearY * meshClearY);
+      if (qM < 1.0 && qM > 0.0001) {
+        const s = 1.0 / Math.sqrt(qM);
+        rawCx = openCx + dxM * s;
+        rawCy = openCy + dyM * s;
       }
-      if (!moved) break;
-    }
 
-    for (let i = 0; i < boxes.length; i += 1) {
-      const a = boxes[i];
-      if (!overlapsBox(a.x, a.y, a.w, a.h, 8, 8, i)) continue;
-      let placedFree = false;
-      for (let cy = pillMinY; cy <= maxY - a.h && !placedFree; cy += 38) {
-        for (let cx = minX; cx <= maxX - a.w; cx += 150) {
-          if (!overlapsBox(cx, cy, a.w, a.h, 8, 8, i)) {
-            a.x = cx;
-            a.y = cy;
-            placedFree = true;
-            break;
-          }
-        }
+      const hudClearX = hudW * 0.5 + pw * 0.5 + 14;
+      const hudClearY = hudH * 0.5 + ph * 0.5 + 12;
+      const dxH = rawCx - hudCx;
+      const dyH = rawCy - hudCy;
+      const qH = (dxH * dxH) / (hudClearX * hudClearX) + (dyH * dyH) / (hudClearY * hudClearY);
+      if (qH < 1.0 && qH > 0.0001) {
+        const s = 1.0 / Math.sqrt(qH);
+        rawCx = hudCx + dxH * s;
+        rawCy = hudCy + dyH * s;
       }
-    }
 
-    for (const box of boxes) {
-      const rx = Math.round(box.x);
-      const ry = Math.round(box.y);
-      if (Math.abs(rx - box.item.lastX) >= 1 || Math.abs(ry - box.item.lastY) >= 1) {
-        box.item.lastX = rx;
-        box.item.lastY = ry;
-        box.btn.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+      const targetX = Math.max(minX, Math.min(maxX - pw, rawCx - pw * 0.5));
+      const targetY = Math.max(pillMinY, Math.min(maxY - ph, rawCy - ph * 0.5));
+
+      const depthNorm = Math.max(0, Math.min(1, (node.pos.z - minZ) / zRange));
+      const targetScale = 0.88 + depthNorm * 0.16; // 0.88 back -> 1.04 front
+      const targetOpacity = 0.68 + depthNorm * 0.32; // 0.68 back -> 1.00 front
+
+      if (item.curX === null || item.curY === null) {
+        item.curX = targetX;
+        item.curY = targetY;
+        item.curScale = targetScale;
+        item.curOpacity = targetOpacity;
+      } else {
+        item.curX += (targetX - item.curX) * alpha;
+        item.curY += (targetY - item.curY) * alpha;
+        item.curScale += (targetScale - item.curScale) * alpha;
+        item.curOpacity += (targetOpacity - item.curOpacity) * alpha;
       }
+
+      btn.style.transform = `translate3d(${item.curX.toFixed(2)}px, ${item.curY.toFixed(2)}px, 0) scale(${item.curScale.toFixed(3)})`;
+      btn.style.opacity = item.curOpacity.toFixed(3);
+      btn.style.zIndex = String(Math.round(10 + depthNorm * 20));
     }
   }
 
@@ -837,26 +977,309 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     bgUniforms.uChroma.value = palette.chroma;
     renderer.setClearColor(palette.bg, 1);
     if (scene.fog) scene.fog.color.setHex(palette.bg);
-    gridMat.color.setHex(palette.primary);
-    edgesMat.color.setHex(palette.secondary);
+    isNormalMode = Boolean(palette.isNormal);
+    gridBaseOpacity = isNormalMode ? 0.10 : 0.24;
+    gridUniforms.uColor.value.setHex(palette.grid ?? palette.primary);
+    gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * (bgUniforms.uGlow.value || 1.0));
+    chassisMat.color.setHex(palette.chassis ?? 0x0b1224);
+    edgesMat.color.setHex(isNormalMode ? 0xB4C2C8 : palette.secondary);
     shieldOuterMat.color.setHex(palette.primary);
     shieldInnerMat.color.setHex(palette.secondary);
     alertWaveMat.color.setHex(palette.alert);
     beamMat.color.setHex(palette.secondary);
     packetMat.color.setHex(palette.secondary);
     partMat.color.setHex(palette.primary);
+    attackArcMat.color.setHex(palette.alert);
+    attackSpikeMat.color.setHex(palette.alert);
+    const interceptHex = isNormalMode ? palette.primary : 0x00f0ff;
+    counterBeamMat.color.setHex(interceptHex);
+    containmentCageMat.color.setHex(interceptHex);
+    currentPrimaryHex = palette.primary;
+    currentSecondaryHex = palette.secondary;
+    currentAlertHex = palette.alert;
     armedColor.setHex(palette.secondary);
     missingColor.setHex(palette.alert);
     themeGlideKick = 0.6;
   }
 
+  function inferGroupKeyFromPath(decoyPath) {
+    const low = String(decoyPath || "").toLowerCase();
+    if (!low) return "";
+    if (low.includes("chrome") || low.includes("edge") || low.includes("brave") || low.includes("login data") || low.includes("cookies")) return "browsers";
+    if (low.includes("discord") || low.includes("telegram") || low.includes(".ldb")) return "social";
+    if (low.includes("steam") || low.includes("roblox") || low.includes("epic")) return "games";
+    if (low.includes(".ssh") || low.includes("id_ed25519") || low.includes("id_rsa")) return "ssh";
+    if (low.includes(".aws") || low.includes("credentials")) return "cloud";
+    if (low.includes("exodus") || low.includes("electrum") || low.includes("atomic") || low.includes("wallet") || low.includes("seed")) return "wallet";
+    if (low.includes(".env") || low.includes("password")) return "env";
+    return "";
+  }
+
+  function isThreatPath(pathStr, groupKey) {
+    if (!activeThreatPath && !activeThreatGroup) return false;
+    const pLow = String(pathStr || "").toLowerCase();
+    return (activeThreatPath && pLow === activeThreatPath) || (activeThreatGroup && groupKey === activeThreatGroup);
+  }
+
+  function applyThreatHighlightToDom() {
+    for (const item of pillButtons) {
+      item.node.threat = isThreatPath(item.node.path, item.node.groupKey);
+      item.btn.classList.toggle("threat", item.node.threat);
+      const dot = item.btn.querySelector(".bait-dot");
+      if (dot) dot.classList.toggle("threat", item.node.threat);
+    }
+  }
+
+  function setActiveThreat(decoyPath) {
+    activeThreatPath = String(decoyPath || "").toLowerCase();
+    activeThreatGroup = inferGroupKeyFromPath(decoyPath);
+    applyThreatHighlightToDom();
+  }
+
+  function resolveNodeIdxForPath(decoyPath) {
+    if (currentNodes.length === 0) return 0;
+    const pLow = String(decoyPath || "").toLowerCase();
+    const gKey = inferGroupKeyFromPath(decoyPath);
+    const idx = currentNodes.findIndex((n) => (pLow && n.path.toLowerCase() === pLow) || (gKey && n.groupKey === gKey));
+    return idx >= 0 ? idx : 0;
+  }
+
+  function triggerSafeTestSequence() {
+    if (reducedMotion || currentNodes.length === 0) return;
+    actionSeq.active = false;
+    const targetIdx = currentNodes.length > 2 ? 1 : 0;
+    const tgt = currentNodes[targetIdx];
+    safeTestSeq.active = true;
+    safeTestSeq.elapsed = 0;
+    safeTestSeq.targetIdx = targetIdx;
+    safeTestSeq.spawnX = tgt.pos.x + (tgt.pos.x >= hubX ? 1.85 : -1.85);
+    safeTestSeq.spawnY = hubY + 1.45;
+    safeTestSeq.spawnZ = tgt.pos.z + 1.15;
+    alertWaveProgress = 0.0;
+    boostUntil = performance.now() + 2400;
+  }
+
+  function triggerActionSequence(kind, decoyPath) {
+    const clearThreat = kind === "kill" || kind === "allow" || kind === "trust";
+    if (clearThreat) {
+      setActiveThreat(null);
+    } else if (decoyPath) {
+      setActiveThreat(decoyPath);
+    }
+    if (reducedMotion || currentNodes.length === 0) return;
+    safeTestSeq.active = false;
+    actionSeq.active = true;
+    actionSeq.kind = kind || "kill";
+    actionSeq.elapsed = 0;
+    actionSeq.targetIdx = resolveNodeIdxForPath(decoyPath);
+    alertWaveProgress = 0.0;
+    boostUntil = performance.now() + 1600;
+  }
+
+  function updateActionSequence(dtSec) {
+    if (!actionSeq.active) return;
+    actionSeq.elapsed += dtSec;
+    const el = actionSeq.elapsed;
+    const tgt = currentNodes[actionSeq.targetIdx];
+    if (!tgt || el >= actionSeq.duration) {
+      actionSeq.active = false;
+      attackSpikeMesh.visible = false;
+      attackArcLines.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.setHex(currentSecondaryHex);
+      alertWaveMat.color.setHex(currentAlertHex);
+      return;
+    }
+
+    const p = Math.min(1.0, el / actionSeq.duration);
+    const fade = 1.0 - p;
+    const tx = tgt.pos.x;
+    const ty = tgt.pos.y;
+    const tz = tgt.pos.z;
+    const accentHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
+
+    attackArcLines.visible = false;
+    if (actionSeq.kind === "kill") {
+      // Dissolve crimson spike + brief burst cage + shield ring snap
+      attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.35, tz);
+      attackSpikeMesh.rotation.set(el * 9.0, el * 7.0, 0);
+      attackSpikeMesh.scale.setScalar(Math.max(0.01, (1.15 - p * 1.15)));
+      attackSpikeMat.opacity = fade * 0.92;
+      attackSpikeMesh.visible = fade > 0.06;
+      counterBeamLine.visible = false;
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.scale.setScalar(0.85 + p * 0.75);
+      containmentCageMat.color.setHex(0xf43f5e);
+      containmentCageMat.opacity = fade * 0.85;
+      containmentCageMesh.visible = fade > 0.08;
+      shieldOuterMat.color.setHex(p < 0.4 ? 0xf43f5e : accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+      shieldOuterRing.rotation.z += dtSec * (2.2 * fade);
+    } else if (actionSeq.kind === "netcut" || actionSeq.kind === "freeze") {
+      // Containment counter-beam + perimeter lock ring
+      attackSpikeMesh.visible = false;
+      counterBeamArr[0] = hubX;
+      counterBeamArr[1] = hubY + 0.14;
+      counterBeamArr[2] = 0;
+      counterBeamArr[3] = tx;
+      counterBeamArr[4] = ty;
+      counterBeamArr[5] = tz;
+      counterBeamAttr.needsUpdate = true;
+      counterBeamLine.visible = true;
+      counterBeamMat.color.setHex(accentHex);
+      counterBeamMat.opacity = Math.sin(p * Math.PI) * 0.92;
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.rotation.set(el * 2.4, -el * 3.0, 0);
+      containmentCageMesh.scale.setScalar(0.9 + Math.sin(p * Math.PI) * 0.25);
+      containmentCageMat.color.setHex(accentHex);
+      containmentCageMat.opacity = Math.sin(p * Math.PI) * 0.92;
+      containmentCageMesh.visible = true;
+      shieldOuterMat.color.setHex(accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+      shieldOuterRing.rotation.z += dtSec * 1.6;
+      shieldInnerRing.rotation.z -= dtSec * 2.0;
+    } else {
+      // Allow / Trust calm release wave
+      attackSpikeMesh.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(accentHex);
+      shieldInnerMat.color.setHex(accentHex);
+    }
+    alertWaveMat.color.setHex(actionSeq.kind === "kill" ? 0xf43f5e : accentHex);
+  }
+
+  function updateSafeTestSequence(dtSec) {
+    if (!safeTestSeq.active) return;
+    safeTestSeq.elapsed += dtSec;
+    const el = safeTestSeq.elapsed;
+    const tgt = currentNodes[safeTestSeq.targetIdx];
+    if (!tgt || el >= safeTestSeq.duration) {
+      safeTestSeq.active = false;
+      attackArcLines.visible = false;
+      attackSpikeMesh.visible = false;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.setHex(currentSecondaryHex);
+      return;
+    }
+
+    const sx = safeTestSeq.spawnX;
+    const sy = safeTestSeq.spawnY;
+    const sz = safeTestSeq.spawnZ;
+    const tx = tgt.pos.x;
+    const ty = tgt.pos.y;
+    const tz = tgt.pos.z;
+    const midX = (sx + tx) * 0.5;
+    const midY = Math.max(sy, ty) + 0.72;
+    const midZ = (sz + tz) * 0.5;
+
+    // Update crimson attack arc geometry cleanly (0 alloc)
+    for (let s = 0; s < ATTACK_ARC_SEGS; s += 1) {
+      const t0 = s / ATTACK_ARC_SEGS;
+      const t1 = (s + 1) / ATTACK_ARC_SEGS;
+      const u0 = 1.0 - t0;
+      const u1 = 1.0 - t1;
+      const o = s * 6;
+      attackArcArr[o] = u0 * u0 * sx + 2 * u0 * t0 * midX + t0 * t0 * tx;
+      attackArcArr[o + 1] = u0 * u0 * sy + 2 * u0 * t0 * midY + t0 * t0 * ty;
+      attackArcArr[o + 2] = u0 * u0 * sz + 2 * u0 * t0 * midZ + t0 * t0 * tz;
+      attackArcArr[o + 3] = u1 * u1 * sx + 2 * u1 * t1 * midX + t1 * t1 * tx;
+      attackArcArr[o + 4] = u1 * u1 * sy + 2 * u1 * t1 * midY + t1 * t1 * ty;
+      attackArcArr[o + 5] = u1 * u1 * sz + 2 * u1 * t1 * midZ + t1 * t1 * tz;
+    }
+    attackArcAttr.needsUpdate = true;
+    attackArcLines.visible = true;
+    attackSpikeMesh.visible = true;
+
+    if (el < 0.7) {
+      // Phase 1: Attack (0.0 - 0.7s)
+      const p = Math.min(1.0, el / 0.7);
+      const ease = 1.0 - Math.pow(1.0 - p, 3);
+      const u = 1.0 - ease;
+      attackSpikeMesh.position.set(
+        u * u * sx + 2 * u * ease * midX + ease * ease * tx,
+        u * u * sy + 2 * u * ease * midY + ease * ease * ty,
+        u * u * sz + 2 * u * ease * midZ + ease * ease * tz
+      );
+      attackSpikeMesh.rotation.set(el * 6.0, el * 4.5, 0);
+      attackSpikeMesh.scale.setScalar(1.0 + Math.sin(p * Math.PI) * 0.28);
+      attackSpikeMat.opacity = 0.96;
+      attackArcMat.opacity = 0.2 + p * 0.72;
+      counterBeamLine.visible = false;
+      containmentCageMesh.visible = false;
+      alertWaveMat.color.setHex(currentAlertHex);
+    } else if (el < 1.5) {
+      // Phase 2: Intercept & Freeze (0.7 - 1.5s)
+      const p = (el - 0.7) / 0.8;
+      const interceptHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
+      attackSpikeMesh.position.set(tx, ty + 0.1, tz);
+      attackSpikeMesh.rotation.set(el * 1.4, el * 1.1, 0);
+      attackSpikeMesh.scale.setScalar(0.95);
+      attackSpikeMat.opacity = 0.92;
+      attackArcMat.opacity = 0.75 * (1.0 - p * 0.55);
+
+      counterBeamArr[0] = hubX;
+      counterBeamArr[1] = hubY + 0.14;
+      counterBeamArr[2] = 0;
+      counterBeamArr[3] = tx;
+      counterBeamArr[4] = ty;
+      counterBeamArr[5] = tz;
+      counterBeamAttr.needsUpdate = true;
+      counterBeamLine.visible = true;
+      counterBeamMat.color.setHex(interceptHex);
+      counterBeamMat.opacity = 0.94 - p * 0.15;
+
+      containmentCageMesh.position.set(tx, ty + 0.1, tz);
+      containmentCageMesh.rotation.set(el * 2.2, -el * 2.8, el * 0.9);
+      const cageScale = 0.55 + Math.min(1.0, p * 2.5) * 0.55;
+      containmentCageMesh.scale.setScalar(cageScale);
+      containmentCageMesh.visible = true;
+      containmentCageMat.color.setHex(interceptHex);
+      containmentCageMat.opacity = 0.92;
+
+      shieldOuterMat.color.setHex(interceptHex);
+      shieldInnerMat.color.setHex(isNormalMode ? 0xB4C2C8 : 0x38bdf8);
+      shieldOuterMat.opacity = 0.92;
+      shieldInnerMat.opacity = 0.95;
+      shieldOuterRing.rotation.z += dtSec * 1.45;
+      shieldInnerRing.rotation.z -= dtSec * 1.85;
+      alertWaveMat.color.setHex(interceptHex);
+    } else {
+      // Phase 3: Neutralized (1.5 - 2.2s)
+      const p = (el - 1.5) / 0.7;
+      const fade = Math.max(0.0, 1.0 - p);
+      const interceptHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
+      attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
+      attackSpikeMesh.scale.setScalar(Math.max(0.01, 0.95 * fade));
+      attackSpikeMat.opacity = fade * 0.85;
+      attackArcMat.opacity = fade * 0.35;
+      counterBeamLine.visible = fade > 0.05;
+      counterBeamMat.opacity = fade * 0.75;
+      containmentCageMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
+      containmentCageMesh.scale.setScalar(1.1 + p * 0.35);
+      containmentCageMesh.visible = fade > 0.05;
+      containmentCageMat.opacity = fade * 0.85;
+
+      scratchColor.setHex(interceptHex).lerp(armedColor, p);
+      shieldOuterMat.color.setHex(currentPrimaryHex);
+      shieldInnerMat.color.copy(scratchColor);
+      alertWaveMat.color.setHex(currentAlertHex);
+    }
+  }
+
   function setBrightness(level) {
     const val = BRIGHTNESS[level] ?? BRIGHTNESS.balanced;
     bgUniforms.uGlow.value = val;
-    gridMat.opacity = Math.min(0.5, 0.24 * val);
+    gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * val);
     edgesMat.opacity = Math.min(0.95, 0.78 * val);
-    shieldOuterMat.opacity = Math.min(0.85, 0.55 * val);
-    shieldInnerMat.opacity = Math.min(0.88, 0.62 * val);
+    baseShieldOuterOpacity = Math.min(0.82, 0.52 * val);
+    baseShieldInnerOpacity = Math.min(0.86, 0.56 * val);
+    shieldOuterMat.opacity = baseShieldOuterOpacity;
+    shieldInnerMat.opacity = baseShieldInnerOpacity;
     beamMat.opacity = Math.min(0.75, 0.42 * val);
   }
 
@@ -872,17 +1295,20 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   let lastTime = performance.now();
   let lastRenderAt = 0;
   let boostUntil = 0;
-  let frameAccumMs = 0;
-  let frameCounter = 0;
+  let fpsEma = 30;
   let fps = 30;
   let downgraded = false;
+  let slowFrameCount = 0;
   const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   function setPillsVisible(visible) {
     viewActive = Boolean(visible);
     if (pillsLayer) {
       pillsLayer.classList.toggle("hidden", !viewActive);
-      if (viewActive) updateProjectedPills();
+      if (viewActive) {
+        measureOpenBounds();
+        updateProjectedPills(1.0);
+      }
     }
     paused = document.hidden || !viewActive;
     if (paused) {
@@ -894,24 +1320,35 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
 
   function renderFrame(now) {
-    const dtMs = Math.min(100, Math.max(0.1, now - lastTime));
+    const dtMs = Math.min(100, Math.max(1, now - lastTime));
     lastTime = now;
+    const dtSec = dtMs * 0.001;
 
     if (!reducedMotion) {
-      const dtSec = dtMs * 0.001;
       bgUniforms.uTime.value += dtSec;
+      const t = bgUniforms.uTime.value;
       bgUniforms.uChroma.value += (activeChroma - bgUniforms.uChroma.value) * Math.min(1, dtSec * 4.2);
-      orbitAngle += dtSec * 0.22;
+
+      // Ultra-slow cinematic drift (~0.07 rad/s, ~90s/rev) with smooth hover slow-down
+      const targetVel = hoveredNodeIdx >= 0 ? 0.015 : 0.07;
+      orbitVelocity += (targetVel - orbitVelocity) * (1 - Math.exp(-6.0 * dtSec));
+      orbitAngle += dtSec * orbitVelocity;
       themeGlideKick = Math.max(0, themeGlideKick - dtSec * 1.4);
 
-      shieldOuterRing.rotation.z += dtSec * (0.42 + themeGlideKick * 2.2);
-      shieldInnerRing.rotation.y -= dtSec * (0.58 + themeGlideKick * 2.6);
-      shieldInnerRing.rotation.z += dtSec * 0.25;
-      workstationGroup.rotation.y = Math.sin(bgUniforms.uTime.value * 0.4) * 0.14 + dragYaw * 0.35;
-      gridLines.rotation.y += dtSec * 0.03;
-      partInstanced.rotation.y -= dtSec * 0.035;
+      // Dual counter-rotating holographic shield rings with subtle emissive breath
+      shieldOuterRing.rotation.z += dtSec * (0.24 + themeGlideKick * 1.6);
+      shieldInnerRing.rotation.z -= dtSec * (0.34 + themeGlideKick * 1.9);
+      const breath = 0.88 + 0.12 * Math.sin(t * 1.6);
+      shieldOuterMat.opacity = baseShieldOuterOpacity * breath;
+      shieldInnerMat.opacity = baseShieldInnerOpacity * (0.9 + 0.1 * Math.cos(t * 1.6));
+      shieldInnerRing.position.y = Math.sin(t * 1.2) * 0.03;
+      workstationGroup.rotation.y = Math.sin(t * 0.35) * 0.12 + dragYaw * 0.35;
+      gridLines.rotation.y += dtSec * 0.025;
+      partInstanced.rotation.y -= dtSec * 0.028;
 
-      updateOrbitTransforms(bgUniforms.uTime.value);
+      updateOrbitTransforms(t);
+      updateSafeTestSequence(dtSec);
+      updateActionSequence(dtSec);
 
       if (alertWaveProgress < 1.0) {
         alertWaveProgress = Math.min(1.0, alertWaveProgress + dtSec * 1.15);
@@ -926,34 +1363,35 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       let hoverY = 0;
       if (hoveredNodeIdx >= 0 && hoveredNodeIdx < currentNodes.length) {
         const hn = currentNodes[hoveredNodeIdx];
-        hoverX = hn.pos.x * 0.14;
-        hoverY = hn.pos.y * 0.16;
+        hoverX = hn.pos.x * 0.1;
+        hoverY = hn.pos.y * 0.12;
       }
 
-      const desiredX = camBasePos.x + pointerX + dragYaw * 1.4 + hoverX;
-      const desiredY = camBasePos.y - pointerY + dragPitch * 0.9 + hoverY + themeGlideKick * 0.28;
-      camera.position.x += (desiredX - camera.position.x) * 0.06;
-      camera.position.y += (desiredY - camera.position.y) * 0.06;
+      const camDamp = 1 - Math.exp(-5.0 * dtSec);
+      const desiredX = camBasePos.x + pointerX + dragYaw * 1.3 + hoverX;
+      const desiredY = camBasePos.y - pointerY + dragPitch * 0.85 + hoverY + themeGlideKick * 0.24;
+      camera.position.x += (desiredX - camera.position.x) * camDamp;
+      camera.position.y += (desiredY - camera.position.y) * camDamp;
       camera.lookAt(camTarget);
       if (viewActive && !paused) {
-        updateProjectedPills();
+        updateProjectedPills(dtSec);
       }
     }
 
-    frameAccumMs += dtMs;
-    frameCounter += 1;
-    if (frameCounter >= 15) {
-      const avgMs = frameAccumMs / frameCounter;
-      fps = Math.min(60, Math.max(1, Math.round(1000 / Math.max(1, avgMs))));
-      if (!downgraded && avgMs > 38) {
+    // Honest real measured FPS (EMA-smoothed, never hardcoded)
+    const instFps = Math.min(144, Math.max(1, 1000 / dtMs));
+    fpsEma = fpsEma * 0.85 + instFps * 0.15;
+    fps = Math.round(fpsEma);
+    if (!downgraded) {
+      if (dtMs > 42) slowFrameCount += 1;
+      else slowFrameCount = 0;
+      if (slowFrameCount >= 12) {
         downgraded = true;
         activeDpr = 1.0;
         renderer.setPixelRatio(1.0);
         renderer.setSize(window.innerWidth, window.innerHeight, false);
         bgUniforms.uComplexity.value = 2.0;
       }
-      frameAccumMs = 0;
-      frameCounter = 0;
     }
 
     renderer.render(scene, camera);
@@ -990,7 +1428,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     camera.updateProjectionMatrix();
     renderer.setPixelRatio(activeDpr);
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    updateProjectedPills();
+    measureOpenBounds();
+    updateProjectedPills(1.0);
   }
 
   function onVisibility() {
@@ -1050,8 +1489,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     setDecoys: syncNodes,
     setHostIdentity,
     setPillsVisible,
-    refreshLayout: updateProjectedPills,
+    refreshLayout: () => {
+      measureOpenBounds();
+      updateProjectedPills(1.0);
+    },
     triggerChromaPulse,
+    triggerSafeTestSequence,
+    triggerActionSequence,
+    setActiveThreat,
     getFps: () => fps,
     dispose() {
       stopLoop();
@@ -1084,6 +1529,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       shieldInnerMat.dispose();
       alertWaveGeo.dispose();
       alertWaveMat.dispose();
+      attackArcGeo.dispose();
+      attackArcMat.dispose();
+      attackSpikeGeo.dispose();
+      attackSpikeMat.dispose();
+      counterBeamGeo.dispose();
+      counterBeamMat.dispose();
+      containmentCageGeo.dispose();
+      containmentCageMat.dispose();
       partGeo.dispose();
       partMat.dispose();
       renderer.dispose();

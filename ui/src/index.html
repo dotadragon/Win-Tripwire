@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#060911" />
+  <meta name="theme-color" content="#0C0C0E" />
   <title>Win-Tripwire — Decoy Perimeter</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23060911'/%3E%3Cpath d='M16 4L27 9V17C27 22.8 22.1 27.1 16 28.5C9.9 27.1 5 22.8 5 17V9L16 4Z' fill='none' stroke='%233b82f6' stroke-width='2.2'/%3E%3Cpolygon points='16,10 21,16 16,22 11,16' fill='%230ea5e9'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230C0C0E'/%3E%3Cpath d='M16 4L27 9V17C27 22.8 22.1 27.1 16 28.5C9.9 27.1 5 22.8 5 17V9L16 4Z' fill='none' stroke='%23FAFAFA' stroke-width='2.2'/%3E%3Cpolygon points='16,10 21,16 16,22 11,16' fill='%23FAFAFA'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/app.css" />
   <script defer src="/app.js"></script>
 </head>
@@ -68,7 +68,8 @@
       </div>
     </aside>
 
-    <main class="stage" id="mainStage" data-loading="true">
+    <div class="main-scroll" id="mainScroll">
+      <main class="stage" id="mainStage" data-loading="true">
       <div class="top-utility-bar">
         <div class="toast-banner" id="toastBanner" role="status" aria-live="polite"></div>
         <div class="theme-mode-switch" role="group" aria-label="Console theme">
@@ -453,7 +454,7 @@
                   </button>
                   <button type="button" class="glass-card tier-card" data-tier="strict">
                     <strong>Strict</strong>
-                    <span>High-sensitivity alerting across all decoys &amp; ghost-open checks.</span>
+                    <span>Instant process-tree freeze + automatic WFP outbound cut &amp; ghost-open checks.</span>
                   </button>
                 </div>
 
@@ -530,7 +531,7 @@
               <p class="muted">Loopback Stratum listener binds locally on demand and attributes connecting PIDs via GetExtendedTcpTable.</p>
               <dl class="kv-list">
                 <div><dt>Active Loopback Socket</dt><dd class="mono" id="netshieldAddr">Inactive</dd></div>
-                <div><dt>Outbound Network Guard</dt><dd class="mono">Telemetry-only (no kernel WFP filter driver)</dd></div>
+                <div><dt>Outbound Network Guard</dt><dd class="mono">WFP ALE_AUTH_CONNECT V4/V6 per-app block (Strict / matrix, failsafe Release)</dd></div>
               </dl>
             </div>
           </section>
@@ -607,12 +608,15 @@
           </section>
 
           <section id="sub-display" class="settings-section" data-section="display">
-            <h2 class="section-heading">Display &amp; Theme</h2>
+            <div class="card-head">
+              <h2 class="section-heading">Display &amp; Theme</h2>
+              <button type="button" class="btn-secondary btn-compact" id="replayTourBtn">Replay Welcome Tour</button>
+            </div>
             <div class="themes-grid">
               <button type="button" class="glass-card theme-card" data-theme-card="normal">
                 <span class="swatch swatch-blue" aria-hidden="true"></span>
-                <strong>Normal (Obsidian)</strong>
-                <span>Crisp Electric Blue dark security console</span>
+                <strong>Normal (Graphite Mono)</strong>
+                <span>Pure zinc monochrome palette with crisp neutral telemetry</span>
               </button>
               <button type="button" class="glass-card theme-card" data-theme-card="edgerunners">
                 <span class="swatch swatch-edge" aria-hidden="true"></span>
@@ -646,6 +650,7 @@
         </div>
       </section>
     </main>
+    </div>
   </div>
 
   <dialog id="previewModal" class="glass-card modal-dialog" aria-labelledby="previewModalTitle">
@@ -657,6 +662,59 @@
       <button type="button" class="btn-secondary" id="closePreviewBtn">Close</button>
     </div>
     <pre id="previewModalCode" class="mono preview-code"></pre>
+  </dialog>
+
+  <dialog id="incidentActionModal" class="glass-card modal-dialog incident-modal" aria-labelledby="incidentModalTitle">
+    <div class="card-head">
+      <div>
+        <span class="status-tag degraded" id="incidentModalSeverity">CRITICAL CONTAINMENT ALERT</span>
+        <h2 id="incidentModalTitle">Decoy Trap Triggered</h2>
+      </div>
+      <button type="button" class="btn-secondary btn-compact" id="incidentModalCloseBtn">Close</button>
+    </div>
+
+    <div class="incident-modal-state-row">
+      <span class="incident-state-badge mono" id="incidentModalFreezeBadge">ALERT</span>
+      <span class="incident-state-badge mono" id="incidentModalNetBadge">NETWORK ACTIVE</span>
+      <span class="mono muted" id="incidentModalLatency">Latency —</span>
+    </div>
+
+    <dl class="kv-list">
+      <div><dt>Offending Process</dt><dd class="mono" id="incidentModalProc">—</dd></div>
+      <div><dt>PID / Start Time</dt><dd class="mono" id="incidentModalPid">—</dd></div>
+      <div><dt>Signer / SHA-256</dt><dd class="mono break-all" id="incidentModalSigSha">—</dd></div>
+      <div><dt>Full Executable Path</dt><dd class="mono break-all" id="incidentModalExePath">—</dd></div>
+      <div><dt>Bait Touched</dt><dd class="mono break-all" id="incidentModalBaitPath">—</dd></div>
+    </dl>
+
+    <div id="incidentActionFeedback" class="incident-action-feedback hidden" role="status" aria-live="polite"></div>
+
+    <div class="incident-modal-actions">
+      <button type="button" class="btn-danger btn-lg" id="modalKillProcessBtn">Kill Process Tree</button>
+      <button type="button" class="btn-secondary btn-lg" id="modalKeepFrozenBtn">Keep Frozen</button>
+      <button type="button" class="btn-primary btn-lg" id="modalToggleNetworkBtn">Cut Network (WFP)</button>
+      <button type="button" class="btn-secondary btn-lg" id="modalAllowOnceBtn">Allow Once</button>
+    </div>
+
+    <div class="incident-modal-footer">
+      <button type="button" class="btn-secondary btn-compact" id="modalTrustProcBtn">Trust App</button>
+      <button type="button" class="btn-secondary btn-compact" id="modalInspectFullBtn">View Full Report</button>
+    </div>
+  </dialog>
+
+  <dialog id="welcomeTourModal" class="glass-card modal-dialog welcome-tour-modal" aria-labelledby="tourStepTitle">
+    <div class="tour-header">
+      <span class="tour-kicker mono" id="tourStepCounter">STEP 1 / 6</span>
+      <button type="button" class="btn-secondary btn-compact" id="tourSkipBtn">Skip Tour</button>
+    </div>
+    <div class="tour-dots" id="tourDots" role="tablist" aria-label="Welcome Tour Steps"></div>
+    <h2 id="tourStepTitle" class="tour-title">System Ready Check</h2>
+    <p id="tourStepBody" class="tour-body"></p>
+    <div id="tourStepInteractive" class="tour-interactive"></div>
+    <div class="tour-footer">
+      <button type="button" class="btn-secondary" id="tourBackBtn">Back</button>
+      <button type="button" class="btn-primary" id="tourNextBtn">Next</button>
+    </div>
   </dialog>
 </body>
 </html>

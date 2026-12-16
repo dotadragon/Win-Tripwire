@@ -1,9 +1,4 @@
-mod attribution;
-mod audit;
-mod decoys;
-mod heuristics;
-mod monitor;
-mod response;
+use tripwire_core::{audit, decoys, monitor, response};
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -70,23 +65,8 @@ fn system32_schtasks() -> PathBuf {
     sys_root.join("System32").join("schtasks.exe")
 }
 
-fn locate_tray_app_exe() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    let exe_dir = exe.parent()?;
-    let candidates = [
-        exe_dir.join("Win-Tripwire.exe"),
-        exe_dir.parent().map(|p| p.join("Win-Tripwire.exe")).unwrap_or_default(),
-        exe_dir.join("dist").join("Win-Tripwire.exe"),
-        exe_dir
-            .parent()
-            .map(|p| p.join("dist").join("Win-Tripwire.exe"))
-            .unwrap_or_default(),
-    ];
-    candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())
-}
-
 fn register_tray_autostart_task() -> Option<String> {
-    let app_exe = locate_tray_app_exe()?;
+    let app_exe = response::locate_tray_app_exe()?;
     let schtasks = system32_schtasks();
     if !schtasks.is_file() {
         return None;

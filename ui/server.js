@@ -156,20 +156,22 @@ const SYNTHETIC_PREVIEWS = {
 
 function buildDefaultTargetDecoys(userProfile, appdata, localAppdata) {
   const specs = [
-    [path.join(localAppdata, "Google", "Chrome", "User Data", "Profile 23", "Login Data"), "browser-chrome", "Chrome profile"],
-    [path.join(localAppdata, "Microsoft", "Edge", "User Data", "Profile 23", "Login Data"), "browser-edge", "Edge profile"],
-    [path.join(appdata, "discord", "Local Storage", "leveldb", "000005.ldb"), "discord-token", "Discord token"],
+    [path.join(localAppdata, "Google", "Chrome", "User Data", "Profile 0", "Login Data"), "browser-chrome", "Chrome profile"],
+    [path.join(localAppdata, "Microsoft", "Edge", "User Data", "Profile 0", "Login Data"), "browser-edge", "Edge profile"],
+    [path.join(localAppdata, "BraveSoftware", "Brave-Browser", "User Data", "Profile 0", "Login Data"), "browser-brave", "Brave profile"],
+    [path.join(appdata, "discord", "Local Storage", "leveldb", "000001.ldb"), "discord-token", "Discord token"],
     [path.join(localAppdata, "WinTripwireBaits", "Steam", "loginusers.vdf"), "steam-session", "Steam session"],
-    [path.join(localAppdata, "EpicGamesLauncher", "Saved", "Config", "Windows", "GameUserSettings_backup.ini"), "epic-session", "Epic Games"],
-    [path.join(userProfile, "Documents", "passwords_backup.txt"), "social-passwords", "Social logins"],
-    [path.join(appdata, "Telegram Desktop", "tdata", "key_datas_backup"), "telegram-session", "Telegram tdata"],
-    [path.join(localAppdata, "Roblox", "LocalStorage", "robloxcookies_backup.dat"), "roblox-cookie", "Roblox session"],
-    [path.join(userProfile, ".ssh", "id_ed25519_backup"), "ssh-key", "SSH backup key"],
-    [path.join(userProfile, ".aws", "credentials_backup"), "cloud-creds", "AWS credentials"],
+    [path.join(localAppdata, "EpicGamesLauncher", "Saved", "Config", "Windows", "GameUserSettings.ini"), "epic-session", "Epic Games"],
+    [path.join(userProfile, "Documents", "Passwords.txt"), "social-passwords", "Social logins"],
+    [path.join(appdata, "Telegram Desktop", "tdata", "key_datas"), "telegram-session", "Telegram tdata"],
+    [path.join(localAppdata, "Roblox", "LocalStorage", "robloxcookies.dat"), "roblox-cookie", "Roblox session"],
+    [path.join(userProfile, ".ssh", "id_ed25519"), "ssh-key", "SSH private key"],
+    [path.join(userProfile, ".aws", "credentials"), "cloud-creds", "AWS credentials"],
     [path.join(userProfile, "Documents", ".env.backup"), "env-secrets", "Production .env"],
     [path.join(userProfile, "Documents", "wallet-recovery-backup.txt"), "wallet-notes", "Wallet recovery"],
     [path.join(appdata, "Exodus", "exodus.wallet", "seed.seco"), "wallet-exodus", "Exodus wallet"],
-    [path.join(appdata, "Electrum", "wallets", "default_wallet_backup"), "wallet-electrum", "Electrum wallet"],
+    [path.join(appdata, "Electrum", "wallets", "default_wallet"), "wallet-electrum", "Electrum wallet"],
+    [path.join(appdata, "Atomic", "Local Storage", "leveldb", "000003.ldb"), "wallet-atomic", "Atomic wallet"],
   ];
   return specs.map(([filePath, category, displayLabel]) => {
     const existsOnDisk = fs.existsSync(filePath);
@@ -208,7 +210,9 @@ function readProtectedIpcToken() {
   return null;
 }
 
-function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
+const pipeQueues = new Map();
+
+function sendPipeRequestOnce(pipePath, payloadObj, timeoutMs) {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(pipePath);
     const chunks = [];
@@ -262,11 +266,47 @@ function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
 
     client.on("error", (err) => {
       if (settled) return;
+      if (err && err.code === "EPIPE" && chunks.length > 0) {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            settled = true;
+            clearTimeout(timer);
+            resolve(parsed);
+            return;
+          } catch {
+            // Fall through to reject
+          }
+        }
+      }
       settled = true;
       clearTimeout(timer);
       reject(err);
     });
   });
+}
+
+function sendPipeRequest(pipePath, payloadObj, timeoutMs = 2500) {
+  const prev = pipeQueues.get(pipePath) || Promise.resolve();
+  const task = prev.catch(() => {}).then(async () => {
+    const deadline = Date.now() + timeoutMs;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const rem = Math.max(200, deadline - Date.now());
+      try {
+        return await sendPipeRequestOnce(pipePath, payloadObj, rem);
+      } catch (err) {
+        const retryable =
+          err && (err.code === "EBUSY" || err.code === "ENOENT" || err.code === "EAGAIN");
+        if (!retryable || attempt === 5 || Date.now() + 40 >= deadline) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 35));
+      }
+    }
+  });
+  pipeQueues.set(pipePath, task);
+  return task;
 }
 
 function resolveAgentExe() {
@@ -382,9 +422,15 @@ function normalizeSnapshot(raw, offline) {
   const cal = buildEmptyCalendarSeries();
   const status = raw.status || {};
   const cfg = raw.config || loadLocalConfigFallback();
-  const hostUser = os.userInfo().username || "OPERATOR";
-  const hostName = os.hostname() || "CYBERDECK";
-  const userProfile = process.env.USERPROFILE || path.join("C:\\Users", hostUser);
+  const envUser = os.userInfo().username || "";
+  const userProfile = process.env.USERPROFILE || path.join("C:\\Users", envUser || "OPERATOR");
+  const profileUser = path.basename(userProfile);
+  const pickUser = (u) => {
+    const s = String(u || "").trim();
+    return s && s.toUpperCase() !== "SYSTEM" && !s.endsWith("$") ? s : "";
+  };
+  const hostUser = pickUser(raw.host_user) || pickUser(envUser) || pickUser(profileUser) || "OPERATOR";
+  const hostName = (raw.host_name && String(raw.host_name).trim()) || os.hostname() || "WORKSTATION";
   const appdata = process.env.APPDATA || path.join(userProfile, "AppData", "Roaming");
   const localAppdata = process.env.LOCALAPPDATA || path.join(userProfile, "AppData", "Local");
   const decoys = Array.isArray(raw.decoys)
@@ -446,8 +492,9 @@ function normalizeSnapshot(raw, offline) {
     seen_processes: Array.isArray(raw.seen_processes) ? raw.seen_processes : [],
     learning_days_remaining: raw.learning_days_remaining || 0,
     enforcement_mode: raw.enforcement_mode || "alert_only_telemetry",
-    host_user: os.userInfo().username || "OPERATOR",
-    host_name: os.hostname() || "CYBERDECK",
+    pending_incidents: Array.isArray(raw.pending_incidents) ? raw.pending_incidents : [],
+    host_user: hostUser,
+    host_name: hostName,
     service_offline: Boolean(offline),
   };
 }
@@ -649,6 +696,9 @@ function startUiServer({ openBrowser = true } = {}) {
             "let_go_once",
             "kill_process",
             "release_network",
+            "freeze_process",
+            "cut_network",
+            "ack_incident",
           ]);
           if (writeOps.has(payload.op) && !payload.auth_token) {
             const diskTok = readProtectedIpcToken();

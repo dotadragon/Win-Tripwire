@@ -3,13 +3,13 @@ import { initTripwireScene } from "./scene.js";
 
 const THEME_PALETTES = {
   normal: {
-    accent: "#3B82F6",
-    accentBright: "#38BDF8",
-    accentInk: "#F8FBFF",
-    cyan: "#0EA5E9",
-    magenta: "#EF4444",
-    bg: "#060911",
-    bg2: "#0A101D",
+    accent: "#D6E0E2",
+    accentBright: "#B4C2C8",
+    accentInk: "#182A2B",
+    cyan: "#7C8E90",
+    magenta: "#F43F5E",
+    bg: "#182A2B",
+    bg2: "#182A2B",
     mode: "normal",
   },
   edgerunners: {
@@ -74,7 +74,12 @@ function bootstrapToken() {
 const SESSION_TOKEN = bootstrapToken();
 
 const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const mainScrollEl = document.getElementById("mainScroll");
+const mainStageEl = document.getElementById("mainStage");
+const isCompactLayout = () => window.matchMedia && window.matchMedia("(max-width: 959px)").matches;
 const lenis = new Lenis({
+  wrapper: !isCompactLayout() && mainScrollEl ? mainScrollEl : window,
+  content: !isCompactLayout() && mainStageEl ? mainStageEl : document.documentElement,
   autoRaf: true,
   smoothWheel: !reducedMotion,
   allowNestedScroll: "smooth",
@@ -106,12 +111,18 @@ const state = {
   liveBannerAlert: null,
   lastSeenAlertId: null,
   checklistDone: new Map(),
+  trapTestResults: new Map(),
   selfRepairDismissed: false,
   pollTimer: 0,
   tauriUnlisten: null,
   ws: null,
   wsRetryMs: 1000,
   wsTimer: 0,
+  modalAutoCloseTimer: 0,
+  modalBusy: false,
+  tourStep: 0,
+  tourAutoEvaluated: false,
+  tourSafeResult: "",
   disposed: false,
   soundMuted: localStorage.getItem("tripwire_alert_sound_muted") === "1",
 };
@@ -257,6 +268,34 @@ const els = {
   previewModal: document.getElementById("previewModal"),
   previewModalMeta: document.getElementById("previewModalMeta"),
   previewModalCode: document.getElementById("previewModalCode"),
+  incidentActionModal: document.getElementById("incidentActionModal"),
+  incidentModalSeverity: document.getElementById("incidentModalSeverity"),
+  incidentModalTitle: document.getElementById("incidentModalTitle"),
+  incidentModalFreezeBadge: document.getElementById("incidentModalFreezeBadge"),
+  incidentModalNetBadge: document.getElementById("incidentModalNetBadge"),
+  incidentModalLatency: document.getElementById("incidentModalLatency"),
+  incidentModalProc: document.getElementById("incidentModalProc"),
+  incidentModalPid: document.getElementById("incidentModalPid"),
+  incidentModalExePath: document.getElementById("incidentModalExePath"),
+  incidentModalBaitPath: document.getElementById("incidentModalBaitPath"),
+  modalKillProcessBtn: document.getElementById("modalKillProcessBtn"),
+  modalKeepFrozenBtn: document.getElementById("modalKeepFrozenBtn"),
+  modalToggleNetworkBtn: document.getElementById("modalToggleNetworkBtn"),
+  modalAllowOnceBtn: document.getElementById("modalAllowOnceBtn"),
+  modalTrustProcBtn: document.getElementById("modalTrustProcBtn"),
+  modalInspectFullBtn: document.getElementById("modalInspectFullBtn"),
+  incidentModalCloseBtn: document.getElementById("incidentModalCloseBtn"),
+  incidentActionFeedback: document.getElementById("incidentActionFeedback"),
+  welcomeTourModal: document.getElementById("welcomeTourModal"),
+  tourStepCounter: document.getElementById("tourStepCounter"),
+  tourDots: document.getElementById("tourDots"),
+  tourStepTitle: document.getElementById("tourStepTitle"),
+  tourStepBody: document.getElementById("tourStepBody"),
+  tourStepInteractive: document.getElementById("tourStepInteractive"),
+  tourBackBtn: document.getElementById("tourBackBtn"),
+  tourNextBtn: document.getElementById("tourNextBtn"),
+  tourSkipBtn: document.getElementById("tourSkipBtn"),
+  replayTourBtn: document.getElementById("replayTourBtn"),
 };
 
 const sceneCtrl = initTripwireScene(els.canvas, els.pillsLayer, (baitPath) => {
@@ -365,7 +404,10 @@ function syncHashForState() {
 function switchView(viewName, syncHash = true) {
   state.activeView = viewName;
   for (const b of document.querySelectorAll(".rail-btn")) {
-    b.classList.toggle("active", b.dataset.view === viewName);
+    b.classList.toggle(
+      "active",
+      b.dataset.view === viewName || (viewName === "incident" && b.dataset.view === "history")
+    );
   }
   for (const v of document.querySelectorAll(".view")) {
     v.classList.toggle("active", v.id === `view-${viewName}`);
@@ -376,6 +418,7 @@ function switchView(viewName, syncHash = true) {
     window.requestAnimationFrame(() => sceneCtrl.refreshLayout());
   }
   lenis.scrollTo(0, { immediate: true });
+  if (mainScrollEl) mainScrollEl.scrollTop = 0;
   window.scrollTo(0, 0);
   lenis.resize();
 }
@@ -512,7 +555,7 @@ function updateDialVisual(tier) {
     strict: {
       idx: 2,
       label: "Strict",
-      summary: "Strict: instant freeze + foreground report + optional WFP network cut.",
+      summary: "Strict: instant process-tree freeze + automatic WFP outbound cut + foreground report.",
     },
     custom: {
       idx: 2,
@@ -584,7 +627,7 @@ function renderSparkline(daily30d) {
     circle.setAttribute("cx", c.x.toFixed(1));
     circle.setAttribute("cy", c.y.toFixed(1));
     circle.setAttribute("r", c.p.caught > 0 ? "4.5" : "3");
-    circle.setAttribute("fill", c.p.caught > 0 ? "#38bdf8" : "var(--accent-bright)");
+    circle.setAttribute("fill", c.p.caught > 0 ? "var(--accent)" : "var(--accent-bright)");
     circle.addEventListener("mouseenter", () => {
       els.sparklineTooltip.textContent = `${c.p.date}: ${c.p.harmless} harmless, ${c.p.caught} caught`;
       els.sparklineTooltip.classList.add("visible");
@@ -609,9 +652,9 @@ function renderAutoStartHealth(check) {
   const svcState = check.service_running
     ? `RUNNING · ${check.service_start_type || "AUTO_START"}`
     : `STOPPED · ${check.service_start_type || "UNKNOWN"}`;
-  const trayState = check.scheduled_task_installed
-    ? `Win-Tripwire Tray · ${check.tray_task_schedule || "ONLOGON"}`
-    : "Missing (Run Repair Auto-Start)";
+  const trayState = check.tray_task_schedule === "STEALTH_ON_DEMAND" || !check.tray_task_schedule
+    ? "Stealth Service (No Tray Icon)"
+    : `Win-Tripwire · ${check.tray_task_schedule}`;
   setText(els.upkeepServiceState, svcState);
   setText(els.upkeepTrayTaskState, trayState);
 }
@@ -625,7 +668,6 @@ function renderSelfRepairState(check) {
   const missing = [];
   if (!check.service_running) missing.push("WinTripwire service stopped");
   if (!check.sacl_ok) missing.push("SACL/decoys incomplete");
-  if (IS_TAURI && !check.scheduled_task_installed) missing.push("ONLOGON tray task absent");
   setText(
     els.selfRepairTitle,
     missing.length ? `Protection setup degraded: ${missing.join(", ")}` : "Protection setup needs attention"
@@ -635,6 +677,148 @@ function renderSelfRepairState(check) {
     check.detail || "Run 1-click self-repair or execute `tripwire init` as Administrator."
   );
   els.selfRepairBanner.classList.remove("hidden");
+}
+
+function lockBodyForModal() {
+  state.previewReturnScrollY = mainScrollEl ? mainScrollEl.scrollTop : window.scrollY;
+  document.body.classList.add("modal-open");
+  lenis.stop();
+}
+
+function unlockBodyAfterModal() {
+  document.body.classList.remove("modal-open");
+  lenis.start();
+  if (mainScrollEl) {
+    mainScrollEl.scrollTop = state.previewReturnScrollY || 0;
+  } else {
+    window.scrollTo(0, state.previewReturnScrollY || 0);
+  }
+  if (state.previewReturnFocus && typeof state.previewReturnFocus.focus === "function") {
+    state.previewReturnFocus.focus();
+  }
+}
+
+function clearIncidentAutoCloseTimer() {
+  if (state.modalAutoCloseTimer) {
+    window.clearTimeout(state.modalAutoCloseTimer);
+    state.modalAutoCloseTimer = 0;
+  }
+}
+
+function setIncidentModalFeedback(msg, kind = "success") {
+  const el = els.incidentActionFeedback;
+  if (!el) return;
+  if (!msg) {
+    el.textContent = "";
+    el.className = "incident-action-feedback hidden";
+    return;
+  }
+  el.textContent = msg;
+  el.className = `incident-action-feedback ${kind}`;
+}
+
+function setIncidentModalBusy(activeBtn, busy) {
+  state.modalBusy = Boolean(busy);
+  const btns = [
+    els.modalKillProcessBtn,
+    els.modalKeepFrozenBtn,
+    els.modalToggleNetworkBtn,
+    els.modalAllowOnceBtn,
+    els.modalTrustProcBtn,
+  ];
+  for (const b of btns) {
+    if (!b) continue;
+    if (busy) b.disabled = true;
+  }
+  if (busy && activeBtn) {
+    setText(activeBtn, "Working...");
+  }
+}
+
+function closeIncidentActionModal() {
+  clearIncidentAutoCloseTimer();
+  state.modalBusy = false;
+  if (!els.incidentActionModal) return;
+  if (typeof els.incidentActionModal.close === "function") {
+    if (els.incidentActionModal.open) els.incidentActionModal.close();
+  } else {
+    els.incidentActionModal.removeAttribute("open");
+  }
+  unlockBodyAfterModal();
+}
+
+function syncIncidentActionModalContent(alert) {
+  if (!alert || !els.incidentActionModal) return;
+  const p = alert.process || {};
+  const procPath = p.verified_exe_path || p.event_process_name || "Unknown process";
+  const procName = procPath.split("\\").pop() || procPath;
+  const isFrozen = alert.verdict === "frozen";
+  const isKilled = alert.verdict === "killed";
+  const isLetGo = alert.verdict === "let_go";
+  const isTrusted = alert.verdict === "trusted" || Boolean(alert.trusted);
+  const netCut = Boolean(alert.network_cut);
+  const sev = String(alert.threat?.severity || "alert").toUpperCase();
+
+  setText(els.incidentModalSeverity, `${sev} CONTAINMENT ALERT`);
+  setText(
+    els.incidentModalTitle,
+    isKilled
+      ? `${procName} Terminated`
+      : isTrusted
+        ? `${procName} Trusted`
+        : isFrozen
+          ? `${procName} Frozen`
+          : `Decoy Triggered: ${procName}`
+  );
+  setText(
+    els.incidentModalFreezeBadge,
+    isKilled ? "KILLED" : isTrusted ? "TRUSTED" : isFrozen ? "FROZEN" : isLetGo ? "ALLOWED ONCE" : "ALERT"
+  );
+  setClass(els.incidentModalFreezeBadge, "frozen", isFrozen);
+  setClass(els.incidentModalFreezeBadge, "killed", isKilled);
+  setClass(els.incidentModalFreezeBadge, "trusted", isTrusted || isLetGo);
+  setText(els.incidentModalNetBadge, netCut ? "NETWORK CUT (WFP)" : "NETWORK ACTIVE");
+  setClass(els.incidentModalNetBadge, "netcut", netCut);
+  setText(els.incidentModalLatency, `Detected in ${alert.detection_latency_ms ?? 12} ms`);
+  setText(els.incidentModalProc, procName);
+  setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "exited"}`);
+  const sigText = `${p.signature_status || "Unverified"}${p.exe_sha256 ? ` · ${p.exe_sha256}` : ""}`;
+  setText(document.getElementById("incidentModalSigSha"), sigText);
+  setText(els.incidentModalExePath, procPath);
+  setText(els.incidentModalBaitPath, alert.decoy_path || "—");
+
+  els.modalKillProcessBtn.disabled = state.modalBusy || isKilled;
+  setText(els.modalKillProcessBtn, isKilled ? "✓ Process Killed" : "Kill Process Tree");
+  els.modalKeepFrozenBtn.disabled = state.modalBusy || isKilled || isLetGo || isTrusted;
+  setText(els.modalKeepFrozenBtn, isKilled ? "Process Terminated" : isFrozen ? "Keep Frozen" : "Freeze Process");
+  els.modalToggleNetworkBtn.disabled = state.modalBusy;
+  setText(els.modalToggleNetworkBtn, netCut ? "Release Network (WFP)" : "Cut Network (WFP)");
+  els.modalAllowOnceBtn.disabled = state.modalBusy || isKilled || isLetGo || isTrusted;
+  setText(els.modalAllowOnceBtn, isLetGo ? "✓ Allowed Once" : "Allow Once");
+  els.modalTrustProcBtn.disabled = state.modalBusy || isTrusted;
+  setText(els.modalTrustProcBtn, isTrusted ? "✓ App Trusted" : "Trust App");
+}
+
+function openIncidentActionModal(alert) {
+  if (!alert || !els.incidentActionModal) return;
+  clearIncidentAutoCloseTimer();
+  state.modalBusy = false;
+  state.selectedIncident = alert;
+  state.liveBannerAlert = alert;
+  setIncidentModalFeedback("");
+  syncIncidentActionModalContent(alert);
+  const resolved = alert.verdict === "killed" || alert.verdict === "let_go" || alert.verdict === "trusted";
+  sceneCtrl.setActiveThreat(resolved ? null : alert.decoy_path);
+  if (!els.incidentActionModal.open) {
+    state.previewReturnFocus = document.activeElement;
+    lockBodyForModal();
+    if (typeof els.incidentActionModal.showModal === "function") {
+      els.incidentActionModal.showModal();
+    } else {
+      els.incidentActionModal.setAttribute("open", "");
+    }
+  }
+  sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
 }
 
 function openIncidentDetail(alert) {
@@ -1152,12 +1336,15 @@ function renderSnapshot(snap) {
   }
   setText(els.learnDraftDays, `${state.draftLearningDays}d`);
 
-  const trapsKey = JSON.stringify(TRAPS_META.map((t) => Boolean(cfg[t.cfgKey])));
+  const trapsKey = JSON.stringify(
+    TRAPS_META.map((t) => [Boolean(cfg[t.cfgKey]), state.trapTestResults.get(t.key) || null])
+  );
   if (renderCache.trapsKey !== trapsKey) {
     renderCache.trapsKey = trapsKey;
     els.trapsGrid.replaceChildren();
     for (const trap of TRAPS_META) {
       const enabled = Boolean(cfg[trap.cfgKey]);
+      const lastRes = state.trapTestResults.get(trap.key);
       const card = document.createElement("article");
       card.className = "glass-card trap-card";
       const h = document.createElement("strong");
@@ -1165,6 +1352,11 @@ function renderSnapshot(snap) {
       const d = document.createElement("span");
       d.className = "muted";
       d.textContent = trap.desc;
+      const statusLine = document.createElement("span");
+      statusLine.className = lastRes
+        ? `trap-status ${lastRes.ok ? "accent-text" : "danger-text"}`
+        : "trap-status muted";
+      statusLine.textContent = lastRes ? lastRes.detail : (enabled ? "Armed" : "Off");
       const actions = document.createElement("div");
       actions.className = "trap-actions";
       const toggleBtn = document.createElement("button");
@@ -1172,13 +1364,16 @@ function renderSnapshot(snap) {
       toggleBtn.className = enabled ? "btn-primary" : "btn-secondary";
       toggleBtn.textContent = enabled ? "On" : "Off";
       toggleBtn.addEventListener("click", async () => {
+        toggleBtn.disabled = true;
         try {
           const res = await sendIpc({ op: "set_config", [trap.cfgKey]: !enabled });
           if (res.config) state.snapshot.config = res.config;
+          state.trapTestResults.delete(trap.key);
           renderSnapshot(state.snapshot);
           showToast(`${trap.title} ${!enabled ? "enabled" : "disabled"}.`);
         } catch (err) {
           showToast(err.message, true);
+          toggleBtn.disabled = false;
         }
       });
       const testBtn = document.createElement("button");
@@ -1186,15 +1381,25 @@ function renderSnapshot(snap) {
       testBtn.className = "btn-secondary";
       testBtn.textContent = "Test";
       testBtn.addEventListener("click", async () => {
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing…";
         try {
           const res = await sendIpc({ op: "test_trap", trap: trap.key });
-          showToast(res.detail || `${trap.title} checked.`, !res.ok);
+          const msg = res.detail || `${trap.title} checked.`;
+          state.trapTestResults.set(trap.key, { ok: Boolean(res.ok), detail: msg });
+          renderSnapshot(state.snapshot);
+          showToast(msg, !res.ok);
         } catch (err) {
+          state.trapTestResults.set(trap.key, { ok: false, detail: err.message });
+          renderSnapshot(state.snapshot);
           showToast(err.message, true);
+        } finally {
+          testBtn.disabled = false;
+          testBtn.textContent = "Test";
         }
       });
       actions.append(toggleBtn, testBtn);
-      card.append(h, d, actions);
+      card.append(h, d, statusLine, actions);
       els.trapsGrid.appendChild(card);
     }
   }
@@ -1247,6 +1452,7 @@ function setupSettingsScrollspy() {
       setActiveSubNav(bestKey);
     }
   }, {
+    root: !isCompactLayout() && mainScrollEl ? mainScrollEl : null,
     threshold: [0.05, 0.25, 0.5],
     rootMargin: "-110px 0px -45% 0px",
   });
@@ -1328,41 +1534,154 @@ function wireControls() {
     els.incidentRawReport.classList.toggle("hidden");
   });
 
-  document.getElementById("letGoOnceBtn").addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    state.selectedIncident.verdict = "let_go";
-    state.selectedIncident.network_cut = false;
-    openIncidentDetail(state.selectedIncident);
+  async function runKillIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Terminating offending process tree...", "working");
+    }
     try {
-      await sendIpc({ op: "let_go_once", alert_id: state.selectedIncident.alert_id });
+      await sendIpc({ op: "kill_process", alert_id: alert.alert_id });
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "killed";
+      alert.network_cut = false;
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("kill", alert.decoy_path);
+      const pid = alert.process?.pid || 0;
+      const doneMsg = `✓ Action taken: Process tree terminated (PID ${pid})`;
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast("Process released once and temporary network blocks cleared.");
+      showToast(doneMsg);
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
-  });
+  }
 
-  els.killProcessBtn.addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    state.selectedIncident.verdict = "killed";
-    state.selectedIncident.network_cut = false;
-    openIncidentDetail(state.selectedIncident);
+  async function runLetGoIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Allowing process once...", "working");
+    }
     try {
-      await sendIpc({ op: "kill_process", alert_id: state.selectedIncident.alert_id });
+      await sendIpc({ op: "let_go_once", alert_id: alert.alert_id });
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "let_go";
+      alert.network_cut = false;
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("allow", alert.decoy_path);
+      const doneMsg = "✓ Action taken: Allowed once";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast("Process terminated and incident resolved.");
+      showToast("✓ Allowed once and temporary network blocks cleared.");
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
-  });
+  }
 
-  els.trustIncidentProcBtn.addEventListener("click", async () => {
-    if (!state.selectedIncident) return;
-    const p = state.selectedIncident.process || {};
+  async function runKeepFrozenIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Confirming NtSuspendProcess freeze...", "working");
+    }
+    try {
+      if (alert.verdict !== "frozen") {
+        await sendIpc({ op: "freeze_process", alert_id: alert.alert_id });
+        alert.verdict = "frozen";
+      }
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("freeze", alert.decoy_path);
+      const doneMsg = "✓ Action taken: Process frozen";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
+      await refreshNow();
+      showToast("✓ Process remains frozen via NtSuspendProcess.");
+    } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
+      showToast(err.message, true);
+    }
+  }
+
+  async function runToggleNetworkIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    clearIncidentAutoCloseTimer();
+    const cutting = !alert.network_cut;
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback(
+        cutting ? "Working... Applying WFP outbound block..." : "Working... Releasing WFP network block...",
+        "working"
+      );
+    }
+    try {
+      await sendIpc({
+        op: cutting ? "cut_network" : "release_network",
+        alert_id: alert.alert_id,
+      });
+      alert.network_cut = cutting;
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence(cutting ? "netcut" : "allow", alert.decoy_path);
+      const doneMsg = cutting
+        ? "✓ Action taken: Outbound network blocked (WFP)"
+        : "✓ Action taken: Outbound network released (WFP)";
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
+      await refreshNow();
+      showToast(doneMsg);
+    } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
+      showToast(err.message, true);
+    }
+  }
+
+  async function runTrustIncident(alert, triggerBtn = null) {
+    if (!alert || state.modalBusy) return;
+    const p = alert.process || {};
     const exePath = p.verified_exe_path || p.event_process_name;
     if (!exePath) {
       showToast("Executable path unavailable for trust rule.", true);
       return;
+    }
+    clearIncidentAutoCloseTimer();
+    const isModal = Boolean(triggerBtn);
+    if (isModal) {
+      setIncidentModalBusy(triggerBtn, true);
+      setIncidentModalFeedback("Working... Locking SHA-256 trust rule...", "working");
     }
     const pname = exePath.split("\\").pop() || exePath;
     try {
@@ -1372,17 +1691,36 @@ function wireControls() {
         process_name: pname,
         note: "Trusted from forensic report",
       });
-      await sendIpc({ op: "let_go_once", alert_id: state.selectedIncident.alert_id }).catch(() => {});
-      state.selectedIncident.verdict = "let_go";
-      state.selectedIncident.network_cut = false;
+      await sendIpc({ op: "let_go_once", alert_id: alert.alert_id }).catch(() => {});
+      await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
+      alert.verdict = "trusted";
+      alert.trusted = true;
+      alert.network_cut = false;
       if (res.config && state.snapshot) state.snapshot.config = res.config;
-      openIncidentDetail(state.selectedIncident);
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (state.activeView === "incident") openIncidentDetail(alert);
+      sceneCtrl.triggerActionSequence("trust", alert.decoy_path);
+      const doneMsg = `✓ Action taken: App trusted (${pname})`;
+      if (isModal) setIncidentModalFeedback(doneMsg, "success");
       await refreshNow();
-      showToast(`Trusted ${pname} and released process.`);
+      showToast(`✓ Trusted ${pname} and released process.`);
+      if (isModal && els.incidentActionModal?.open) {
+        state.modalAutoCloseTimer = window.setTimeout(() => {
+          closeIncidentActionModal();
+        }, 900);
+      }
     } catch (err) {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
+      if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
     }
-  });
+  }
+
+  document.getElementById("letGoOnceBtn").addEventListener("click", () => runLetGoIncident(state.selectedIncident));
+  els.killProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident));
+  els.trustIncidentProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident));
 
   els.releaseNetworkBtn.addEventListener("click", async () => {
     const alertId = state.selectedIncident?.alert_id || null;
@@ -1398,6 +1736,33 @@ function wireControls() {
       showToast(err.message, true);
     }
   });
+
+  if (els.incidentActionModal) {
+    els.incidentModalCloseBtn.addEventListener("click", closeIncidentActionModal);
+    els.incidentActionModal.addEventListener("close", unlockBodyAfterModal);
+    els.incidentActionModal.addEventListener("click", (e) => {
+      if (e.target === els.incidentActionModal) closeIncidentActionModal();
+    });
+    els.modalKillProcessBtn.addEventListener("click", () => runKillIncident(state.selectedIncident, els.modalKillProcessBtn));
+    els.modalKeepFrozenBtn.addEventListener("click", () => runKeepFrozenIncident(state.selectedIncident, els.modalKeepFrozenBtn));
+    els.modalToggleNetworkBtn.addEventListener("click", () => runToggleNetworkIncident(state.selectedIncident, els.modalToggleNetworkBtn));
+    els.modalAllowOnceBtn.addEventListener("click", () => runLetGoIncident(state.selectedIncident, els.modalAllowOnceBtn));
+    els.modalTrustProcBtn.addEventListener("click", () => runTrustIncident(state.selectedIncident, els.modalTrustProcBtn));
+    els.modalInspectFullBtn.addEventListener("click", () => {
+      const targetId = state.selectedIncident?.alert_id;
+      const liveAlert = (state.snapshot?.alerts || []).find((a) => a.alert_id === targetId) || state.selectedIncident;
+      state.previewReturnFocus = null;
+      closeIncidentActionModal();
+      if (liveAlert) {
+        openIncidentDetail(liveAlert);
+        window.requestAnimationFrame(() => {
+          document.getElementById("view-incident")?.scrollIntoView({ block: "start", behavior: "instant" });
+          lenis.scrollTo(0, { immediate: true });
+          if (mainScrollEl) mainScrollEl.scrollTop = 0;
+        });
+      }
+    });
+  }
 
   els.copyShaBtn.addEventListener("click", async () => {
     const sha = state.selectedIncident?.process?.exe_sha256;
@@ -1486,6 +1851,7 @@ function wireControls() {
   if (els.upkeepRepairBtn) {
     els.upkeepRepairBtn.addEventListener("click", runRepairFlow);
   }
+  window.__TRIPWIRE_RUN_REPAIR__ = runRepairFlow;
 
   if (els.alertSoundToggle) {
     els.alertSoundToggle.addEventListener("click", async () => {
@@ -1537,21 +1903,31 @@ function wireControls() {
       els.homeSafeTestBtn.textContent = "Testing…";
     }
     if (els.homeSafeTestResult) {
-      els.homeSafeTestResult.textContent = "Running Event 4663 read probe…";
+      els.homeSafeTestResult.textContent = "Probing kernel Oplock & 4663…";
       els.homeSafeTestResult.classList.remove("accent-text");
     }
-    els.safeTestResultText.textContent = "Running Event 4663 read probe…";
+    els.safeTestResultText.textContent = "Probing kernel Oplock & Event 4663…";
     try {
       const res = IS_TAURI
         ? await window.__TAURI__.core.invoke("tripwire_run_safe_test")
         : await sendIpc({ op: "safe_test" });
-      const msg = res.detail || (res.ok ? `Confirmed in ${res.latency_ms || 0} ms.` : "Safe test returned no Event 4663 confirmation.");
+      const totalMs = res.total_ms ?? res.latency_ms ?? 0;
+      const opMs = res.oplock_ms !== null && res.oplock_ms !== undefined ? `${res.oplock_ms} ms` : "n/a";
+      const evMs = res.evt4663_ms !== null && res.evt4663_ms !== undefined ? `${res.evt4663_ms} ms` : "async";
+      const inlineSummary = res.ok
+        ? `Oplock ${opMs} · 4663 ${evMs} · Total ${totalMs} ms`
+        : (res.detail || "Safe test failed.");
+      const msg = res.detail || inlineSummary;
       els.safeTestResultText.textContent = msg;
       if (els.homeSafeTestResult) {
-        els.homeSafeTestResult.textContent = res.ok ? `Confirmed in ${res.latency_ms ?? 0} ms` : msg;
+        els.homeSafeTestResult.textContent = inlineSummary;
         els.homeSafeTestResult.classList.toggle("accent-text", Boolean(res.ok));
       }
+      if (res.ok && typeof sceneCtrl?.triggerSafeTestSequence === "function") {
+        sceneCtrl.triggerSafeTestSequence(totalMs);
+      }
       showToast(msg, !res.ok);
+      return { ok: Boolean(res.ok), detail: inlineSummary };
     } catch (err) {
       const errMsg = err?.message || String(err);
       els.safeTestResultText.textContent = errMsg;
@@ -1560,6 +1936,7 @@ function wireControls() {
         els.homeSafeTestResult.classList.remove("accent-text");
       }
       showToast(errMsg, true);
+      return { ok: false, detail: errMsg };
     } finally {
       if (els.homeSafeTestBtn) {
         els.homeSafeTestBtn.disabled = false;
@@ -1568,13 +1945,21 @@ function wireControls() {
     }
   }
 
+  window.__TRIPWIRE_RUN_SAFE_TEST__ = runSafeTest;
+
   document.getElementById("homeSafeTestBtn").addEventListener("click", runSafeTest);
   document.getElementById("settingsSafeTestBtn").addEventListener("click", runSafeTest);
   document.getElementById("healthRefreshBtn").addEventListener("click", async () => {
     try {
       await sendIpc({ op: "refresh_health" });
     } catch {
-      // Fall back to snapshot refresh
+    }
+    if (IS_TAURI) {
+      try {
+        const check = await window.__TAURI__.core.invoke("tripwire_self_check");
+        renderSelfRepairState(check);
+      } catch {
+      }
     }
     await refreshNow();
     showToast("Telemetry health refreshed.");
@@ -1706,21 +2091,6 @@ function wireControls() {
       showToast(err.message, true);
     }
   });
-
-  function lockBodyForModal() {
-    state.previewReturnScrollY = window.scrollY;
-    document.body.classList.add("modal-open");
-    lenis.stop();
-  }
-
-  function unlockBodyAfterModal() {
-    document.body.classList.remove("modal-open");
-    lenis.start();
-    window.scrollTo(0, state.previewReturnScrollY || 0);
-    if (state.previewReturnFocus && typeof state.previewReturnFocus.focus === "function") {
-      state.previewReturnFocus.focus();
-    }
-  }
 
   document.getElementById("seeInsideBtn").addEventListener("click", async () => {
     const decoys = (state.snapshot?.decoys?.length ? state.snapshot.decoys : state.snapshot?.decoy_items) || [];
@@ -1892,7 +2262,7 @@ function playAlertChime(force = false) {
   }
 }
 
-function showCriticalAlertBanner(alert) {
+function showCriticalAlertBanner(alert, playSound = true) {
   if (!alert || !alert.alert_id) return;
   state.liveBannerAlert = alert;
   const proc = alert.process?.verified_exe_path || alert.process?.event_process_name || "Unknown process";
@@ -1903,7 +2273,7 @@ function showCriticalAlertBanner(alert) {
   els.criticalAlertDetail.textContent = `${alert.decoy_path} · Risk ${risk}/100`;
   els.criticalAlertBanner.classList.remove("hidden");
   sceneCtrl.triggerChromaPulse(4.0);
-  playAlertChime();
+  if (playSound) playAlertChime();
 }
 
 function connectWebSocket() {
@@ -1927,12 +2297,14 @@ function connectWebSocket() {
       if (msg.type === "alert" && msg.data) {
         state.lastSeenAlertId = msg.data.alert_id;
         showCriticalAlertBanner(msg.data);
+        openIncidentActionModal(msg.data);
       } else if (msg.type === "snapshot" && msg.data) {
         const list = Array.isArray(msg.data.alerts) ? msg.data.alerts : [];
         const tail = list.length > 0 ? list[list.length - 1] : null;
         if (tail && tail.alert_id) {
           if (state.lastSeenAlertId !== null && tail.alert_id !== state.lastSeenAlertId) {
             showCriticalAlertBanner(tail);
+            openIncidentActionModal(tail);
           }
           state.lastSeenAlertId = tail.alert_id;
         }
@@ -1955,6 +2327,277 @@ function connectWebSocket() {
   });
 }
 
+async function resolveAndOpenModal(payloadOrAlert) {
+  if (!payloadOrAlert) return;
+  let match = payloadOrAlert.decoy_path ? payloadOrAlert : null;
+  if (!match) {
+    const snap = await apiFetch("/api/snapshot");
+    renderSnapshot(snap);
+    const list = Array.isArray(snap.alerts) ? snap.alerts : [];
+    const targetId = typeof payloadOrAlert === "string" ? payloadOrAlert : payloadOrAlert.alert_id;
+    match = list.find((a) => a.alert_id === targetId) || list[list.length - 1];
+  } else {
+    apiFetch("/api/snapshot").then(renderSnapshot).catch(() => {});
+  }
+  if (match) {
+    state.lastSeenAlertId = match.alert_id;
+    showCriticalAlertBanner(match, false);
+    openIncidentActionModal(match);
+  }
+}
+
+const TOUR_STORAGE_KEY = "wtw_tour_completed_v1";
+
+const WELCOME_TOUR_STEPS = [
+  {
+    title: "System Ready Check",
+    body: "Win-Tripwire runs a lightweight Windows service that arms credential decoys with NTFS SACLs and kernel Oplock traps—even when this desktop window is closed.",
+    interactive: "system_check",
+  },
+  {
+    title: "Non-Destructive Credential Baits",
+    body: "The 3D orbital stage visualizes exact-filename canary decoys across browser profiles, Discord LevelDB, crypto wallets, SSH keys, and .env files. Real user files are never overwritten or modified.",
+    interactive: "pills_note",
+  },
+  {
+    title: "Protection Levels: Alert Only / Balanced / Strict",
+    body: "Oplock traps fire before a single byte is read. Balanced suspends suspicious readers via NtSuspendProcess, while Strict freezes the process tree immediately and blocks outbound network via WFP.",
+    interactive: "tiers_note",
+  },
+  {
+    title: "Traps & Stealth Mode",
+    body: "Clipboard crypto-swap monitoring and the loopback Stratum Miner Trap catch stealth stealers. Closing this window exits the UI cleanly (zero tray clutter) while the ~3.5 MB Windows Service guards 24/7 and pops alerts to the foreground.",
+    interactive: "stealth_note",
+  },
+  {
+    title: "Try a Live Safe Test",
+    body: "Run an isolated Oplock + Event 4663 read verification right now. Watch the Crimson attack strike the bait node, get intercepted, and neutralize in under 100 ms.",
+    interactive: "safe_test",
+  },
+  {
+    title: "Incident Actions & wtw CLI",
+    body: "When an unknown binary touches a bait, Win-Tripwire opens 1-click containment controls and exports forensic reports. You can also manage everything from Windows Terminal via the wtw CLI.",
+    interactive: "cli_note",
+  },
+];
+
+function renderWelcomeTourStep() {
+  if (!els.welcomeTourModal) return;
+  const idx = Math.max(0, Math.min(WELCOME_TOUR_STEPS.length - 1, state.tourStep));
+  state.tourStep = idx;
+  const step = WELCOME_TOUR_STEPS[idx];
+
+  setText(els.tourStepCounter, `STEP ${idx + 1} / ${WELCOME_TOUR_STEPS.length}`);
+  setText(els.tourStepTitle, step.title);
+  setText(els.tourStepBody, step.body);
+
+  els.tourDots.replaceChildren();
+  WELCOME_TOUR_STEPS.forEach((_, dotIdx) => {
+    const dot = document.createElement("button");
+    dot.type = "button";
+    dot.className = `tour-dot${dotIdx === idx ? " active" : ""}`;
+    dot.setAttribute("aria-label", `Go to step ${dotIdx + 1}`);
+    dot.addEventListener("click", () => {
+      state.tourStep = dotIdx;
+      renderWelcomeTourStep();
+    });
+    els.tourDots.appendChild(dot);
+  });
+
+  els.tourBackBtn.disabled = idx === 0;
+  setText(els.tourNextBtn, idx === WELCOME_TOUR_STEPS.length - 1 ? "Finish Setup" : "Next");
+  els.tourNextBtn.className = "tour-btn-mono";
+
+  const slot = els.tourStepInteractive;
+  slot.replaceChildren();
+  if (step.interactive === "system_check") {
+    const st = state.snapshot?.status || {};
+    const serviceOk = Boolean(st.monitor_pid);
+    const saclVerified = st.sacl_verified_count || 0;
+    const saclExpected = st.sacl_expected_count || 0;
+    const baitsOk = saclExpected > 0 && saclVerified >= saclExpected;
+    const auditOk = Boolean(st.auditpol_file_system_success);
+    const rows = [
+      ["WinTripwire Service", serviceOk ? `RUNNING (PID ${st.monitor_pid})` : "OFFLINE", serviceOk],
+      ["Decoy Baits & SACLs", saclExpected ? `${saclVerified}/${saclExpected} armed` : "Not initialized", baitsOk],
+      ["Audit Policy (4663)", auditOk ? "File System ON" : "Disabled", auditOk],
+      ["Stealth Mode", "Zero-tray background guard active", true],
+    ];
+    for (const [label, val, ok] of rows) {
+      const row = document.createElement("div");
+      row.className = "tour-check-row";
+      const k = document.createElement("span");
+      k.textContent = label;
+      const b = document.createElement("span");
+      b.className = `tour-check-badge mono${ok ? "" : " warn"}`;
+      b.textContent = val;
+      row.append(k, b);
+      slot.appendChild(row);
+    }
+    if (!serviceOk || !baitsOk || !auditOk) {
+      const bar = document.createElement("div");
+      bar.className = "tour-actions-row";
+      const repairBtn = document.createElement("button");
+      repairBtn.type = "button";
+      repairBtn.id = "tourRepairBtn";
+      repairBtn.className = "tour-btn-mono";
+      repairBtn.textContent = "Repair / Arm";
+      repairBtn.addEventListener("click", async () => {
+        repairBtn.disabled = true;
+        repairBtn.textContent = "Arming…";
+        try {
+          if (typeof window.__TRIPWIRE_RUN_REPAIR__ === "function") {
+            await window.__TRIPWIRE_RUN_REPAIR__();
+          }
+        } finally {
+          renderWelcomeTourStep();
+        }
+      });
+      const hint = document.createElement("span");
+      hint.className = "muted";
+      hint.textContent = "Or run `wtw doctor --fix` as Administrator.";
+      bar.append(repairBtn, hint);
+      slot.appendChild(bar);
+    }
+  } else if (step.interactive === "safe_test") {
+    const row = document.createElement("div");
+    row.className = "tour-actions-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = "tourSafeTestBtn";
+    btn.className = "tour-btn-mono";
+    btn.textContent = "Run Safe Test Now";
+    const resSpan = document.createElement("span");
+    resSpan.id = "tourSafeTestResult";
+    resSpan.className = "mono muted";
+    resSpan.textContent = state.tourSafeResult || "Expects < 100 ms kernel Oplock confirmation.";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "Running…";
+      try {
+        if (typeof window.__TRIPWIRE_RUN_SAFE_TEST__ === "function") {
+          const out = await window.__TRIPWIRE_RUN_SAFE_TEST__();
+          state.tourSafeResult = out?.detail || "Completed";
+          resSpan.textContent = state.tourSafeResult;
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run Safe Test Now";
+      }
+    });
+    row.append(btn, resSpan);
+    slot.appendChild(row);
+  } else {
+    const tips = {
+      pills_note: [
+        ["Chrome / Edge / Brave", "Isolated decoy profile Login Data + Cookies"],
+        ["Discord / Crypto Wallets", "000001.ldb token bait · Exodus / Electrum shells"],
+        ["Developer Secrets", "SSH backup key · AWS credentials · Documents .env"],
+      ],
+      tiers_note: [
+        ["Alert only", "Logs forensic incident & raises immediate popup"],
+        ["Balanced", "Suspends suspicious unsigned readers automatically"],
+        ["Strict (Recommended)", "Freezes process tree + blocks outbound WFP sockets"],
+      ],
+      stealth_note: [
+        ["Clipboard Watcher", "Catches BTC / ETH / SOL / TRX / XMR address swaps"],
+        ["Miner Trap", "Loopback Stratum socket catches stealth miners"],
+        ["Zero Tray Bloat", "Closing Win-Tripwire leaves GUI off; service auto-pops on catch"],
+      ],
+      cli_note: [
+        ["UI Actions", "Kill Process Tree · Freeze · Cut Network · Trust App · Full Report"],
+        ["Terminal CLI", "wtw status · wtw test · wtw alerts · wtw release"],
+        ["Replay Anytime", "Settings -> Display & Theme -> Replay Welcome Tour"],
+      ],
+    }[step.interactive] || [];
+    for (const [kText, vText] of tips) {
+      const row = document.createElement("div");
+      row.className = "tour-check-row";
+      const k = document.createElement("strong");
+      k.textContent = kText;
+      const v = document.createElement("span");
+      v.className = "muted";
+      v.textContent = vText;
+      row.append(k, v);
+      slot.appendChild(row);
+    }
+  }
+}
+
+function openWelcomeTour(startStep = 0) {
+  if (!els.welcomeTourModal || els.incidentActionModal?.open) return;
+  if (state.activeView !== "home") switchView("home");
+  state.tourStep = startStep;
+  renderWelcomeTourStep();
+  if (!els.welcomeTourModal.open) {
+    state.previewReturnFocus = document.activeElement;
+    lockBodyForModal();
+    if (typeof els.welcomeTourModal.showModal === "function") {
+      els.welcomeTourModal.showModal();
+    } else {
+      els.welcomeTourModal.setAttribute("open", "");
+    }
+  }
+}
+
+function closeWelcomeTour(markDone = true) {
+  if (markDone) {
+    localStorage.setItem(TOUR_STORAGE_KEY, "1");
+  }
+  if (!els.welcomeTourModal) return;
+  if (typeof els.welcomeTourModal.close === "function") {
+    if (els.welcomeTourModal.open) els.welcomeTourModal.close();
+  } else {
+    els.welcomeTourModal.removeAttribute("open");
+  }
+  unlockBodyAfterModal();
+}
+
+function wireWelcomeTourControls() {
+  if (!els.welcomeTourModal) return;
+  els.tourBackBtn?.addEventListener("click", () => {
+    if (state.tourStep > 0) {
+      state.tourStep -= 1;
+      renderWelcomeTourStep();
+    }
+  });
+  els.tourNextBtn?.addEventListener("click", () => {
+    if (state.tourStep < WELCOME_TOUR_STEPS.length - 1) {
+      state.tourStep += 1;
+      renderWelcomeTourStep();
+    } else {
+      closeWelcomeTour(true);
+    }
+  });
+  els.tourSkipBtn?.addEventListener("click", () => closeWelcomeTour(true));
+  els.replayTourBtn?.addEventListener("click", () => openWelcomeTour(0));
+  els.welcomeTourModal.addEventListener("cancel", () => {
+    localStorage.setItem(TOUR_STORAGE_KEY, "1");
+    unlockBodyAfterModal();
+  });
+  els.welcomeTourModal.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      els.tourNextBtn?.click();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      els.tourBackBtn?.click();
+    } else if (e.key === "Escape") {
+      closeWelcomeTour(true);
+    }
+  });
+}
+
+function maybeAutoLaunchWelcomeTour(firstRunFlag = false) {
+  if (state.tourAutoEvaluated) return;
+  state.tourAutoEvaluated = true;
+  const queryFirstRun = new URLSearchParams(window.location.search).get("firstRun") === "1";
+  const neverCompleted = localStorage.getItem(TOUR_STORAGE_KEY) !== "1";
+  if ((firstRunFlag || queryFirstRun || neverCompleted) && !els.incidentActionModal?.open) {
+    openWelcomeTour(0);
+  }
+}
+
 async function startNativeBridge() {
   els.sidebarWsState.textContent = "Native IPC";
   if (window.__TAURI__?.event?.listen) {
@@ -1962,16 +2605,7 @@ async function startNativeBridge() {
       "tripwire://foreground-alert",
       async (ev) => {
         try {
-          const snap = await apiFetch("/api/snapshot");
-          renderSnapshot(snap);
-          const list = Array.isArray(snap.alerts) ? snap.alerts : [];
-          const targetId = ev?.payload?.alert_id;
-          const match = list.find((a) => a.alert_id === targetId) || list[list.length - 1];
-          if (match) {
-            state.lastSeenAlertId = match.alert_id;
-            showCriticalAlertBanner(match);
-            openIncidentDetail(match);
-          }
+          await resolveAndOpenModal(ev?.payload);
         } catch (err) {
           showToast(String(err), true);
         }
@@ -1979,17 +2613,9 @@ async function startNativeBridge() {
     );
   }
   try {
-    const pendingId = await window.__TAURI__.core.invoke("tripwire_take_pending_alert");
-    if (pendingId) {
-      const snap = await apiFetch("/api/snapshot");
-      renderSnapshot(snap);
-      const list = Array.isArray(snap.alerts) ? snap.alerts : [];
-      const match = list.find((a) => a.alert_id === pendingId) || list[list.length - 1];
-      if (match) {
-        state.lastSeenAlertId = match.alert_id;
-        showCriticalAlertBanner(match);
-        openIncidentDetail(match);
-      }
+    const pendingPayload = await window.__TAURI__.core.invoke("tripwire_take_pending_alert");
+    if (pendingPayload) {
+      await resolveAndOpenModal(pendingPayload);
     }
   } catch {
   }
@@ -2002,6 +2628,7 @@ async function startNativeBridge() {
   try {
     const check = await window.__TAURI__.core.invoke("tripwire_self_check");
     renderSelfRepairState(check);
+    maybeAutoLaunchWelcomeTour(Boolean(check?.first_run));
   } catch {
   }
   state.pollTimer = window.setInterval(async () => {
@@ -2012,8 +2639,8 @@ async function startNativeBridge() {
       const tail = list.length > 0 ? list[list.length - 1] : null;
       if (tail && tail.alert_id) {
         if (state.lastSeenAlertId !== null && tail.alert_id !== state.lastSeenAlertId) {
-          showCriticalAlertBanner(tail);
-          openIncidentDetail(tail);
+          showCriticalAlertBanner(tail, false);
+          openIncidentActionModal(tail);
         }
         state.lastSeenAlertId = tail.alert_id;
       }
@@ -2035,6 +2662,7 @@ window.addEventListener("beforeunload", () => {
 
 window.addEventListener("hashchange", applyHashRoute);
 wireControls();
+wireWelcomeTourControls();
 applyHashRoute();
 apiFetch("/api/snapshot")
   .then((snap) => {
@@ -2042,6 +2670,15 @@ apiFetch("/api/snapshot")
     const tail = list.length > 0 ? list[list.length - 1] : null;
     if (tail && tail.alert_id) state.lastSeenAlertId = tail.alert_id;
     renderSnapshot(snap);
+    const pending = Array.isArray(snap.pending_incidents) ? snap.pending_incidents : [];
+    if (pending.length > 0 && !els.incidentActionModal?.open) {
+      const latestPending = pending[pending.length - 1];
+      showCriticalAlertBanner(latestPending, false);
+      openIncidentActionModal(latestPending);
+    }
+    if (!IS_TAURI) {
+      maybeAutoLaunchWelcomeTour(false);
+    }
     if (!IS_TAURI && snap.service_offline && snap.status?.overall !== "ARMED") {
       renderSelfRepairState({
         ok: false,
