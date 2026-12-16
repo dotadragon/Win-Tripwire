@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -8,6 +9,7 @@ const ROOT = path.resolve(__dirname, "..");
 const TAURI_DIR = path.join(__dirname, "src-tauri");
 const TOOLS_DIR = path.join(TAURI_DIR, "target", "tools");
 const MANIFEST = path.join(TAURI_DIR, "Cargo.toml");
+const AGENT_MANIFEST = path.join(ROOT, "agent", "Cargo.toml");
 
 function findLinker() {
   const candidates = [
@@ -51,9 +53,22 @@ function ensureToolShims(linker) {
   }
 }
 
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+function runChecked(cmd, args, opts = {}) {
+  const res = spawnSync(cmd, args, { stdio: "inherit", ...opts });
+  if (res.error) throw res.error;
+  if (res.status !== 0) process.exit(res.status || 1);
+}
+
 function main() {
   const checkOnly = process.argv.includes("--check-only");
   const skipClippy = process.argv.includes("--skip-clippy");
+  const buildReleaseNsis = process.argv.includes("--release") || process.argv.includes("--bundle-nsis");
   const linker = findLinker();
   ensureToolShims(linker);
 
@@ -64,28 +79,81 @@ function main() {
   }
 
   if (!skipClippy) {
-    const clippy = spawnSync(
-      "cargo",
-      ["clippy", "--manifest-path", MANIFEST, "--all-targets", "--", "-D", "warnings"],
-      { stdio: "inherit", env }
-    );
-    if (clippy.status !== 0) {
-      process.exit(clippy.status || 1);
-    }
+    runChecked("cargo", ["clippy", "--manifest-path", MANIFEST, "--all-targets", "--", "-D", "warnings"], { env });
   }
 
   if (checkOnly) {
     return;
   }
 
-  const build = spawnSync(
-    "cargo",
-    ["build", "--release", "--manifest-path", MANIFEST],
-    { stdio: "inherit", env }
-  );
-  if (build.status !== 0) {
-    process.exit(build.status || 1);
+  const distDir = path.join(ROOT, "dist");
+  const binDir = path.join(ROOT, "bin");
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  if (buildReleaseNsis) {
+    runChecked(process.execPath, [path.join(ROOT, "node_modules", "esbuild", "bin", "esbuild"), "ui/src/app.js", "--bundle", "--minify", "--format=iife", "--outfile=ui/dist/app.js"], { cwd: ROOT, env });
+    fs.mkdirSync(path.join(ROOT, "ui", "dist"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, "ui", "src", "index.html"), path.join(ROOT, "ui", "dist", "index.html"));
+    fs.copyFileSync(path.join(ROOT, "ui", "src", "app.css"), path.join(ROOT, "ui", "dist", "app.css"));
+
+    runChecked("cargo", ["build", "--release", "--manifest-path", AGENT_MANIFEST, "--bins"], { env });
+
+    const agentBuilt = path.join(ROOT, "agent", "target", "release", "tripwire-agent.exe");
+    const wtwBuilt = path.join(ROOT, "agent", "target", "release", "wtw.exe");
+    const agentBin = path.join(binDir, "tripwire-agent.exe");
+    const wtwBin = path.join(binDir, "wtw.exe");
+    try {
+      fs.copyFileSync(agentBuilt, agentBin);
+    } catch (err) {
+      if (!fs.existsSync(agentBin)) throw err;
+      console.warn(`Warning: ${agentBin} locked; continuing with built release binary.`);
+    }
+    try {
+      fs.copyFileSync(wtwBuilt, wtwBin);
+    } catch (err) {
+      if (!fs.existsSync(wtwBin)) throw err;
+      console.warn(`Warning: ${wtwBin} locked; continuing with built release binary.`);
+    }
+
+    const tauriJs = path.join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.js");
+    if (!fs.existsSync(tauriJs)) {
+      throw new Error("Missing @tauri-apps/cli. Run `npm install` first.");
+    }
+    runChecked(process.execPath, [tauriJs, "build", "--bundles", "nsis"], { cwd: TAURI_DIR, env });
+
+    const nsisDir = path.join(TAURI_DIR, "target", "release", "bundle", "nsis");
+    const installers = fs.existsSync(nsisDir)
+      ? fs.readdirSync(nsisDir).filter((f) => f.toLowerCase().endsWith("-setup.exe"))
+      : [];
+    if (installers.length === 0) {
+      throw new Error(`Expected NSIS installer in ${nsisDir}`);
+    }
+    const setupSrc = path.join(nsisDir, installers[0]);
+    const setupDst = path.join(distDir, "Win-Tripwire-Setup.exe");
+    fs.copyFileSync(setupSrc, setupDst);
+
+    const builtExe = path.join(TAURI_DIR, "target", "release", "Win-Tripwire.exe");
+    const distExe = path.join(distDir, "Win-Tripwire.exe");
+    fs.copyFileSync(builtExe, distExe);
+    try {
+      fs.copyFileSync(builtExe, path.join(ROOT, "Win-Tripwire.exe"));
+    } catch {
+    }
+
+    const lines = [
+      `${sha256File(setupDst)}  Win-Tripwire-Setup.exe`,
+      `${sha256File(distExe)}  Win-Tripwire.exe`,
+      `${sha256File(agentBuilt)}  tripwire-agent.exe`,
+      `${sha256File(wtwBuilt)}  wtw.exe`,
+    ];
+    fs.writeFileSync(path.join(distDir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
+    const mb = (fs.statSync(setupDst).size / (1024 * 1024)).toFixed(2);
+    console.log(`Built Win-Tripwire-Setup.exe (${mb} MB) -> ${setupDst}`);
+    return;
   }
+
+  runChecked("cargo", ["build", "--release", "--manifest-path", MANIFEST], { env });
 
   const builtExe = path.join(TAURI_DIR, "target", "release", "Win-Tripwire.exe");
   if (!fs.existsSync(builtExe)) {
@@ -93,9 +161,7 @@ function main() {
   }
 
   const rootExe = path.join(ROOT, "Win-Tripwire.exe");
-  const distDir = path.join(ROOT, "dist");
   const distExe = path.join(distDir, "Win-Tripwire.exe");
-  fs.mkdirSync(distDir, { recursive: true });
   fs.copyFileSync(builtExe, rootExe);
   fs.copyFileSync(builtExe, distExe);
 

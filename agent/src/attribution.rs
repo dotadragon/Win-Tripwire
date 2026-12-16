@@ -400,7 +400,7 @@ fn query_parent_process(pid: u32) -> (Option<u32>, Option<String>, Option<String
 
 pub fn compute_file_sha256(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 {
         return None;
     }
     let mut file = File::open(path).ok()?;

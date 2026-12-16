@@ -2,22 +2,22 @@ import * as THREE from "three";
 
 const THEMES = {
   normal: {
-    primary: 0xfafafa,
-    secondary: 0xa1a1aa,
+    primary: 0xD6E0E2,
+    secondary: 0x7C8E90,
     alert: 0xf43f5e,
-    bg: 0x0c0c0e,
-    grid: 0xa1a1aa,
-    chassis: 0x151518,
+    bg: 0x182A2B,
+    grid: 0x7C8E90,
+    chassis: 0x1F3637,
     chroma: 0.0,
     isNormal: true,
   },
   emerald_matrix: {
-    primary: 0xfafafa,
-    secondary: 0xa1a1aa,
+    primary: 0xD6E0E2,
+    secondary: 0x7C8E90,
     alert: 0xf43f5e,
-    bg: 0x0c0c0e,
-    grid: 0xa1a1aa,
-    chassis: 0x151518,
+    bg: 0x182A2B,
+    grid: 0x7C8E90,
+    chassis: 0x1F3637,
     chroma: 0.0,
     isNormal: true,
   },
@@ -311,7 +311,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const edgesGeo = new THREE.EdgesGeometry(chassisGeo, 24);
   const edgesMat = new THREE.LineBasicMaterial({
-    color: 0xd4d4d8,
+    color: 0xB4C2C8,
     transparent: true,
     opacity: 0.78,
   });
@@ -618,14 +618,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         if (safeTestSeq.elapsed < 0.72) {
           scratchColor.setHex(0xff1e42);
         } else if (safeTestSeq.elapsed < 1.55) {
-          scratchColor.setHex(isNormalMode ? 0xfafafa : 0x00f0ff);
+          scratchColor.setHex(isNormalMode ? 0xD6E0E2 : 0x00f0ff);
         } else {
           const blend = (safeTestSeq.elapsed - 1.55) / 0.65;
-          scratchColor.setHex(isNormalMode ? 0xfafafa : 0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
+          scratchColor.setHex(isNormalMode ? 0xD6E0E2 : 0x00f0ff).lerp(node.missing ? missingColor : armedColor, Math.min(1, blend));
         }
       } else if (actionSeq.active && idx === actionSeq.targetIdx) {
         const p = Math.min(1, actionSeq.elapsed / actionSeq.duration);
-        const startHex = actionSeq.kind === "netcut" || actionSeq.kind === "freeze" ? (isNormalMode ? 0xfafafa : 0x00f0ff) : 0xf43f5e;
+        const startHex = actionSeq.kind === "netcut" || actionSeq.kind === "freeze" ? (isNormalMode ? 0xD6E0E2 : 0x00f0ff) : 0xf43f5e;
         scratchColor.setHex(startHex).lerp(armedColor, Math.min(1, p * 1.15));
       } else if (node.threat) {
         scratchColor.setHex(0xf43f5e).lerp(missingColor, threatPulse * 0.4);
@@ -982,7 +982,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     gridUniforms.uColor.value.setHex(palette.grid ?? palette.primary);
     gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * (bgUniforms.uGlow.value || 1.0));
     chassisMat.color.setHex(palette.chassis ?? 0x0b1224);
-    edgesMat.color.setHex(isNormalMode ? 0xd4d4d8 : palette.secondary);
+    edgesMat.color.setHex(isNormalMode ? 0xB4C2C8 : palette.secondary);
     shieldOuterMat.color.setHex(palette.primary);
     shieldInnerMat.color.setHex(palette.secondary);
     alertWaveMat.color.setHex(palette.alert);
@@ -1098,7 +1098,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     const tx = tgt.pos.x;
     const ty = tgt.pos.y;
     const tz = tgt.pos.z;
-    const accentHex = isNormalMode ? 0xfafafa : 0x00f0ff;
+    const accentHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
 
     attackArcLines.visible = false;
     if (actionSeq.kind === "kill") {
@@ -1215,7 +1215,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     } else if (el < 1.5) {
       // Phase 2: Intercept & Freeze (0.7 - 1.5s)
       const p = (el - 0.7) / 0.8;
-      const interceptHex = isNormalMode ? 0xfafafa : 0x00f0ff;
+      const interceptHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1, tz);
       attackSpikeMesh.rotation.set(el * 1.4, el * 1.1, 0);
       attackSpikeMesh.scale.setScalar(0.95);
@@ -1242,7 +1242,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       containmentCageMat.opacity = 0.92;
 
       shieldOuterMat.color.setHex(interceptHex);
-      shieldInnerMat.color.setHex(isNormalMode ? 0xe4e4e7 : 0x38bdf8);
+      shieldInnerMat.color.setHex(isNormalMode ? 0xB4C2C8 : 0x38bdf8);
       shieldOuterMat.opacity = 0.92;
       shieldInnerMat.opacity = 0.95;
       shieldOuterRing.rotation.z += dtSec * 1.45;
@@ -1252,7 +1252,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       // Phase 3: Neutralized (1.5 - 2.2s)
       const p = (el - 1.5) / 0.7;
       const fade = Math.max(0.0, 1.0 - p);
-      const interceptHex = isNormalMode ? 0xfafafa : 0x00f0ff;
+      const interceptHex = isNormalMode ? 0xD6E0E2 : 0x00f0ff;
       attackSpikeMesh.position.set(tx, ty + 0.1 + p * 0.25, tz);
       attackSpikeMesh.scale.setScalar(Math.max(0.01, 0.95 * fade));
       attackSpikeMat.opacity = fade * 0.85;
