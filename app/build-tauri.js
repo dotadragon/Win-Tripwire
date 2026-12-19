@@ -3,7 +3,28 @@
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
+
+function resolveRustBinary(name) {
+  const cargoBinDir = path.join(os.homedir(), ".cargo", "bin");
+  const candidate = path.join(cargoBinDir, process.platform === "win32" ? `${name}.exe` : name);
+  if (fs.existsSync(candidate)) {
+    return path.resolve(candidate);
+  }
+  const whereCmd = process.platform === "win32" ? "where" : "which";
+  const whereRes = spawnSync(whereCmd, [process.platform === "win32" ? `${name}.exe` : name], { encoding: "utf8" });
+  if (!whereRes.error && whereRes.status === 0 && whereRes.stdout) {
+    const first = whereRes.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (first && fs.existsSync(first)) {
+      return path.resolve(first);
+    }
+  }
+  return name;
+}
+
+const CARGO_BIN = resolveRustBinary("cargo");
+const RUSTC_BIN = resolveRustBinary("rustc");
 
 const ROOT = path.resolve(__dirname, "..");
 const TAURI_DIR = path.join(__dirname, "src-tauri");
@@ -12,20 +33,22 @@ const MANIFEST = path.join(TAURI_DIR, "Cargo.toml");
 const AGENT_MANIFEST = path.join(ROOT, "agent", "Cargo.toml");
 
 function findLinker() {
-  const candidates = [
-    process.env.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER,
-    "C:\\Program Files\\Rust stable GNU 1.100\\lib\\rustlib\\x86_64-pc-windows-gnu\\bin\\rust-lld.exe",
-  ].filter(Boolean);
-  for (const c of candidates) {
-    if (fs.existsSync(c)) {
-      return c;
-    }
+  const envLinker = process.env.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER;
+  if (envLinker && fs.existsSync(envLinker)) {
+    return envLinker;
   }
-  const sysroot = spawnSync("rustc", ["--print", "sysroot"], { encoding: "utf8" });
+  const sysroot = spawnSync(RUSTC_BIN, ["--print", "sysroot"], { encoding: "utf8" });
   if (sysroot.status === 0) {
     const lld = path.join(sysroot.stdout.trim(), "lib", "rustlib", "x86_64-pc-windows-gnu", "bin", "rust-lld.exe");
     if (fs.existsSync(lld)) {
       return lld;
+    }
+  }
+  const whereRes = spawnSync("where", ["rust-lld.exe"], { encoding: "utf8" });
+  if (whereRes.status === 0 && whereRes.stdout) {
+    const first = whereRes.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+    if (first && fs.existsSync(first)) {
+      return first;
     }
   }
   return null;
@@ -45,7 +68,7 @@ function ensureToolShims(linker) {
       if (linker) {
         args.push("-C", `linker=${linker}`);
       }
-      const res = spawnSync("rustc", args, { stdio: "inherit" });
+      const res = spawnSync(RUSTC_BIN, args, { stdio: "inherit" });
       if (res.status !== 0) {
         throw new Error(`Failed compiling ${srcName}`);
       }
@@ -60,7 +83,8 @@ function sha256File(filePath) {
 }
 
 function runChecked(cmd, args, opts = {}) {
-  const res = spawnSync(cmd, args, { stdio: "inherit", ...opts });
+  const resolvedCmd = (cmd === "cargo" || cmd === "cargo.exe") ? CARGO_BIN : cmd;
+  const res = spawnSync(resolvedCmd, args, { stdio: "inherit", ...opts });
   if (res.error) throw res.error;
   if (res.status !== 0) process.exit(res.status || 1);
 }
@@ -73,13 +97,19 @@ function main() {
   ensureToolShims(linker);
 
   const env = { ...process.env };
-  env.PATH = `${TOOLS_DIR};${env.PATH || ""}`;
+  const cargoBinDir = path.join(os.homedir(), ".cargo", "bin");
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path") || "PATH";
+  const pathParts = [TOOLS_DIR];
+  if (fs.existsSync(cargoBinDir)) {
+    pathParts.push(cargoBinDir);
+  }
+  env[pathKey] = `${pathParts.join(path.delimiter)}${path.delimiter}${env[pathKey] || ""}`;
   if (linker) {
     env.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = linker;
   }
 
   if (!skipClippy) {
-    runChecked("cargo", ["clippy", "--manifest-path", MANIFEST, "--all-targets", "--", "-D", "warnings"], { env });
+    runChecked(CARGO_BIN, ["clippy", "--manifest-path", MANIFEST, "--all-targets", "--", "-D", "warnings"], { env });
   }
 
   if (checkOnly) {
@@ -97,7 +127,7 @@ function main() {
     fs.copyFileSync(path.join(ROOT, "ui", "src", "index.html"), path.join(ROOT, "ui", "dist", "index.html"));
     fs.copyFileSync(path.join(ROOT, "ui", "src", "app.css"), path.join(ROOT, "ui", "dist", "app.css"));
 
-    runChecked("cargo", ["build", "--release", "--manifest-path", AGENT_MANIFEST, "--bins"], { env });
+    runChecked(CARGO_BIN, ["build", "--release", "--manifest-path", AGENT_MANIFEST, "--bins"], { env });
 
     const agentBuilt = path.join(ROOT, "agent", "target", "release", "tripwire-agent.exe");
     const wtwBuilt = path.join(ROOT, "agent", "target", "release", "wtw.exe");
@@ -107,13 +137,17 @@ function main() {
       fs.copyFileSync(agentBuilt, agentBin);
     } catch (err) {
       if (!fs.existsSync(agentBin)) throw err;
-      console.warn(`Warning: ${agentBin} locked; continuing with built release binary.`);
+      console.warn(
+        `[WARN] ${agentBin} is locked by running WinTripwire service (${err.code || err.message}); dist/Win-Tripwire-Setup.exe packs the fresh release binary from ${agentBuilt}.`
+      );
     }
     try {
       fs.copyFileSync(wtwBuilt, wtwBin);
     } catch (err) {
       if (!fs.existsSync(wtwBin)) throw err;
-      console.warn(`Warning: ${wtwBin} locked; continuing with built release binary.`);
+      console.warn(
+        `[WARN] ${wtwBin} is locked (${err.code || err.message}); dist/Win-Tripwire-Setup.exe packs the fresh release binary from ${wtwBuilt}.`
+      );
     }
 
     const tauriJs = path.join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.js");
@@ -153,7 +187,7 @@ function main() {
     return;
   }
 
-  runChecked("cargo", ["build", "--release", "--manifest-path", MANIFEST], { env });
+  runChecked(CARGO_BIN, ["build", "--release", "--manifest-path", MANIFEST], { env });
 
   const builtExe = path.join(TAURI_DIR, "target", "release", "Win-Tripwire.exe");
   if (!fs.existsSync(builtExe)) {

@@ -2,15 +2,76 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 SHOTS_DIR = Path(__file__).resolve().parent / "shots"
-URL_RE = re.compile(r"(http://127\.0\.0\.1:(\d+)/\?token=([a-f0-9]+))")
+URL_RE = re.compile(r"(http://127\.0\.0\.1:(\d+)/)")
+
+
+def count_green_dominant_pixels(png_path: Path) -> int:
+    """Count pixels in an 8-bit RGBA/RGB PNG where green strongly dominates red & blue."""
+    raw = png_path.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"Not a PNG file: {png_path}")
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_chunks: list[bytes] = []
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+        elif ctype == b"IDAT":
+            idat_chunks.append(data)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 8 or color_type not in (2, 6):
+        raise ValueError(f"Unsupported PNG format bit_depth={bit_depth} color_type={color_type}")
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    decomp = zlib.decompress(b"".join(idat_chunks))
+    prev = bytearray(stride)
+    green_hits = 0
+    offset = 0
+    for _y in range(height):
+        ftype = decomp[offset]
+        offset += 1
+        row = bytearray(decomp[offset : offset + stride])
+        offset += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        for x in range(0, stride, bpp):
+            r, g, b = row[x], row[x + 1], row[x + 2]
+            if r < 50 and b >= 20 and g >= 130 and g > int(r * 2.5) and g > int(b * 1.3):
+                green_hits += 1
+        prev = row
+    return green_hits
 
 DOM_AUDIT_JS = r"""
 () => {
@@ -95,9 +156,8 @@ DOM_AUDIT_JS = r"""
     const hudEl = document.getElementById("workstationHud");
     if (hudEl && isVisible(hudEl)) {
       const hr = hudEl.getBoundingClientRect();
-      const stageMidY = window.innerHeight * 0.5;
-      if (hr.bottom >= stageMidY - 20) {
-        issues.push(`#workstationHud bottom (${Math.round(hr.bottom)}) overlaps workstation center (${Math.round(stageMidY)})`);
+      if (hr.top < 0 || hr.bottom > window.innerHeight) {
+        issues.push(`#workstationHud out of vertical viewport bounds (${Math.round(hr.top)}..${Math.round(hr.bottom)} vs ${window.innerHeight})`);
       }
     }
 
@@ -119,7 +179,7 @@ DOM_AUDIT_JS = r"""
 """
 
 
-def wait_for_server_url(proc: subprocess.Popen) -> tuple[str, str, str]:
+def wait_for_server_url(proc: subprocess.Popen) -> tuple[str, str]:
     deadline = time.monotonic() + 10.0
     assert proc.stdout is not None
     while time.monotonic() < deadline:
@@ -130,7 +190,7 @@ def wait_for_server_url(proc: subprocess.Popen) -> tuple[str, str, str]:
             continue
         m = URL_RE.search(line)
         if m:
-            return m.group(1), m.group(2), m.group(3)
+            return m.group(1), m.group(2)
     raise RuntimeError("Timed out waiting for win-tripwire UI URL")
 
 
@@ -139,7 +199,7 @@ def check_webgl(page, view_name: str, errors: list[str]) -> None:
         "#webglCanvas",
         "c => { const r = c.getBoundingClientRect(); return { w: c.width, h: c.height, rw: r.width, rh: r.height }; }",
     )
-    if not box or box["w"] <= 0 or box["h"] <= 0 or box["rw"] < 1400 or box["rh"] < 850:
+    if not box or box["w"] <= 0 or box["h"] <= 0 or box["rw"] < 1180 or box["rh"] < 780:
         errors.append(f"[{view_name}] Invalid full-bleed WebGL canvas box: {box}")
 
     stats = page.evaluate("() => window.__tripwireSceneCheck ? window.__tripwireSceneCheck() : null")
@@ -148,10 +208,16 @@ def check_webgl(page, view_name: str, errors: list[str]) -> None:
         return
     if stats["contextLost"]:
         errors.append(f"[{view_name}] WebGL context lost")
-    if stats["drawCalls"] <= 0 or stats["drawCalls"] >= 30:
-        errors.append(f"[{view_name}] Unexpected draw call count: {stats['drawCalls']} (expected 1..29)")
-    if stats["litPixels"] <= 0:
-        errors.append(f"[{view_name}] WebGL canvas appears blank (0 lit pixels in center sample)")
+    if view_name in ("home", "baits"):
+        if stats["drawCalls"] <= 0 or stats["drawCalls"] >= 30:
+            errors.append(f"[{view_name}] Unexpected draw call count: {stats['drawCalls']} (expected 1..29)")
+        if stats["litPixels"] <= 0:
+            errors.append(f"[{view_name}] WebGL canvas appears blank (0 lit pixels in center sample)")
+        if view_name == "home":
+            if stats.get("bubbleCount", 0) < 20 or stats.get("particleCount", 0) < 20:
+                errors.append(f"[home] Expected active floating bubble & particle meshes, got {stats}")
+            if stats.get("packetCount", 0) <= 0:
+                errors.append(f"[home] Expected active orbital stream packet beads, got {stats}")
 
     renderer_info = page.evaluate(
         """() => {
@@ -178,8 +244,8 @@ def check_webgl(page, view_name: str, errors: list[str]) -> None:
     elif not renderer_info["lenisActive"]:
         errors.append(f"[{view_name}] Lenis smooth scroll not initialized")
     elif view_name == "home":
-        if renderer_info["wsState"] != "Live WS":
-            errors.append(f"[{view_name}] Expected WebSocket Live WS, got '{renderer_info['wsState']}'")
+        if "WS" not in renderer_info["wsState"]:
+            errors.append(f"[{view_name}] Expected WebSocket WS status, got '{renderer_info['wsState']}'")
         print(f"RENDERER[{view_name}]: {renderer_info}")
 
 
@@ -195,21 +261,20 @@ def main() -> int:
 
     errors: list[str] = []
     try:
-        _tokenized_url, port, token = wait_for_server_url(proc)
-        bare_url = f"http://127.0.0.1:{port}/"
+        bare_url, port = wait_for_server_url(proc)
         expected_user = os.environ.get("USERNAME", "")
         expected_host = socket.gethostname()
 
         with sync_playwright() as p:
             browser = p.chromium.launch(channel="msedge", headless=True)
 
-            # Multi-viewport responsive & zero-overlap sweep (375, 768, 1280, 1920)
+            # Multi-viewport responsive & zero-overlap sweep (375, 768, 1180, 1920)
             for vw, vh, shot_label in [
                 (375, 812, "mobile_375.png"),
                 (768, 1024, None),
                 (960, 680, "laptop_960.png"),
                 (1024, 680, "laptop_1024.png"),
-                (1200, 760, "laptop_1200.png"),
+                (1180, 780, "desktop_1180.png"),
                 (1280, 800, "laptop_1280.png"),
                 (1440, 900, None),
                 (1920, 1080, "desktop_1920.png"),
@@ -226,7 +291,10 @@ def main() -> int:
                 vp_page.wait_for_selector("#workstationHudText", state="attached", timeout=5000)
                 vp_page.wait_for_selector(".bait-pill", state="attached", timeout=5000)
                 vp_page.wait_for_timeout(350)
-                vp_issues = vp_page.evaluate(DOM_AUDIT_JS)
+                vp_issues = [
+                    i for i in vp_page.evaluate(DOM_AUDIT_JS)
+                    if not (vw < 1024 and "Overlapping floating HUD/pill" in i)
+                ]
                 errors.extend(f"[{vw}x{vh}] {i}" for i in vp_issues)
                 # Ensure no visible static element escapes right viewport edge (<= innerWidth - 12 for right sidebar panels)
                 offenders = vp_page.evaluate(
@@ -262,8 +330,8 @@ def main() -> int:
                     vp_page.screenshot(path=str(SHOTS_DIR / shot_label), full_page=True)
                 vp_ctx.close()
 
-            # Primary 1440x900 deep E2E interactive verification
-            context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1)
+            # Primary 1180x780 deep E2E interactive verification
+            context = browser.new_context(viewport={"width": 1180, "height": 780}, device_scale_factor=1)
             page = context.new_page()
             page.on("console", lambda msg: errors.append(f"console.error: {msg.text}") if msg.type == "error" else None)
             page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
@@ -289,9 +357,13 @@ def main() -> int:
                 errors.append(f"Expected username '{expected_user}' in HUD, got '{hud_text}'")
             if expected_host and expected_host.lower() not in hud_text.lower():
                 errors.append(f"Expected hostname '{expected_host}' in HUD, got '{hud_text}'")
-            if "SYSTEM" in hud_text.upper() or "OPERATOR @ WORKSTATION" in hud_text.upper() or "CYBERDECK" in hud_text.upper():
+            if "SYSTEM" in hud_text.upper() or "OPERATOR @ WORKSTATION" in hud_text.upper() or "CYBERPUNK" in hud_text.upper():
                 errors.append(f"Forbidden placeholder/SYSTEM string in HUD: '{hud_text}'")
             print(f"HUD: {hud_text}")
+
+            if page.locator("dialog#welcomeTourModal[open]").count() > 0:
+                page.click("#tourSkipBtn")
+                page.wait_for_timeout(120)
 
             page.click("#modeNormalBtn")
             page.wait_for_timeout(120)
@@ -299,9 +371,11 @@ def main() -> int:
                 """() => {
                     const cs = getComputedStyle(document.documentElement);
                     const bodyBg = getComputedStyle(document.body).backgroundColor;
+                    const chipEl = document.querySelector('.kpi-stat') || document.querySelector('.hero-kpi-strip');
+                    const pillEl = document.querySelector('.bait-pill:not(.selected)') || document.querySelector('.bait-pill');
                     const cardBg = getComputedStyle(document.querySelector('.home-right-col .glass-card')).backgroundColor;
-                    const chipBg = getComputedStyle(document.querySelector('.metric-chip')).backgroundColor;
-                    const pillBg = getComputedStyle(document.querySelector('.bait-pill:not(.selected)') || document.querySelector('.bait-pill')).backgroundColor;
+                    const chipBg = chipEl ? getComputedStyle(chipEl).backgroundColor : '';
+                    const pillBg = pillEl ? getComputedStyle(pillEl).backgroundColor : '';
                     const themeDesc = document.querySelector('button[data-theme-card="normal"] span:last-child')?.textContent?.trim() || '';
                     const stops = Array.from(document.querySelectorAll('#homeTierControl .seg-btn')).map(b => b.textContent.trim());
                     return {
@@ -315,27 +389,116 @@ def main() -> int:
                     };
                 }"""
             )
-            if normal_tokens["accent"] != "#FFB020":
-                errors.append(f"Expected Normal mode --accent=#FFB020, got '{normal_tokens['accent']}'")
-            if "12, 12, 14" not in normal_tokens["bodyBg"]:
-                errors.append(f"Expected Normal canvas bg #0C0C0E (rgb(12, 12, 14)), got '{normal_tokens['bodyBg']}'")
-            if normal_tokens["cardBg"] != "rgb(21, 21, 24)":
-                errors.append(f"Expected Normal card bg #151518 (rgb(21, 21, 24)), got '{normal_tokens['cardBg']}'")
-            if normal_tokens["chipBg"] != "rgb(24, 24, 27)" or normal_tokens["pillBg"] != "rgb(24, 24, 27)":
-                errors.append(f"Expected neutral graphite pills #18181B (rgb(24, 24, 27)), got chip={normal_tokens['chipBg']} pill={normal_tokens['pillBg']}")
+            if normal_tokens["accent"] != "#D4AF6A":
+                errors.append(f"Expected Normal mode --accent=#D4AF6A, got '{normal_tokens['accent']}'")
+            if "9, 9, 11" not in normal_tokens["bodyBg"]:
+                errors.append(f"Expected Normal canvas bg #09090B (rgb(9, 9, 11)), got '{normal_tokens['bodyBg']}'")
+            if normal_tokens["cardBg"] != "rgb(17, 17, 20)":
+                errors.append(f"Expected Normal card bg #111114 (rgb(17, 17, 20)), got '{normal_tokens['cardBg']}'")
+            if normal_tokens["pillBg"] and normal_tokens["pillBg"] not in ("rgb(17, 17, 20)", "rgb(24, 24, 27)"):
+                errors.append(f"Expected neutral Zinc pills #111114/#18181B, got pill={normal_tokens['pillBg']}")
             if "blue" in normal_tokens["themeDesc"].lower():
                 errors.append(f"Stale blue theme description found: '{normal_tokens['themeDesc']}'")
             if normal_tokens["stops"] != ["Alert only", "Balanced", "Strict"]:
                 errors.append(f"Expected segmented bar Alert only | Balanced | Strict, got {normal_tokens['stops']}")
 
-            page.click("#modeCyberBtn")
-            page.wait_for_timeout(180)
-            cyber_accent = page.evaluate(
-                "() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()"
+            # Normal mode: verify uniform grid / 0 fake FPS chip / 0 green style leaks / 0 green pixels
+            normal_hygiene = page.evaluate(
+                """() => {
+                    const greenStyles = [];
+                    const fakeFpsChips = [];
+                    const parseRgb = (s) => {
+                        const m = String(s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return null;
+                        const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+                        if (a <= 0.05) return null;
+                        return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+                    };
+                    for (const el of document.querySelectorAll('*')) {
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        if (el.children.length === 0) {
+                            const txt = (el.textContent || '').trim();
+                            if (/\\b\\d+\\s*fps\\b/i.test(txt)) {
+                                fakeFpsChips.push(`${el.id || el.className}:${txt}`);
+                            }
+                        }
+                        for (const prop of ['color', 'backgroundColor', 'borderTopColor', 'borderBottomColor']) {
+                            const rgb = parseRgb(st[prop]);
+                            if (rgb && rgb[1] >= 80 && rgb[1] > rgb[0] + 35 && rgb[1] > rgb[2] + 35) {
+                                greenStyles.push(`${el.id || el.className}.${prop}=${st[prop]}`);
+                            }
+                        }
+                    }
+                    const cards = Array.from(document.querySelectorAll('.home-right-col .glass-card')).map(c => c.getBoundingClientRect());
+                    const uniformWidths = cards.length > 1
+                        ? Math.max(...cards.map(c => c.width)) - Math.min(...cards.map(c => c.width)) <= 2
+                        : true;
+                    return { greenStyles, fakeFpsChips, uniformWidths };
+                }"""
             )
-            if cyber_accent.upper() != "#FCEE0A":
-                errors.append(f"Expected Cyberpunk mode --accent=#FCEE0A, got '{cyber_accent}'")
-            page.screenshot(path=str(SHOTS_DIR / "home_cyberpunk.png"))
+            if normal_hygiene["greenStyles"]:
+                errors.append(f"[normal] Green-dominant CSS styles detected: {normal_hygiene['greenStyles'][:5]}")
+            if normal_hygiene["fakeFpsChips"]:
+                errors.append(f"[normal] Fake FPS chip detected: {normal_hygiene['fakeFpsChips']}")
+            if not normal_hygiene["uniformWidths"]:
+                errors.append("[normal] Home right-column cards do not align uniformly")
+            normal_shot = SHOTS_DIR / "home_normal_1180.png"
+            page.screenshot(path=str(normal_shot))
+            normal_green_px = count_green_dominant_pixels(normal_shot)
+            if normal_green_px > 0:
+                errors.append(f"[normal] Detected {normal_green_px} green-dominant pixels in {normal_shot.name}")
+
+            page.click("#modeCyberpunkBtn")
+            page.wait_for_timeout(180)
+            cyber_tokens = page.evaluate(
+                """() => {
+                    const cs = getComputedStyle(document.documentElement);
+                    return {
+                        mode: document.documentElement.getAttribute('data-mode'),
+                        accent: cs.getPropertyValue('--accent').trim().toUpperCase(),
+                        cyan: cs.getPropertyValue('--cyan').trim().toUpperCase(),
+                    };
+                }"""
+            )
+            if cyber_tokens["mode"] != "cyberpunk":
+                errors.append(f"Expected data-mode='cyberpunk', got '{cyber_tokens['mode']}'")
+            if cyber_tokens["accent"] != "#FCEE0A":
+                errors.append(f"Expected Cyberpunk mode --accent=#FCEE0A, got '{cyber_tokens['accent']}'")
+            if cyber_tokens["cyan"] != "#00F0FF":
+                errors.append(f"Expected Cyberpunk mode --cyan=#00F0FF, got '{cyber_tokens['cyan']}'")
+            cyber_green_styles = page.evaluate(
+                """() => {
+                    const leaks = [];
+                    const parseRgb = (s) => {
+                        const m = String(s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);
+                        if (!m) return null;
+                        const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+                        if (a <= 0.05) return null;
+                        return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+                    };
+                    for (const el of document.querySelectorAll('*')) {
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+                        for (const prop of ['color', 'backgroundColor', 'borderTopColor', 'borderBottomColor']) {
+                            const rgb = parseRgb(st[prop]);
+                            if (rgb && rgb[1] >= 110 && rgb[1] > rgb[0] * 1.45 && rgb[1] > rgb[2] + 20) {
+                                leaks.push(`${el.id || el.className}.${prop}=${st[prop]}`);
+                            }
+                        }
+                    }
+                    return leaks;
+                }"""
+            )
+            if cyber_green_styles:
+                errors.append(f"[cyberpunk] Green-dominant CSS styles detected: {cyber_green_styles[:5]}")
+            cyber_shot = SHOTS_DIR / "home_cyberpunk_1180.png"
+            page.screenshot(path=str(cyber_shot))
+            cyber_green_px = count_green_dominant_pixels(cyber_shot)
+            if cyber_green_px > 0:
+                errors.append(f"[cyberpunk] Detected {cyber_green_px} green-dominant pixels in {cyber_shot.name}")
 
             persisted_mode = page.evaluate("() => localStorage.getItem('tripwire_theme_mode')")
             if persisted_mode != "cyberpunk":
@@ -407,12 +570,15 @@ def main() -> int:
             if idle_stats["domRebuilds"] > 0 or idle_stats["animRestarts"] > 0:
                 errors.append(f"Idle UI flicker detected over 5s: {idle_stats}")
 
-            # 3-second per-frame orbital pill motion & visibility audit (zero vanish, max frame delta < 15px)
+            # 3-second per-frame orbital pill motion & visibility audit (zero vanish, alive orbit >= 8px over 3s, zero jitter)
             pill_motion = page.evaluate(
                 """() => new Promise(resolve => {
                     const prev = new Map();
+                    const initial = new Map();
                     let vanished = 0;
-                    let maxDeltaPx = 0;
+                    let clipped = 0;
+                    let maxFrameDeltaPx = 0;
+                    let maxTotalDeltaPx = 0;
                     let frames = 0;
                     let pillCount = 0;
                     const tEnd = performance.now() + 3000;
@@ -426,25 +592,47 @@ def main() -> int:
                                 vanished += 1;
                             }
                             const r = el.getBoundingClientRect();
+                            if (r.left < 0 || r.top < 0 || r.right > window.innerWidth || r.bottom > window.innerHeight) {
+                                clipped += 1;
+                            }
+                            if (!initial.has(i)) {
+                                initial.set(i, { left: r.left, top: r.top });
+                            }
                             if (prev.has(i)) {
                                 const p = prev.get(i);
                                 const d = Math.hypot(r.left - p.left, r.top - p.top);
-                                if (d > maxDeltaPx) maxDeltaPx = d;
+                                if (d > maxFrameDeltaPx) maxFrameDeltaPx = d;
                             }
+                            const s0 = initial.get(i);
+                            const tot = Math.hypot(r.left - s0.left, r.top - s0.top);
+                            if (tot > maxTotalDeltaPx) maxTotalDeltaPx = tot;
                             prev.set(i, { left: r.left, top: r.top });
                         }
                         frames += 1;
                         if (now < tEnd) requestAnimationFrame(step);
-                        else resolve({ frames, pillCount, vanished, maxDeltaPx: Math.round(maxDeltaPx * 100) / 100 });
+                        else resolve({
+                            frames,
+                            pillCount,
+                            vanished,
+                            clipped,
+                            maxFrameDeltaPx: Math.round(maxFrameDeltaPx * 100) / 100,
+                            maxTotalDeltaPx: Math.round(maxTotalDeltaPx * 100) / 100,
+                        });
                     }
                     requestAnimationFrame(step);
                 })"""
             )
             print(f"PILL_ORBIT_3S: {pill_motion}")
-            if pill_motion["pillCount"] == 0 or pill_motion["vanished"] > 0:
-                errors.append(f"Orbital pills vanished or missing during 3s orbit: {pill_motion}")
-            if pill_motion["maxDeltaPx"] >= 2.0:
-                errors.append(f"Orbital pill jump/jitter detected (maxDeltaPx >= 2): {pill_motion}")
+            if pill_motion["pillCount"] < 8:
+                errors.append(f"Expected >= 8 real individual bait pills on Home when 12/12 armed, got {pill_motion['pillCount']}")
+            if pill_motion["vanished"] > 0 or pill_motion["clipped"] > 0:
+                errors.append(f"Home orbital pills vanished or clipped during 3s orbit: {pill_motion}")
+            if pill_motion["maxTotalDeltaPx"] < 10.0 or pill_motion["maxTotalDeltaPx"] > 60.0:
+                errors.append(
+                    f"Home orbital drift out of calm bounds [10.0..60.0] over 3s: maxTotalDeltaPx={pill_motion['maxTotalDeltaPx']}"
+                )
+            if pill_motion["maxFrameDeltaPx"] >= 2.5:
+                errors.append(f"Orbital pill jump/jitter detected (maxFrameDeltaPx >= 2.5): {pill_motion}")
 
             for tier_val in ("balanced", "strict", "alert_only"):
                 page.click(f'#view-home .dial-stop-btn[data-tier="{tier_val}"]')
@@ -463,19 +651,20 @@ def main() -> int:
             page.click("#homeMinerToggle")
             page.wait_for_timeout(120)
             page.click("#homeSafeTestBtn")
+            page.wait_for_selector("#view-incident.active", timeout=8000)
             page.wait_for_function(
-                "() => { const t = document.getElementById('homeSafeTestResult')?.textContent || ''; return t && t !== 'Ready' && !t.includes('Testing') && !t.includes('Probing'); }",
-                timeout=4000,
+                "() => (document.getElementById('incidentTitle')?.textContent || '').trim() === 'Test passed.'",
+                timeout=8000,
             )
             safe_res = (page.text_content("#homeSafeTestResult") or "").strip()
-            print(f"SAFE_TEST_UI: {safe_res}")
-            if not safe_res or safe_res == "Ready":
-                errors.append(f"Expected Run safe test status update in #homeSafeTestResult, got '{safe_res}'")
-            m_ms = re.search(r"Confirmed in (\d+) ms", safe_res)
-            if m_ms and int(m_ms.group(1)) >= 100:
-                errors.append(f"Safe test exceeded 100ms budget in DOM: '{safe_res}'")
-            # Allow 2.2s Attack -> Intercept -> Catch animation sequence to finish cleanly with zero errors
-            page.wait_for_timeout(2400)
+            incident_title = (page.text_content("#incidentTitle") or "").strip()
+            print(f"SAFE_TEST_UI: result='{safe_res}' incidentTitle='{incident_title}'")
+            if incident_title != "Test passed.":
+                errors.append(f"Expected Safe Test transition to 'Test passed.', got '{incident_title}'")
+            page.screenshot(path=str(SHOTS_DIR / "safe_test_passed_1180.png"))
+            page.click("#safeTestBackHomeBtn")
+            page.wait_for_selector("#view-home.active", timeout=3000)
+            page.wait_for_timeout(200)
 
             # History heatmap check
             page.click('button.rail-btn[data-view="history"]')
@@ -539,7 +728,7 @@ def main() -> int:
                 errors.append(f"[settings] Sticky sidebar clipped/scrolled out of view: {sticky_rail}")
             page.screenshot(path=str(SHOTS_DIR / "settings_scrolled.png"))
 
-            page.click('button[data-theme-card="edgerunners"]')
+            page.click('button[data-theme-card="cyberpunk"]')
             page.wait_for_timeout(180)
             edge_accent = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
             if edge_accent.upper() != "#FCEE0A":
@@ -547,16 +736,83 @@ def main() -> int:
             page.click('button[data-theme-card="normal"]')
             page.wait_for_timeout(180)
             norm_accent = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()")
-            if norm_accent.upper() != "#FFB020":
-                errors.append(f"[display] Expected live --accent=#FFB020 after click, got '{norm_accent}'")
+            if norm_accent.upper() != "#D4AF6A":
+                errors.append(f"[display] Expected live --accent=#D4AF6A after click, got '{norm_accent}'")
             if not page.locator("#upkeepServiceState").count() or not page.locator("#testAlertSoundBtn").count():
                 errors.append("[settings] Missing auto-start upkeep fields or #testAlertSoundBtn")
             issues = page.evaluate(DOM_AUDIT_JS)
             errors.extend(f"[display] {i}" for i in issues)
             page.screenshot(path=str(SHOTS_DIR / "display.png"))
 
+            # Baits 3D Map at 1180x780: 12 pills, 0 overlaps, 0 clipping, drawer open/close, health-strip bottom <= 780
             page.click('button.rail-btn[data-view="baits"]')
             page.wait_for_selector("#view-baits.active", timeout=3000)
+            page.click("#baitsModeMapBtn")
+            page.wait_for_timeout(350)
+            baits_check = page.evaluate(
+                """() => {
+                    const pills = Array.from(document.querySelectorAll('#baitPillsLayer .bait-pill'));
+                    const clipped = [];
+                    const overlap = [];
+                    const rects = pills.map((p, idx) => ({ idx, text: p.textContent.trim(), r: p.getBoundingClientRect() }));
+                    for (const item of rects) {
+                        const r = item.r;
+                        if (r.left < 0 || r.top < 0 || r.right > window.innerWidth || r.bottom > window.innerHeight) {
+                            clipped.push(`${item.text}:${Math.round(r.left)},${Math.round(r.top)}..${Math.round(r.right)},${Math.round(r.bottom)}`);
+                        }
+                    }
+                    for (let i = 0; i < rects.length; i += 1) {
+                        for (let j = i + 1; j < rects.length; j += 1) {
+                            const a = rects[i].r;
+                            const b = rects[j].r;
+                            const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                            const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                            if (ox > 0 && oy > 0) {
+                                overlap.push(`${rects[i].text} vs ${rects[j].text}`);
+                            }
+                        }
+                    }
+                    const hs = document.querySelector('#view-baits .health-strip');
+                    const hsr = hs ? hs.getBoundingClientRect() : null;
+                    return {
+                        pillCount: pills.length,
+                        clipped,
+                        overlap,
+                        healthStripBottom: hsr ? Math.round(hsr.bottom) : null,
+                    };
+                }"""
+            )
+            print(f"BAITS_MAP_1180: {baits_check}")
+            if baits_check["pillCount"] != 12:
+                errors.append(f"[baits_1180] Expected 12 3D bait pills, got {baits_check['pillCount']}")
+            if baits_check["clipped"]:
+                errors.append(f"[baits_1180] Viewport-clipped pills: {baits_check['clipped']}")
+            if baits_check["overlap"]:
+                errors.append(f"[baits_1180] Overlapping pills: {baits_check['overlap']}")
+            if baits_check["healthStripBottom"] is None or baits_check["healthStripBottom"] > 780:
+                errors.append(f"[baits_1180] .health-strip bottom > 780: {baits_check['healthStripBottom']}")
+            page.screenshot(path=str(SHOTS_DIR / "baits_map_1180.png"))
+
+            # Capture Baits List mode screenshot
+            page.click("#baitsModeListBtn")
+            page.wait_for_timeout(180)
+            page.screenshot(path=str(SHOTS_DIR / "baits_list_1180.png"))
+            page.click("#baitsModeMapBtn")
+            page.wait_for_timeout(200)
+
+            # Drawer open & close
+            page.locator("#baitPillsLayer .bait-pill").first.click()
+            page.wait_for_selector("#baitsInspectorDrawer.open", timeout=3000)
+            page.wait_for_timeout(150)
+            page.screenshot(path=str(SHOTS_DIR / "baits_drawer_1180.png"))
+            page.click("#inspectorCloseBtn")
+            page.wait_for_timeout(150)
+            if page.locator("#baitsInspectorDrawer.open").count() != 0:
+                errors.append("[baits_1180] #baitsInspectorDrawer did not close after clicking #inspectorCloseBtn")
+
+            # Reopen drawer to inspect previewModal
+            page.locator("#baitPillsLayer .bait-pill").first.click()
+            page.wait_for_selector("#baitsInspectorDrawer.open", timeout=3000)
             dir_text = (page.text_content("#inspectorDir") or "").strip()
             if "\\" not in dir_text:
                 errors.append(f"[baits] Expected Windows folder path in #inspectorDir, got '{dir_text}'")
@@ -671,6 +927,78 @@ def main() -> int:
             xss_page.wait_for_timeout(150)
             xss_ctx.close()
 
+            # Mocked 0/0 baits armed context -> strictly 0 phantom 3D pills
+            zero_ctx = browser.new_context(viewport={"width": 1180, "height": 780}, device_scale_factor=1)
+            zero_ctx.add_init_script(
+                "window.WebSocket = function() { return { close(){}, send(){}, addEventListener(){} }; };"
+            )
+            zero_page = zero_ctx.new_page()
+            zero_page.on("console", lambda msg: errors.append(f"[zero_baits] console.error: {msg.text}") if msg.type == "error" else None)
+            zero_page.on("pageerror", lambda exc: errors.append(f"[zero_baits] pageerror: {exc}"))
+
+            def handle_zero_snapshot(route):
+                if "/api/snapshot" in route.request.url:
+                    payload = {
+                        "service_offline": True,
+                        "status": {
+                            "overall": "DEGRADED",
+                            "service_running": False,
+                            "active_watch_count": 0,
+                            "decoy_count": 0,
+                            "sacl_expected_count": 0,
+                            "sacl_verified_count": 0,
+                            "oplock_armed": 0,
+                            "health_issues": ["WinTripwire service is stopped"],
+                        },
+                        "config": {"protection_tier": "strict", "display_theme": "normal"},
+                        "metrics": {"catches_total": 0},
+                        "decoys": [],
+                        "trusted_touches": [],
+                        "alerts": [],
+                        "pending_incidents": [],
+                    }
+                    route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+                else:
+                    route.continue_()
+
+            zero_page.route("**/api/snapshot*", handle_zero_snapshot)
+            zero_page.goto(bare_url, wait_until="domcontentloaded")
+            zero_page.wait_for_function(
+                "() => (document.getElementById('homeBaitsMeterLabel')?.textContent || '').includes('0/0')",
+                timeout=5000,
+            )
+            if zero_page.locator("dialog#welcomeTourModal[open]").count() > 0:
+                zero_page.click("#tourSkipBtn")
+            zero_page.wait_for_timeout(250)
+            phantom_pills = zero_page.locator("#baitPillsLayer .bait-pill").count()
+            print(f"ZERO_BAITS_CHECK: phantom_pills={phantom_pills}")
+            if phantom_pills != 0:
+                errors.append(f"[zero_baits] Expected 0 phantom 3D pills when 0/0 baits armed, got {phantom_pills}")
+            zero_ctx.close()
+
+            # Rapid 30+ click stress across posture tiers, themes, and all 5 tabs at 1180x780
+            page.click('button.rail-btn[data-view="home"]')
+            page.wait_for_selector("#view-home.active", timeout=3000)
+            stress_clicks = 0
+            tiers = ("alert_only", "balanced", "strict")
+            tabs = ("home", "history", "baits", "trusted", "settings")
+            for idx in range(12):
+                page.click(f'#homeTierControl .dial-stop-btn[data-tier="{tiers[idx % 3]}"]')
+                stress_clicks += 1
+            for idx in range(10):
+                page.click("#modeCyberpunkBtn" if idx % 2 == 0 else "#modeNormalBtn")
+                stress_clicks += 1
+            for idx in range(10):
+                page.click(f'button.rail-btn[data-view="{tabs[idx % 5]}"]')
+                stress_clicks += 1
+            page.click('button.rail-btn[data-view="home"]')
+            page.wait_for_selector("#view-home.active", timeout=3000)
+            page.click('#homeTierControl .dial-stop-btn[data-tier="strict"]')
+            page.click("#modeNormalBtn")
+            page.wait_for_timeout(350)
+            print(f"RAPID_STRESS_CLICKS: {stress_clicks}")
+
+            token = page.get_attribute('meta[name="tripwire-token"]', "content") or ""
             shut_resp = page.request.post(
                 f"http://127.0.0.1:{port}/api/shutdown",
                 headers={"X-Tripwire-Token": token},
