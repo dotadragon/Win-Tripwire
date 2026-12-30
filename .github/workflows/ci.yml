@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-checks:
+    name: Windows Lint, Test & Bundle Check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+            agent\target
+            app\src-tauri\target
+          key: ci-win-${{ hashFiles('agent/Cargo.toml', 'app/src-tauri/Cargo.toml', 'package-lock.json') }}
+          restore-keys: |
+            ci-win-
+
+      - name: Install Node dependencies & build UI
+        shell: pwsh
+        run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -c bin/cli.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -c ui/server.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Static hygiene, circular deps, dead code & duplication gates
+        shell: pwsh
+        run: |
+          $uiHits = Get-ChildItem -Path ui/src -Recurse -File -Include *.js,*.html,*.css | Select-String -Pattern "\b(innerHTML|insertAdjacentHTML|eval)\b|\bnew\s+Function\b"
+          if ($uiHits) { $uiHits | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }; exit 1 }
+          $leakHits = Get-ChildItem -Path ui/src,agent/src,app/src-tauri/src,app/src-tauri/nsis,bin -Recurse -File | Select-String -Pattern "C:\\Users\\karth|aba\.exe|edgerunners|cyberpunk|arasaka|militech" -CaseSensitive:$false
+          if ($leakHits) { $leakHits | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }; exit 1 }
+          $hookLines = Get-Content app/src-tauri/nsis/hooks.nsh
+          for ($i = 0; $i -lt $hookLines.Count; $i++) {
+            $ln = $hookLines[$i].Trim()
+            if (-not $ln.StartsWith(";") -and $ln -match '(?<!\$SYSDIR\\)\b(cmd\.exe|sc\.exe|taskkill(?:\.exe)?)\b') {
+              Write-Error "hooks.nsh:$($i+1) unqualified binary: $ln"; exit 1
+            }
+          }
+          npx --yes madge --circular ui/src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --yes knip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --yes jscpd --config .jscpd.json --threshold 2.5 ui/src agent/src app/src-tauri/src bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy & tests (agent + wtw CLI)
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path agent/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clippy & unit tests (Tauri desktop shell)
+        shell: pwsh
+        run: |
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --manifest-path app/src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

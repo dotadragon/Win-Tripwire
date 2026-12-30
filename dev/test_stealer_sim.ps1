@@ -44,15 +44,17 @@ if ($canaryEntries.Count -gt 0) {
 
 $chromeEntry = $manifest.entries | Where-Object { $_.category -eq "browser-chrome" -and $_.path -like "*\Login Data" } | Select-Object -First 1
 $discordEntry = $manifest.entries | Where-Object { $_.category -eq "discord-token" -and $_.path -like "*.ldb" } | Select-Object -First 1
+$secondaryEntry = if ($discordEntry) { $discordEntry } else { $manifest.entries | Where-Object { $_.category -in @("social-passwords", "cloud-creds") } | Select-Object -First 1 }
 $exodusEntry = $manifest.entries | Where-Object { $_.category -eq "wallet-exodus" -and $_.path -like "*\seed.seco" } | Select-Object -First 1
-if (-not $chromeEntry -or -not $discordEntry -or -not $exodusEntry) {
-    Write-Error "Missing exact-filename browser-chrome, discord-token, or wallet-exodus decoy in manifest.json"
+$walletEntry = if ($exodusEntry) { $exodusEntry } else { $manifest.entries | Where-Object { $_.category -in @("wallet-notes", "env-secrets") } | Select-Object -First 1 }
+if (-not $chromeEntry -or -not $secondaryEntry -or -not $walletEntry) {
+    Write-Error "Missing required browser-chrome, credential, or wallet decoy in manifest.json"
     exit 1
 }
 $chromeUserData = Split-Path -Parent (Split-Path -Parent $chromeEntry.path)
-$discordLevelDb = Split-Path -Parent $discordEntry.path
-$exodusSeedPath = $exodusEntry.path
-Write-Host "TARGETS: chromeUserData=$chromeUserData | discordLevelDb=$discordLevelDb | exodusSeed=$exodusSeedPath"
+$discordLevelDb = if ($discordEntry) { Split-Path -Parent $discordEntry.path } else { $secondaryEntry.path }
+$exodusSeedPath = $walletEntry.path
+Write-Host "TARGETS: chromeUserData=$chromeUserData | secondary=$discordLevelDb | wallet=$exodusSeedPath"
 
 function Invoke-TripwireIpc([hashtable]$Payload) {
     $pipe = [System.IO.Pipes.NamedPipeClientStream]::new(".", "win-tripwire-ipc", [System.IO.Pipes.PipeDirection]::InOut)
@@ -113,12 +115,15 @@ public static class StealerSimProbe {
                 }
             }
         }
-        // Stage 2: Glob Discord *.ldb files
+        // Stage 2: Glob Discord *.ldb files or read fallback credential decoy
         if (Directory.Exists(discordLevelDb)) {
             foreach (string ldb in Directory.GetFiles(discordLevelDb, "*.ldb")) {
                 byte[] raw = File.ReadAllBytes(ldb);
                 GC.KeepAlive(raw.Length);
             }
+        } else if (File.Exists(discordLevelDb)) {
+            byte[] raw = File.ReadAllBytes(discordLevelDb);
+            GC.KeepAlive(raw.Length);
         }
         // Stage 3: Read Exodus seed.seco
         if (File.Exists(exodusSeed)) {

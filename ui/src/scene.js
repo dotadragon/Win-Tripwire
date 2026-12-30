@@ -3,26 +3,28 @@ import * as THREE from "three";
 const THEMES = {
   normal: {
     primary: 0xd4af6a,
-    secondary: 0x94a3b8,
+    secondary: 0x14b8a6,
+    secondaryBright: 0x2dd4bf,
     alert: 0xff5d73,
     ice: 0x7dd3fc,
     iceRim: 0xe0f2fe,
-    bg: 0x09090b,
+    bg: 0x0c0e11,
     grid: 0xd4af6a,
-    chassis: 0x111114,
+    chassis: 0x14171b,
     edges: 0xd4af6a,
     chroma: 0.0,
     isNormal: true,
   },
   emerald_matrix: {
     primary: 0xd4af6a,
-    secondary: 0x94a3b8,
+    secondary: 0x14b8a6,
+    secondaryBright: 0x2dd4bf,
     alert: 0xff5d73,
     ice: 0x7dd3fc,
     iceRim: 0xe0f2fe,
-    bg: 0x09090b,
+    bg: 0x0c0e11,
     grid: 0xd4af6a,
-    chassis: 0x111114,
+    chassis: 0x14171b,
     edges: 0xd4af6a,
     chroma: 0.0,
     isNormal: true,
@@ -103,7 +105,16 @@ float fieldMask(vec2 uv) {
 
 void main() {
   if (uChroma < 0.05) {
-    gl_FragColor = vec4(uBg, 1.0);
+    vec2 centerDelta = (vUv - vec2(0.46, 0.50)) * vec2(1.35, 1.0);
+    float dist = length(centerDelta);
+    vec3 outerCol = vec3(0.031, 0.035, 0.043);
+    vec3 midCol = vec3(0.047, 0.055, 0.067);
+    vec3 centerCol = vec3(0.067, 0.078, 0.098);
+    float innerBlend = exp(-dist * dist * 2.8);
+    float outerBlend = 1.0 - smoothstep(0.28, 0.92, dist);
+    vec3 col = mix(outerCol, midCol, outerBlend);
+    col = mix(col, centerCol, innerBlend);
+    gl_FragColor = vec4(col, 1.0);
     return;
   }
   vec2 delta = (vUv - vec2(0.45, 0.48)) * (0.004 * uChroma);
@@ -137,8 +148,8 @@ uniform float uPulseStrength;
 uniform float uWebDim;
 void main() {
   float dist = length(vXZ);
-  float innerGlow = 0.65 + 0.35 * smoothstep(2.6, 0.5, dist);
-  float fade = smoothstep(5.5, 0.85, dist);
+  float innerGlow = 0.65 + 0.35 * (1.0 - smoothstep(0.5, 2.6, dist));
+  float fade = 1.0 - smoothstep(0.85, 5.5, dist);
   float wave = exp(-pow((dist - uPulseRadius) * 2.1, 2.0)) * uPulseStrength;
   vec3 col = uPulseStrength > 0.001 ? mix(uColor, uPulseColor, clamp(wave * 1.4, 0.0, 1.0)) : uColor;
   float alpha = (uOpacity * innerGlow * fade + wave * 0.68) * uWebDim;
@@ -200,7 +211,7 @@ float screenSample(vec2 uv) {
   float border = step(0.04, uv.x) * step(uv.x, 0.96) * step(0.06, uv.y) * step(uv.y, 0.94);
   float bars = step(0.42, fract(uv.x * 12.0)) * step(0.55, sin(uv.x * 22.0 + uTime * 2.2) * 0.5 + 0.5);
   float waveY = 0.52 + 0.14 * sin(uv.x * 14.0 - uTime * 2.8) * cos(uv.x * 5.0 + uTime);
-  float wave = smoothstep(0.048, 0.0, abs(uv.y - waveY));
+  float wave = 1.0 - smoothstep(0.0, 0.048, abs(uv.y - waveY));
   float scan = 0.78 + 0.22 * sin(uv.y * 84.0 - uTime * 5.0);
   float topBar = step(0.81, uv.y) * step(uv.y, 0.88) * step(0.09, uv.x) * step(uv.x, 0.55);
   float hudBars = step(0.14, uv.y) * step(uv.y, 0.26) * bars;
@@ -267,7 +278,12 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     alpha: false,
     powerPreference: "high-performance",
   });
-  const getTargetDpr = () => Math.min(window.devicePixelRatio || 1, 3);
+  const MAX_PIXEL_BUDGET = 8_500_000;
+  const getTargetDpr = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const area = Math.max(1, window.innerWidth * window.innerHeight);
+    return Math.max(1, Math.min(dpr, 2.5, Math.sqrt(MAX_PIXEL_BUDGET / area)));
+  };
   let activeDpr = getTargetDpr();
   renderer.setPixelRatio(activeDpr);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
@@ -277,6 +293,16 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const scene = new THREE.Scene();
   scene.fog = null;
+
+  // Lightweight directional tonal lighting for dimensional workstation chassis & faceted diamonds (no postprocessing)
+  const hemiLight = new THREE.HemisphereLight(0xf2f4f8, 0x161a22, 0.85);
+  scene.add(hemiLight);
+  const keyLight = new THREE.DirectionalLight(0xfff1d6, 1.4);
+  keyLight.position.set(3.4, 5.8, 4.2);
+  scene.add(keyLight);
+  const rimLight = new THREE.DirectionalLight(0x7ee7da, 0.58);
+  rimLight.position.set(-4.0, 2.4, -2.6);
+  scene.add(rimLight);
 
   const camera = new THREE.PerspectiveCamera(
     40,
@@ -362,6 +388,49 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   workstationGroup.scale.setScalar(0.34);
   scene.add(workstationGroup);
 
+  // Reusable single offscreen radial-gradient glow texture for lightweight volumetric Sprite halos
+  const glowCanvas = document.createElement("canvas");
+  glowCanvas.width = 128;
+  glowCanvas.height = 128;
+  const glowCtx = glowCanvas.getContext("2d");
+  if (glowCtx) {
+    const grad = glowCtx.createRadialGradient(64, 64, 0, 64, 64, 64);
+    grad.addColorStop(0.0, "rgba(255,255,255,0.68)");
+    grad.addColorStop(0.28, "rgba(255,255,255,0.28)");
+    grad.addColorStop(0.62, "rgba(255,255,255,0.06)");
+    grad.addColorStop(1.0, "rgba(255,255,255,0.0)");
+    glowCtx.fillStyle = grad;
+    glowCtx.fillRect(0, 0, 128, 128);
+  }
+  const glowTexture = new THREE.CanvasTexture(glowCanvas);
+  glowTexture.needsUpdate = true;
+
+  const coreGlowMat = new THREE.SpriteMaterial({
+    map: glowTexture,
+    color: THEMES.normal.secondary,
+    transparent: true,
+    opacity: 0.28,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const coreGlowSprite = new THREE.Sprite(coreGlowMat);
+  coreGlowSprite.position.set(0, 0.35, 0);
+  coreGlowSprite.scale.set(5.4, 3.6, 1);
+  workstationGroup.add(coreGlowSprite);
+
+  const ambientGlowMat = new THREE.SpriteMaterial({
+    map: glowTexture,
+    color: THEMES.normal.primary,
+    transparent: true,
+    opacity: 0.14,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const ambientGlowSprite = new THREE.Sprite(ambientGlowMat);
+  ambientGlowSprite.position.set(0, -0.55, -0.4);
+  ambientGlowSprite.scale.set(14.0, 8.2, 1);
+  workstationGroup.add(ambientGlowSprite);
+
   const chassisParts = [];
   pushNormalizedPart(chassisParts, new THREE.BoxGeometry(1.78, 0.96, 0.08), [0, 0.42, -0.16], [-0.05, 0, 0]);
   pushNormalizedPart(chassisParts, new THREE.BoxGeometry(0.18, 0.88, 0.11), [-0.94, 0.42, -0.1], [-0.05, 0.28, 0]);
@@ -374,19 +443,79 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
 
   const chassisGeo = mergeNormalizedParts(chassisParts);
   for (const part of chassisParts) part.dispose();
-  const chassisMat = new THREE.MeshBasicMaterial({
+  const chassisMat = new THREE.MeshLambertMaterial({
     color: THEMES.normal.chassis,
+    emissive: 0x090b0e,
     polygonOffset: true,
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
   workstationGroup.add(new THREE.Mesh(chassisGeo, chassisMat));
 
+  // WTW 01F-C2: Champagne Gold workstation detail pass. New meshes are NOT part
+  // of c1ProjectStation bounds (only screenMesh/chassisGeo/edgesGeo count), so
+  // the C1.1 pill/HUD collision layout is unchanged.
+  const c2GoldMat = new THREE.MeshStandardMaterial({
+    color: 0xd8b98a,
+    metalness: 0.85,
+    roughness: 0.32,
+    emissive: 0x1a1206,
+  });
+  const c2TrimParts = [];
+  pushNormalizedPart(c2TrimParts, new THREE.BoxGeometry(1.5, 0.026, 0.02), [0, -0.025, -0.105], [-0.05, 0, 0]);
+  pushNormalizedPart(c2TrimParts, new THREE.BoxGeometry(1.5, 0.02, 0.02), [0, 0.868, -0.105], [-0.05, 0, 0]);
+  const c2TrimGeo = mergeNormalizedParts(c2TrimParts);
+  for (const part of c2TrimParts) part.dispose();
+  workstationGroup.add(new THREE.Mesh(c2TrimGeo, c2GoldMat));
+
+  const c2KeyParts = [];
+  for (let c2Row = 0; c2Row < 4; c2Row += 1) {
+    for (let c2Col = 0; c2Col < 12; c2Col += 1) {
+      const c2Kx = -0.68 + c2Col * 0.104 + (c2Row % 2) * 0.012;
+      const c2Kz = 0.25 + c2Row * 0.08;
+      pushNormalizedPart(c2KeyParts, new THREE.BoxGeometry(0.088, 0.022, 0.062), [c2Kx, -0.342, c2Kz], [0.09, 0, 0]);
+    }
+  }
+  pushNormalizedPart(c2KeyParts, new THREE.BoxGeometry(0.56, 0.02, 0.06), [-0.14, -0.34, 0.55], [0.09, 0, 0]);
+  const c2KeyGeo = mergeNormalizedParts(c2KeyParts);
+  for (const part of c2KeyParts) part.dispose();
+  const c2KeyMat = new THREE.MeshLambertMaterial({ color: 0x2b2f36, emissive: 0x05070a });
+  workstationGroup.add(new THREE.Mesh(c2KeyGeo, c2KeyMat));
+
+  const c2LedGeo = new THREE.CircleGeometry(0.014, 12);
+  const c2LedMat = new THREE.MeshBasicMaterial({ color: THEMES.normal.secondary });
+  const c2LedMesh = new THREE.Mesh(c2LedGeo, c2LedMat);
+  c2LedMesh.position.set(0.72, -0.025, -0.1);
+  c2LedMesh.rotation.x = -0.05;
+  workstationGroup.add(c2LedMesh);
+
+  const c2ShadowCanvas = document.createElement("canvas");
+  c2ShadowCanvas.width = 128;
+  c2ShadowCanvas.height = 128;
+  const c2ShadowCtx = c2ShadowCanvas.getContext("2d");
+  if (c2ShadowCtx) {
+    const c2Grad = c2ShadowCtx.createRadialGradient(64, 64, 4, 64, 64, 64);
+    c2Grad.addColorStop(0.0, "rgba(0,0,0,0.42)");
+    c2Grad.addColorStop(0.55, "rgba(0,0,0,0.18)");
+    c2Grad.addColorStop(1.0, "rgba(0,0,0,0.0)");
+    c2ShadowCtx.fillStyle = c2Grad;
+    c2ShadowCtx.fillRect(0, 0, 128, 128);
+  }
+  const c2ShadowTex = new THREE.CanvasTexture(c2ShadowCanvas);
+  c2ShadowTex.needsUpdate = true;
+  const c2ShadowMat = new THREE.MeshBasicMaterial({ map: c2ShadowTex, transparent: true, depthWrite: false });
+  const c2ShadowGeo = new THREE.PlaneGeometry(4.2, 2.8);
+  const c2ShadowMesh = new THREE.Mesh(c2ShadowGeo, c2ShadowMat);
+  c2ShadowMesh.rotation.x = -Math.PI / 2;
+  c2ShadowMesh.position.set(0.1, -1.58, 0.15);
+  workstationGroup.add(c2ShadowMesh);
+
+
   const edgesGeo = new THREE.EdgesGeometry(chassisGeo, 24);
   const edgesMat = new THREE.LineBasicMaterial({
     color: THEMES.normal.edges,
     transparent: true,
-    opacity: 0.65,
+    opacity: 0.78,
   });
   workstationGroup.add(new THREE.LineSegments(edgesGeo, edgesMat));
 
@@ -555,9 +684,12 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const beamLines = new THREE.LineSegments(beamGeo, beamMat);
   scene.add(beamLines);
 
-  // Faceted diamond/octahedron bait nodes + upward light spires
+  // Faceted diamond/octahedron bait nodes + subtle upward light spires
   const nodeGeo = new THREE.OctahedronGeometry(0.068, 0);
-  const nodeMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const nodeMat = new THREE.MeshLambertMaterial({
+    color: 0xffffff,
+    flatShading: true,
+  });
   const nodeInstanced = new THREE.InstancedMesh(nodeGeo, nodeMat, MAX_NODES);
   nodeInstanced.count = 0;
   scene.add(nodeInstanced);
@@ -566,7 +698,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   for (let i = 0; i < 32; i += 1) {
     const t = i / 31;
     // DataTexture row 0 is bottom (base of cylinder) -> fade smoothly upward
-    const alpha = Math.round(Math.pow(1.0 - t, 2.2) * 168);
+    const alpha = Math.round(Math.pow(1.0 - t, 2.4) * 150);
     spireTexData[i * 4] = 255;
     spireTexData[i * 4 + 1] = 255;
     spireTexData[i * 4 + 2] = 255;
@@ -574,13 +706,13 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
   const spireTex = new THREE.DataTexture(spireTexData, 1, 32, THREE.RGBAFormat);
   spireTex.needsUpdate = true;
-  const spireGeo = new THREE.CylinderGeometry(0.006, 0.036, 0.68, 8, 1, true);
-  spireGeo.translate(0, 0.34, 0);
+  const spireGeo = new THREE.CylinderGeometry(0.003, 0.018, 0.32, 8, 1, true);
+  spireGeo.translate(0, 0.16, 0);
   const spireMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     map: spireTex,
     transparent: true,
-    opacity: 0.26,
+    opacity: 0.16,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
@@ -588,9 +720,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   spireInstanced.count = 0;
   scene.add(spireInstanced);
 
-  const PACKETS_PER_NODE = 3;
+  const PACKETS_PER_NODE = 1;
   const PACKET_COUNT = MAX_NODES * PACKETS_PER_NODE;
-  const packetGeo = new THREE.SphereGeometry(0.032, 10, 8);
+  const packetGeo = new THREE.SphereGeometry(0.011, 8, 8);
   const packetMat = new THREE.MeshBasicMaterial({
     color: THEMES.normal.secondary,
     transparent: true,
@@ -650,7 +782,8 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   const attackerWorldPos = new THREE.Vector3();
   const pcWorldCenter = new THREE.Vector3(-0.35, -0.18, 0.0);
   const hudWorldAnchor = new THREE.Vector3(-0.35, 0.46, 0.0);
-  const armedColor = new THREE.Color(THEMES.normal.secondary);
+  const armedColor = new THREE.Color(THEMES.normal.secondaryBright);
+  const spireArmedColor = new THREE.Color(THEMES.normal.secondary);
   const missingColor = new THREE.Color(THEMES.normal.alert);
 
   for (let i = 0; i < PARTICLE_COUNT; i += 1) {
@@ -817,29 +950,6 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     return { groupKey: c || fallbackLabel.toLowerCase(), label: fallbackLabel };
   }
 
-  // 12 deterministic outer-ring elliptical slots strictly outside workstation & HUD radius
-  const BAITS_12_SLOTS = [
-    // Left outer arc (6 perspective-compensated vertical bands top -> bottom)
-    { angle: -1.99, side: "left", rScale: 1.04 },
-    { angle: -2.54, side: "left", rScale: 1.02 },
-    { angle: -2.92, side: "left", rScale: 1.00 },
-    { angle:  2.98, side: "left", rScale: 1.00 },
-    { angle:  2.58, side: "left", rScale: 1.02 },
-    { angle:  2.16, side: "left", rScale: 1.04 },
-    // Right outer arc (6 perspective-compensated vertical bands top -> bottom)
-    { angle: -1.15, side: "right", rScale: 1.04 },
-    { angle: -0.60, side: "right", rScale: 1.02 },
-    { angle: -0.22, side: "right", rScale: 1.00 },
-    { angle:  0.16, side: "right", rScale: 1.00 },
-    { angle:  0.56, side: "right", rScale: 1.02 },
-    { angle:  0.98, side: "right", rScale: 1.04 },
-    // Extra overflow slots (13..16)
-    { angle: -1.57, side: "above", rScale: 1.12 },
-    { angle:  1.57, side: "below", rScale: 1.12 },
-    { angle: -2.35, side: "left", rScale: 1.18 },
-    { angle: -0.79, side: "right", rScale: 1.18 },
-  ];
-
   function shortBaitPillLabel(item) {
     const rawPath = String(item?.file_path || item?.path || "");
     const fileName = rawPath.split(/[\\/]/).pop() || "";
@@ -949,7 +1059,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     let bOffset = 0;
     for (let idx = 0; idx < count; idx += 1) {
       const node = currentNodes[idx];
-      const a = node.baseAngle + (isHomeOrbit ? orbitAngle : 0);
+      const a = node.baseAngle + orbitAngle;
       const rs = node.rScale || 1.0;
       const ox = Math.cos(a) * rx * rs;
       const oz = Math.sin(a) * rz * rs;
@@ -962,26 +1072,27 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       const z = oz * 0.9;
       node.pos.set(x, y, z);
 
-      // Sequential entry light-up scale (0 -> 1 over first 1.2s)
+      // Sequential entry light-up scale (every node reaches 1.0 cleanly when entryProgress === 1.0)
+      const staggerDelay = Math.min(0.45, idx * 0.03);
       const entryNodeProgress = reducedMotion
         ? 1.0
-        : Math.max(0.0, Math.min(1.0, (entryProgress * 1.35) - idx * 0.055));
+        : Math.max(0.0, Math.min(1.0, (entryProgress - staggerDelay) / (1.0 - staggerDelay)));
       const entryEase = entryNodeProgress * (2.0 - entryNodeProgress);
 
       const isSelected = Boolean(selectedPath && node.path.toLowerCase() === selectedPath);
       const threatPulse = node.threat ? (0.5 + 0.5 * Math.sin(timeSec * 6.5)) : 0;
       const hoverBoost = (idx === hoveredNodeIdx || isSelected ? 1.36 : 1.0) * (1.0 + threatPulse * 0.22);
       scratchObj.position.set(x, y, z);
-      scratchObj.rotation.set(timeSec * 0.16 + idx, a * 1.2 + timeSec * 0.10, 0);
+      scratchObj.rotation.set(0, a + timeSec * 0.08 + idx * 0.35, 0);
       scratchObj.scale.setScalar(Math.max(0.001, hoverBoost * entryEase));
       scratchObj.updateMatrix();
       nodeInstanced.setMatrixAt(idx, scratchObj.matrix);
 
-      // Vertical upward light spire anchored cleanly to each node
+      // Subtle vertical light spire anchored cleanly to each node
       scratchObj.position.set(x, y, z);
       scratchObj.rotation.set(0, 0, 0);
-      const spireH = (idx === hoveredNodeIdx || isSelected ? 1.45 : 1.0) * (0.85 + 0.15 * Math.sin(timeSec * 0.65 + idx)) * entryEase;
-      scratchObj.scale.set(isSelected ? 1.35 : 1.0, Math.max(0.001, spireH), isSelected ? 1.35 : 1.0);
+      const spireH = (idx === hoveredNodeIdx || isSelected ? 1.28 : 1.0) * (0.88 + 0.12 * Math.sin(timeSec * 0.65 + idx)) * entryEase;
+      scratchObj.scale.set(isSelected ? 1.2 : 1.0, Math.max(0.001, spireH), isSelected ? 1.2 : 1.0);
       scratchObj.updateMatrix();
       spireInstanced.setMatrixAt(idx, scratchObj.matrix);
 
@@ -1006,35 +1117,54 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         scratchColor.copy(node.missing ? missingColor : armedColor);
       }
       nodeInstanced.setColorAt(idx, scratchColor);
-      spireInstanced.setColorAt(idx, scratchColor);
+      spireInstanced.setColorAt(
+        idx,
+        (!node.threat && !node.missing && !(isSelected && currentViewMode === "baits") && !safeTestSeq.active && !actionSeq.active)
+          ? spireArmedColor
+          : scratchColor
+      );
 
-      // Quadratic Bezier curved telemetry arc from bait node to workstation hub (zero per-frame alloc)
-      const cx = (x + hubX) * 0.5;
-      const cy = Math.max(y, hubY) + 0.44;
-      const cz = z * 0.5;
+      // Quadratic Bezier curved telemetry arc from bait node to slight perimeter offset at workstation base (zero per-frame alloc)
+      const dirX = x - hubX;
+      const dirZ = z;
+      const dirLen = Math.max(0.001, Math.hypot(dirX, dirZ));
+      const baseOffR = 0.36;
+      const endX = hubX + (dirX / dirLen) * baseOffR;
+      const endY = hubY - 0.10;
+      const endZ = (dirZ / dirLen) * (baseOffR * 0.85);
+      const cx = (x + endX) * 0.5;
+      const cy = Math.max(y, endY) + 0.38;
+      const cz = (z + endZ) * 0.5;
       for (let s = 0; s < ARC_SEGS; s += 1) {
         const t0 = s / ARC_SEGS;
         const t1 = (s + 1) / ARC_SEGS;
         const u0 = 1.0 - t0;
         const u1 = 1.0 - t1;
-        beamArr[bOffset] = u0 * u0 * x + 2 * u0 * t0 * cx + t0 * t0 * hubX;
-        beamArr[bOffset + 1] = u0 * u0 * y + 2 * u0 * t0 * cy + t0 * t0 * hubY;
-        beamArr[bOffset + 2] = u0 * u0 * z + 2 * u0 * t0 * cz;
-        beamArr[bOffset + 3] = u1 * u1 * x + 2 * u1 * t1 * cx + t1 * t1 * hubX;
-        beamArr[bOffset + 4] = u1 * u1 * y + 2 * u1 * t1 * cy + t1 * t1 * hubY;
-        beamArr[bOffset + 5] = u1 * u1 * z + 2 * u1 * t1 * cz;
+        beamArr[bOffset] = u0 * u0 * x + 2 * u0 * t0 * cx + t0 * t0 * endX;
+        beamArr[bOffset + 1] = u0 * u0 * y + 2 * u0 * t0 * cy + t0 * t0 * endY;
+        beamArr[bOffset + 2] = u0 * u0 * z + 2 * u0 * t0 * cz + t0 * t0 * endZ;
+        beamArr[bOffset + 3] = u1 * u1 * x + 2 * u1 * t1 * cx + t1 * t1 * endX;
+        beamArr[bOffset + 4] = u1 * u1 * y + 2 * u1 * t1 * cy + t1 * t1 * endY;
+        beamArr[bOffset + 5] = u1 * u1 * z + 2 * u1 * t1 * cz + t1 * t1 * endZ;
         bOffset += 6;
       }
 
+      // Slow inward-only telemetry packets: outer diamond -> exact same curved arc -> workstation base perimeter
+      // Independent traversal times (~13.33s, 14.81s, 16.67s) with smooth endpoint fade and restrained 4K-capped diameter
+      const beadSpeed = 0.060 + (idx % 3) * 0.0075;
+      const pxCapScale = Math.min(1.0, 1120 / Math.max(720, window.innerHeight));
       for (let k = 0; k < PACKETS_PER_NODE; k += 1) {
-        const prog = (timeSec * 0.075 + idx * 0.17 + k / PACKETS_PER_NODE) % 1.0;
+        const prog = (timeSec * beadSpeed + idx * 0.17 + k / PACKETS_PER_NODE) % 1.0;
         const u = 1.0 - prog;
-        const px = u * u * x + 2 * u * prog * cx + prog * prog * hubX;
-        const py = u * u * y + 2 * u * prog * cy + prog * prog * hubY;
-        const pz = u * u * z + 2 * u * prog * cz;
+        const px = u * u * x + 2 * u * prog * cx + prog * prog * endX;
+        const py = u * u * y + 2 * u * prog * cy + prog * prog * endY;
+        const pz = u * u * z + 2 * u * prog * cz + prog * prog * endZ;
+        const fadeIn = THREE.MathUtils.smoothstep(prog, 0.0, 0.055);
+        const fadeOut = 1.0 - THREE.MathUtils.smoothstep(prog, 0.88, 1.0);
+        const visibility = fadeIn * fadeOut;
         scratchObj.position.set(px, py, pz);
         scratchObj.rotation.set(0, 0, 0);
-        scratchObj.scale.setScalar((0.8 + Math.sin(prog * Math.PI) * 0.55) * entryEase);
+        scratchObj.scale.setScalar((visibility > 0.001 ? 0.86 + visibility * 0.14 : 0.0) * visibility * entryEase * pxCapScale);
         scratchObj.updateMatrix();
         packetInstanced.setMatrixAt(pIdx, scratchObj.matrix);
         pIdx += 1;
@@ -1063,10 +1193,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     const source = Array.isArray(lastDecoysInput) ? lastDecoysInput : [];
 
     if (currentViewMode === "baits") {
-      // Display ALL individual planted baits (up to MAX_NODES=16) on the 3D radial web
+      // Balanced 360-degree angular distribution across all 4 quadrants with gentle organic radial variation
       const list = source.slice(0, MAX_NODES);
+      const totalBaits = Math.max(1, list.length);
       currentNodes = list.map((item, idx) => {
-        const slot = BAITS_12_SLOTS[idx % BAITS_12_SLOTS.length];
+        const angle = -Math.PI * 0.5 + ((idx + 0.35) / totalBaits) * Math.PI * 2;
+        const rScale = 0.90 + 0.12 * Math.sin(idx * 2.15 + 0.7);
+        const side = Math.cos(angle) >= 0 ? "right" : "left";
+        const slot = { angle, side, rScale };
         const isMissing = lastMissingSet ? lastMissingSet.has(String(item.path || "").toLowerCase()) : false;
         const gKey = categoryGroupMeta(item.category, "").groupKey;
         return {
@@ -1106,7 +1240,289 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     rebuildPillElements();
   }
 
+  
+// WTW 01F-C1: screen-space geometry and interaction state.
+const c1Matrix = new THREE.Matrix4();
+const c1WorldMatrix = new THREE.Matrix4();
+const c1Point = new THREE.Vector3();
+const c1Ray = new THREE.Raycaster();
+const c1Ndc = new THREE.Vector2();
+const c1WorkBox = new THREE.Box3();
+
+const c1Vertices = [];
+const c1VertexKeys = new Set();
+
+{
+  const position = nodeGeo.getAttribute("position");
+
+  for (let i = 0; i < position.count; i++) {
+    const x = position.getX(i);
+    const y = position.getY(i);
+    const z = position.getZ(i);
+    const key = `${x},${y},${z}`;
+
+    if (!c1VertexKeys.has(key)) {
+      c1VertexKeys.add(key);
+      c1Vertices.push(new THREE.Vector3(x, y, z));
+    }
+  }
+}
+
+let c1Diamonds = [];
+let c1Audit = [];
+let c1StationRect = null;
+let c1HudRect = null;
+let c1AttackRect = null;
+let c1DrawerObserver = null;
+let c1LastFrameKey = "";
+let c1Pointer = null;
+let c1SavedFocusPath = "";
+let c1Disposed = false;
+let c1LayoutQueued = false;
+let c1LastCameraOffset = "";
+
+function c1Clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function c1Rect(x, y, w, h) {
+  return {
+    x, y, w, h,
+    left: x,
+    right: x + w,
+    top: y,
+    bottom: y + h
+  };
+}
+
+function c1DomRect(el) {
+  if (!el || el.hidden) return null;
+
+  const r = el.getBoundingClientRect();
+
+  if (r.width < 1 || r.height < 1) return null;
+
+  return c1Rect(r.left, r.top, r.width, r.height);
+}
+
+function c1Gap(a, b) {
+  if (!a || !b) return Number.POSITIVE_INFINITY;
+
+  const dx = Math.max(
+    a.left - b.right,
+    b.left - a.right,
+    0
+  );
+
+  const dy = Math.max(
+    a.top - b.bottom,
+    b.top - a.bottom,
+    0
+  );
+
+  if (dx > 0 || dy > 0) {
+    return Math.hypot(dx, dy);
+  }
+
+  const overlapX = Math.min(a.right, b.right) -
+    Math.max(a.left, b.left);
+
+  const overlapY = Math.min(a.bottom, b.bottom) -
+    Math.max(a.top, b.top);
+
+  return -Math.min(overlapX, overlapY);
+}
+
+function c1PointGap(rect, x, y) {
+  return Math.hypot(
+    Math.max(rect.left - x, x - rect.right, 0),
+    Math.max(rect.top - y, y - rect.bottom, 0)
+  );
+}
+
+function c1Project(v, width, height) {
+  c1Point.copy(v).project(camera);
+
+  return {
+    x: (c1Point.x * 0.5 + 0.5) * width,
+    y: (-c1Point.y * 0.5 + 0.5) * height,
+    z: c1Point.z
+  };
+}
+
+function c1ProjectDiamonds(width, height) {
+  nodeInstanced.updateWorldMatrix(true, false);
+
+  const result = [];
+
+  for (let i = 0; i < currentNodes.length; i++) {
+    nodeInstanced.getMatrixAt(i, c1Matrix);
+
+    c1WorldMatrix.multiplyMatrices(
+      nodeInstanced.matrixWorld,
+      c1Matrix
+    );
+
+    c1Point.set(0, 0, 0)
+      .applyMatrix4(c1WorldMatrix)
+      .project(camera);
+
+    const x = (c1Point.x * 0.5 + 0.5) * width;
+    const y = (-c1Point.y * 0.5 + 0.5) * height;
+    const depth = c1Point.z;
+
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+
+    for (const v of c1Vertices) {
+      c1Point.copy(v)
+        .applyMatrix4(c1WorldMatrix)
+        .project(camera);
+
+      const px = (c1Point.x * 0.5 + 0.5) * width;
+      const py = (-c1Point.y * 0.5 + 0.5) * height;
+
+      left = Math.min(left, px);
+      right = Math.max(right, px);
+      top = Math.min(top, py);
+      bottom = Math.max(bottom, py);
+    }
+
+    result.push({
+      ...c1Rect(
+        left,
+        top,
+        right - left,
+        bottom - top
+      ),
+      cx: x,
+      cy: y,
+      depth,
+      index: i
+    });
+  }
+
+  return result;
+}
+
+function c1ProjectStation(width, height) {
+  // WTW 01F-C1.1: project ONLY the physical workstation body (chassis mesh,
+  // edge lines, screen). Old whole-group Box3 included decorative effects,
+  // inflating bounds -> false label collisions and HUD far below the computer.
+  workstationGroup.updateWorldMatrix(true, true);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let found = false;
+  workstationGroup.traverse((obj) => {
+    if (!obj.visible) return;
+    const geo = obj.geometry;
+    if (!geo) return;
+    if (obj !== screenMesh && geo !== chassisGeo && geo !== edgesGeo) return;
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const bb = geo.boundingBox;
+    if (!bb || bb.isEmpty()) return;
+    obj.updateWorldMatrix(true, false);
+    for (let i = 0; i < 8; i++) {
+      c1Point.set(
+        (i & 1) ? bb.max.x : bb.min.x,
+        (i & 2) ? bb.max.y : bb.min.y,
+        (i & 4) ? bb.max.z : bb.min.z
+      );
+      c1Point.applyMatrix4(obj.matrixWorld);
+      const p = c1Project(c1Point, width, height);
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+      found = true;
+    }
+  });
+  if (!found) return null;
+  return c1Rect(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY));
+}
+
+function c1ClearCameraOffset() {
+  if (!c1LastCameraOffset) return;
+
+  camera.clearViewOffset();
+  c1LastCameraOffset = "";
+}
+
+function c1ApplyCameraOffset(bounds) {
+  if (!bounds) {
+    c1ClearCameraOffset();
+    return;
+  }
+
+  const { w, h, openCx, openCy } = bounds;
+
+  const ox = Math.round(w * 0.5 - openCx);
+  const oy = Math.round(h * 0.5 - openCy);
+
+  const key = `${w}:${h}:${ox}:${oy}`;
+
+  if (c1LastCameraOffset === key) return;
+
+  camera.setViewOffset(w, h, ox, oy, w, h);
+
+  c1LastCameraOffset = key;
+}
+
+function c1RequestLayout() {
+  if (c1LayoutQueued || c1Disposed) return;
+
+  c1LayoutQueued = true;
+
+  requestAnimationFrame(() => {
+    c1LayoutQueued = false;
+
+    if (c1Disposed) return;
+
+    measureOpenBounds();
+    updateProjectedPills(1);
+  });
+}
+
+function c1SetSelection(path) {
+  if (
+    !path ||
+    typeof path !== "string" ||
+    !currentNodes.some(n => n.path === path)
+  ) return;
+
+  selectedPath = path.toLowerCase();
+
+  for (const item of pillButtons) {
+    const selected =
+      String(item.node.path || "").toLowerCase() === selectedPath;
+
+    item.btn.classList.toggle("selected", selected);
+    item.btn.setAttribute("aria-pressed", String(selected));
+  }
+
+  if (onSelectPill) onSelectPill(path);
+}
+
+
   function rebuildPillElements() {
+    c1SavedFocusPath = "";
+
+    for (const previous of pillButtons) {
+      if (previous.btn === document.activeElement) {
+        c1SavedFocusPath = previous.node.path || "";
+        break;
+      }
+    }
+
+    hoveredNodeIdx = -1;
+    lastHudX = NaN;
+    lastHudY = NaN;
+    c1LastFrameKey = "";
+    c1Audit = [];
+    c1Diamonds = [];
+    
     if (!pillsLayer) return;
     pillsLayer.replaceChildren();
     workstationHudEl = null;
@@ -1160,7 +1576,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     updateProjectedPills(1.0);
   }
 
-  function measureOpenBounds() {
+  function c1MeasureOriginalBounds() {
     const w = window.innerWidth;
     const h = window.innerHeight;
     if (w < 960) {
@@ -1181,12 +1597,25 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     if (currentViewMode === "history" || currentViewMode === "incident") {
       // Pan and dim the 3D radial web cleanly toward the right side behind frosted cards
       hubXGoal = 1.95;
-      hubYGoal = -0.18;
+      hubYGoal = -0.32;
       orbitRxGoal = 2.05;
       orbitRzGoal = 1.42;
       camGoalPos.set(0.35, 5.15, 6.35);
-      camTargetGoal.set(0.65, -0.10, 0);
-      webDimGoal = 0.56;
+      camTargetGoal.set(0.65, -0.18, 0);
+      webDimGoal = 0.28;
+      cachedBounds = null;
+      return null;
+    }
+
+    if (currentViewMode === "trusted" || currentViewMode === "settings" || (currentViewMode === "baits" && !baitsMapMode)) {
+      // Subtle lowered/angled ambient horizon view peeking softly behind frosted cards
+      hubXGoal = 0.0;
+      hubYGoal = -0.92;
+      orbitRxGoal = 2.85;
+      orbitRzGoal = 1.95;
+      camGoalPos.set(0.0, 3.55, 8.4);
+      camTargetGoal.set(0.0, -1.55, 0);
+      webDimGoal = 0.48;
       cachedBounds = null;
       return null;
     }
@@ -1219,14 +1648,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       hubYGoal = Math.max(-0.95, Math.min(0.45, ndcY * worldSpanY * 0.5 - 0.14));
       camTargetGoal.set(hubXGoal * 0.55, -0.06, 0);
 
-      let maxPillW = 148;
-      for (let i = 0; i < pillButtons.length; i += 1) {
-        if (pillButtons[i].w > maxPillW) maxPillW = pillButtons[i].w;
-      }
-      const screenRx = Math.max(160, openW * 0.46 - maxPillW - 14);
-      const screenRy = Math.max(120, openH * 0.45 - 8);
+      // Target 55-68% of usable stage width and 45-65% of usable stage height on FHD/QHD/4K
+      // Compensate for camera pitch foreshortening so all 4 quadrants are vertically balanced
+      const sinPitch = Math.abs(camGoalPos.y) / Math.max(0.001, camDist);
+      const effectiveSin = Math.max(0.55, sinPitch + 0.08);
+      const screenRx = Math.max(160, openW * 0.31);
+      const screenRy = Math.max(135, openH * 0.275);
       orbitRxGoal = Math.max(1.55, Math.min(2.45, (screenRx / Math.max(1, w)) * worldSpanX));
-      orbitRzGoal = Math.max(1.22, Math.min(1.82, (screenRy / Math.max(1, h)) * worldSpanY));
+      orbitRzGoal = Math.max(1.45, Math.min(2.35, ((screenRy / Math.max(1, h)) * worldSpanY) / effectiveSin));
       orbitRx = orbitRxGoal;
       orbitRz = orbitRzGoal;
       webDimGoal = 1.0;
@@ -1291,176 +1720,731 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     return cachedBounds;
   }
 
-  function updateProjectedPills(dtSec = 0.016) {
-    if (!pillsLayer || pillsLayer.classList.contains("hidden")) return;
-    const bounds = cachedBounds;
-    if (!bounds) {
-      pillsLayer.classList.add("compact-hidden");
-      return;
-    }
+  
+function measureOpenBounds() {
+  if (pillsLayer) {
     pillsLayer.classList.remove("compact-hidden");
+  }
 
-    const { w, h, minX, maxX, pillMinY, maxY } = bounds;
-    const hud = ensureWorkstationHud();
-    const hudW = cachedHudW;
-    const hudH = cachedHudH;
-    // Pin USER nameplate cleanly centered directly beneath the 3D workstation base
-    scratchProj.copy(hudWorldAnchor).project(camera);
-    const anchorScreenX = (scratchProj.x * 0.5 + 0.5) * w;
-    const anchorScreenY = (-scratchProj.y * 0.5 + 0.5) * h;
-    const hudX = Math.round(Math.max(minX, Math.min(maxX - hudW, anchorScreenX - hudW * 0.5)));
-    const hudY = Math.round(Math.max(pillMinY, Math.min(maxY - hudH - 36, anchorScreenY)));
-    if (hudX !== lastHudX || hudY !== lastHudY) {
-      lastHudX = hudX;
-      lastHudY = hudY;
-      hud.style.transform = `translate3d(${hudX}px, ${hudY}px, 0)`;
-    }
+  c1MeasureOriginalBounds();
 
-    const minZ = -orbitRz;
-    const maxZ = orbitRz;
-    const zRange = Math.max(0.01, maxZ - minZ);
-    const gap = 7;
+  if (!cachedBounds) {
+    c1ClearCameraOffset();
+    return;
+  }
 
-    scratchProj.set(hubX, hubY, 0).project(camera);
-    const hubScreenX = (scratchProj.x * 0.5 + 0.5) * w;
-    const hubScreenY = (-scratchProj.y * 0.5 + 0.5) * h;
+  const isHome = currentViewMode === "home";
+  const isMap = currentViewMode === "baits" && baitsMapMode;
 
-    const placed = [];
-    for (let i = 0; i < pillButtons.length; i += 1) {
-      const item = pillButtons[i];
-      const { node } = item;
-      const pw = item.w;
-      const ph = item.h;
+  if (!isHome && !isMap) {
+    c1ClearCameraOffset();
+    return;
+  }
 
-      scratchProj.copy(node.pos).project(camera);
-      const projX = (scratchProj.x * 0.5 + 0.5) * w;
-      const projY = (-scratchProj.y * 0.5 + 0.5) * h;
-      node.screenX = projX;
-      node.screenY = projY;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
 
-      let rawX = projX + gap;
-      let rawY = projY - ph * 0.5;
-      if (node.pillSide === "radial") {
-        const dx = projX - hubScreenX;
-        const dy = projY - hubScreenY;
-        const len = Math.max(1, Math.hypot(dx, dy));
-        const ux = dx / len;
-        const uy = dy / len;
-        const cx = projX + ux * (pw * 0.36 + 8);
-        const cy = projY + uy * (ph * 0.45 + 6);
-        rawX = cx - pw * 0.5;
-        rawY = cy - ph * 0.5;
-      } else if (node.pillSide === "left") {
-        rawX = projX - pw - gap;
-      } else if (node.pillSide === "below") {
-        rawX = projX - pw * 0.5;
-        rawY = projY + gap;
-      } else if (node.pillSide === "above") {
-        rawX = projX - pw * 0.5;
-        rawY = projY - ph - gap;
-      }
+  let minX = cachedBounds.minX;
+  let maxX = cachedBounds.maxX;
+  let minY = cachedBounds.pillMinY;
+  let maxY = cachedBounds.maxY;
 
-      const tx = Math.max(minX, Math.min(maxX - pw, rawX));
-      const ty = Math.max(pillMinY, Math.min(maxY - ph, rawY));
-      placed.push({ item, pw, ph, x: tx, y: ty });
-    }
+  if (isMap) {
+    const stage = document.getElementById("baitsMapStage");
+    const drawer = document.getElementById("baitsInspectorDrawer");
 
-    if (currentViewMode !== "baits" && placed.length > 1) {
-      const hudPad = 8;
-      const hx1 = hudX - hudPad;
-      const hy1 = hudY - hudPad;
-      const hx2 = hudX + hudW + hudPad;
-      const hy2 = hudY + hudH + hudPad;
-      for (let pass = 0; pass < 4; pass += 1) {
-        for (let i = 0; i < placed.length; i += 1) {
-          const p = placed[i];
-          const ox = Math.min(p.x + p.pw, hx2) - Math.max(p.x, hx1);
-          const oy = Math.min(p.y + p.ph, hy2) - Math.max(p.y, hy1);
-          if (ox > 0 && oy > 0) {
-            // Always push smoothly downward below HUD so bottom-arc pills never flip across HUD mid-Y
-            p.y = hy2 + 2;
-          }
-          p.x = Math.max(minX, Math.min(maxX - p.pw, p.x));
-          p.y = Math.max(pillMinY, Math.min(maxY - p.ph, p.y));
+    const stageRect = c1DomRect(stage);
+
+    if (stageRect) {
+      minX = Math.max(12, stageRect.left + 16);
+      maxX = Math.min(w - 12, stageRect.right - 16);
+      minY = Math.max(12, stageRect.top + 16);
+      maxY = Math.min(h - 12, stageRect.bottom - 16);
+
+      if (drawer?.classList.contains("open")) {
+        const drawerWidth = drawer.offsetWidth;
+
+        if (drawerWidth > 0) {
+          const host = drawer.offsetParent;
+          const parentRect = host?.getBoundingClientRect();
+
+          const rightEdge = parentRect
+            ? Math.min(w, parentRect.right)
+            : Math.min(w, stageRect.right);
+
+          const drawerLeft = rightEdge - drawerWidth;
+
+          maxX = Math.min(maxX, drawerLeft - 18);
         }
-        for (let i = 0; i < placed.length; i += 1) {
-          for (let j = i + 1; j < placed.length; j += 1) {
-            const a = placed[i];
-            const b = placed[j];
-            const sep = 4;
-            const ox = Math.min(a.x + a.pw + sep, b.x + b.pw + sep) - Math.max(a.x, b.x);
-            const oy = Math.min(a.y + a.ph + sep, b.y + b.ph + sep) - Math.max(a.y, b.y);
-            if (ox > 0 && oy > 0) {
-              const dirY = (a.y + a.ph * 0.5) <= (b.y + b.ph * 0.5) ? -1 : 1;
-              const shift = (oy + 1) * 0.5;
-              a.y += dirY * shift;
-              b.y -= dirY * shift;
-              a.x = Math.max(minX, Math.min(maxX - a.pw, a.x));
-              a.y = Math.max(pillMinY, Math.min(maxY - a.ph, a.y));
-              b.x = Math.max(minX, Math.min(maxX - b.pw, b.x));
-              b.y = Math.max(pillMinY, Math.min(maxY - b.ph, b.y));
-            }
-          }
-        }
-      }
-    }
-
-    for (let i = 0; i < placed.length; i += 1) {
-      const { item, pw, ph, x: solvedX, y: solvedY } = placed[i];
-      let targetX = solvedX;
-      let targetY = solvedY;
-      if (currentViewMode !== "baits" && dtSec < 0.25 && item.curX !== null && item.curY !== null) {
-        const dx = solvedX - item.curX;
-        const dy = solvedY - item.curY;
-        const dist = Math.hypot(dx, dy);
-        const maxStep = 1.9;
-        if (dist > maxStep) {
-          const scale = maxStep / dist;
-          targetX = Math.max(minX, Math.min(maxX - pw, item.curX + dx * scale));
-          targetY = Math.max(pillMinY, Math.min(maxY - ph, item.curY + dy * scale));
-        }
-      }
-      const { node, btn } = item;
-      const depthNorm = Math.max(0, Math.min(1, (node.pos.z - minZ) / zRange));
-      const targetScale = 0.94 + depthNorm * 0.08;
-      const targetOpacity = 0.86 + depthNorm * 0.14;
-
-      item.curX = targetX;
-      item.curY = targetY;
-      item.curScale = targetScale;
-      item.curOpacity = targetOpacity;
-
-      const snapX = Math.round(targetX);
-      const snapY = Math.round(targetY);
-      if (Number.isNaN(item.lastX) || snapX !== item.lastX || snapY !== item.lastY) {
-        item.lastX = snapX;
-        item.lastY = snapY;
-        item.lastScale = 1.0;
-        btn.style.transform = `translate3d(${snapX}px, ${snapY}px, 0)`;
-      }
-      if (item.lastOpacity !== targetOpacity) {
-        item.lastOpacity = targetOpacity;
-        btn.style.opacity = targetOpacity.toFixed(2);
-      }
-      const nextZ = String(Math.round(10 + depthNorm * 20));
-      if (item.lastZ !== nextZ) {
-        item.lastZ = nextZ;
-        btn.style.zIndex = nextZ;
-      }
-    }
-
-    if (attackerTagEl) {
-      if (safeTestSeq.active && attackSpikeMesh.visible) {
-        attackerTagEl.classList.remove("hidden");
-        scratchProj.copy(attackerWorldPos).project(camera);
-        const ax = Math.round(Math.max(minX + 4, Math.min(maxX - 180, (scratchProj.x * 0.5 + 0.5) * w - 82)));
-        const ay = Math.round(Math.max(pillMinY + 2, Math.min(maxY - 34, (-scratchProj.y * 0.5 + 0.5) * h - 38)));
-        attackerTagEl.style.transform = `translate3d(${ax}px, ${ay}px, 0)`;
-      } else {
-        attackerTagEl.classList.add("hidden");
       }
     }
   }
+
+  if (
+    ![minX, maxX, minY, maxY].every(Number.isFinite) ||
+    maxX - minX < 220 ||
+    maxY - minY < 140
+  ) {
+    cachedBounds = null;
+    c1ClearCameraOffset();
+    return;
+  }
+
+  const openW = maxX - minX;
+  const openH = maxY - minY;
+
+  const openCx = (minX + maxX) * 0.5;
+  const openCy = (minY + maxY) * 0.5;
+
+  for (const item of pillButtons) {
+    const btn = item.btn;
+
+    const selected =
+      String(item.node.path || "").toLowerCase() === selectedPath;
+
+    btn.type = "button";
+
+    btn.setAttribute("aria-pressed", String(selected));
+
+    btn.setAttribute(
+      "aria-label",
+      `Inspect ${item.node.label || "bait"}`
+    );
+
+    item.w = Math.max(1, btn.offsetWidth || item.w || 112);
+    item.h = Math.max(1, btn.offsetHeight || item.h || 26);
+
+    if (c1SavedFocusPath && item.node.path === c1SavedFocusPath) {
+      btn.focus({ preventScroll: true });
+      c1SavedFocusPath = "";
+    }
+  }
+
+  const maxLabelW = Math.max(
+    90,
+    ...pillButtons.map(item => item.w)
+  );
+
+  const maxLabelH = Math.max(
+    26,
+    ...pillButtons.map(item => item.h)
+  );
+
+  const cameraDistance = isMap ? 8.65 : 8.35;
+  const pitch = isMap ? 0.775 : 0.765;
+
+  const camY = cameraDistance * Math.sin(pitch);
+  const camZ = cameraDistance * Math.cos(pitch);
+
+  const pixelsPerUnit = h / (
+    2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5))
+    * cameraDistance
+  );
+
+  const diamondReserve = c1Clamp(
+    pixelsPerUnit * 0.094,
+    12,
+    52
+  );
+
+  const reserveX = Math.min(
+    openW * 0.24,
+    maxLabelW + diamondReserve + 20
+  );
+
+  const reserveY = Math.min(
+    openH * 0.23,
+    maxLabelH + diamondReserve + 20
+  );
+
+  const usableRx = Math.max(
+    55,
+    openW * 0.5 - reserveX
+  );
+
+  const usableRy = Math.max(
+    44,
+    openH * 0.5 - reserveY
+  );
+
+  const perspectiveReserve = isMap ? 0.79 : 0.84;
+
+  const nextRx = c1Clamp(
+    usableRx / pixelsPerUnit * perspectiveReserve,
+    0.66,
+    isMap ? 2.65 : 2.48
+  );
+
+  const nextRz = c1Clamp(
+    usableRy /
+      (pixelsPerUnit * Math.sin(pitch) * 0.90)
+      * perspectiveReserve,
+    0.62,
+    isMap ? 2.65 : 2.30
+  );
+
+  hubXGoal = 0;
+  hubYGoal = -0.14;
+
+  orbitRxGoal = nextRx;
+  orbitRzGoal = nextRz;
+
+  orbitRx = nextRx;
+  orbitRz = nextRz;
+
+  syncHubPosition(hubXGoal, hubYGoal);
+
+  camGoalPos.set(
+    0.20,
+    hubYGoal + camY,
+    camZ
+  );
+
+  camTargetGoal.set(
+    hubXGoal,
+    hubYGoal,
+    0
+  );
+
+  const frameKey = [
+    currentViewMode,
+    w, h,
+    Math.round(minX),
+    Math.round(maxX),
+    Math.round(minY),
+    Math.round(maxY)
+  ].join(":");
+
+  if (frameKey !== c1LastFrameKey) {
+    c1LastFrameKey = frameKey;
+
+    for (const item of pillButtons) {
+      item.c1X = null;
+      item.c1Y = null;
+      item.c1Direction = null;
+    }
+  }
+
+  cachedBounds = {
+    ...cachedBounds,
+    w,
+    h,
+    minX,
+    maxX,
+    pillMinY: minY,
+    maxY,
+    openCx,
+    openCy,
+    screenRx: usableRx,
+    screenRy: usableRy
+  };
+
+  c1ApplyCameraOffset(cachedBounds);
+}
+
+
+  
+function updateProjectedPills(dtSec = 0.016) {
+  if (!pillsLayer || pillsLayer.hidden) return;
+
+  const bounds = cachedBounds;
+
+  if (!bounds) {
+    pillsLayer.classList.add("compact-hidden");
+    c1Audit = [];
+    c1Diamonds = [];
+    return;
+  }
+
+  pillsLayer.classList.remove("compact-hidden");
+
+  c1ApplyCameraOffset(bounds);
+
+  camera.updateMatrixWorld();
+
+  const {
+    w, h,
+    minX, maxX,
+    pillMinY: minY,
+    maxY,
+    openCx, openCy
+  } = bounds;
+
+  const stage = {
+    left: minX,
+    right: maxX,
+    top: minY,
+    bottom: maxY
+  };
+
+  const clearance = w >= 3000 ? 12 : 10;
+  const maxOwnGap = w >= 3000 ? 24 : (w >= 2400 ? 20 : (w >= 1700 ? 18 : 16));
+  const labelClearance = 8;
+
+  c1Diamonds = c1ProjectDiamonds(w, h);
+  c1StationRect = c1ProjectStation(w, h);
+  c1HudRect = null;
+  c1AttackRect = null;
+
+  if (workstationHudEl) {
+    const projected = c1Project(hudWorldAnchor, w, h);
+
+    const hw = workstationHudEl.offsetWidth || cachedHudW;
+    const hh = workstationHudEl.offsetHeight || cachedHudH;
+
+    const x = c1Clamp(
+      projected.x - hw * 0.5,
+      minX,
+      Math.max(minX, maxX - hw)
+    );
+
+    const stationBottom = c1StationRect
+      ? c1StationRect.bottom
+      : projected.y;
+
+    const y = c1Clamp(
+      Math.max(projected.y + 8, stationBottom + 10),
+      minY,
+      Math.max(minY, maxY - hh)
+    );
+
+    if (
+      !Number.isFinite(lastHudX) ||
+      Math.abs(lastHudX - x) > 0.1 ||
+      Math.abs(lastHudY - y) > 0.1
+    ) {
+      workstationHudEl.style.transform =
+        `translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,0)`;
+
+      lastHudX = x;
+      lastHudY = y;
+    }
+
+    c1HudRect = c1Rect(x, y, hw, hh);
+  }
+
+  if (
+    attackerTagEl &&
+    safeTestSeq.active &&
+    attackSpikeMesh.visible
+  ) {
+    const projected = c1Project(attackerWorldPos, w, h);
+
+    attackerTagEl.classList.remove("hidden");
+
+    const aw = attackerTagEl.offsetWidth || 164;
+    const ah = attackerTagEl.offsetHeight || 28;
+
+    const ax = c1Clamp(
+      projected.x - aw * 0.5,
+      minX,
+      Math.max(minX, maxX - aw)
+    );
+
+    const ay = c1Clamp(
+      projected.y - ah - 12,
+      minY,
+      Math.max(minY, maxY - ah)
+    );
+
+    attackerTagEl.style.transform =
+      `translate3d(${ax.toFixed(2)}px,${ay.toFixed(2)}px,0)`;
+
+    c1AttackRect = c1Rect(ax, ay, aw, ah);
+
+  } else if (attackerTagEl) {
+    attackerTagEl.classList.add("hidden");
+  }
+
+  const placed = [];
+  const solved = new Array(pillButtons.length);
+
+  const order = pillButtons.map((item, index) => ({
+    item,
+    index,
+    priority:
+      item.btn === document.activeElement ? 4 :
+      item.btn.matches(":hover") ? 3 :
+      String(item.node.path || "").toLowerCase() === selectedPath ? 2 :
+      item.node.threat ? 1 : 0
+  }));
+
+  order.sort((a, b) =>
+    b.priority - a.priority || a.index - b.index
+  );
+
+  function evaluate(rect) {
+    let penalty = 0;
+    let valid = true;
+
+    function enforce(gap, required, weight) {
+      if (gap >= required) return;
+
+      const deficit = required - gap;
+
+      penalty += deficit * deficit * weight;
+      valid = false;
+    }
+
+    for (const diamond of c1Diamonds) {
+      enforce(c1Gap(rect, diamond), clearance, 16);
+    }
+
+    for (const other of placed) {
+      enforce(c1Gap(rect, other), labelClearance, 22);
+    }
+
+    if (c1HudRect) {
+      enforce(c1Gap(rect, c1HudRect), 8, 20);
+    }
+
+    if (c1StationRect) {
+      enforce(c1Gap(rect, c1StationRect), 6, 10);
+    }
+
+    if (c1AttackRect) {
+      enforce(c1Gap(rect, c1AttackRect), 8, 20);
+    }
+
+    const overflow =
+      Math.max(0, stage.left - rect.left) +
+      Math.max(0, rect.right - stage.right) +
+      Math.max(0, stage.top - rect.top) +
+      Math.max(0, rect.bottom - stage.bottom);
+
+    if (overflow > 0.01) {
+      valid = false;
+      penalty += overflow * overflow * 40;
+    }
+
+    return { valid, penalty };
+  }
+
+  for (const { item, index } of order) {
+    const diamond = c1Diamonds[index];
+
+    if (!diamond) continue;
+
+    const pw = item.w || item.btn.offsetWidth || 112;
+    const ph = item.h || item.btn.offsetHeight || 26;
+
+    const dx = diamond.cx - openCx;
+    const dy = diamond.cy - openCy;
+
+    const radial = Math.atan2(dy, dx);
+
+    const oldX = item.c1X;
+    const oldY = item.c1Y;
+
+    const hasPrevious =
+      Number.isFinite(oldX) &&
+      Number.isFinite(oldY);
+
+    let best = null;
+
+    function consider(x, y, direction, preference) {
+      x = c1Clamp(
+        x,
+        minX,
+        Math.max(minX, maxX - pw)
+      );
+
+      y = c1Clamp(
+        y,
+        minY,
+        Math.max(minY, maxY - ph)
+      );
+
+      const rect = c1Rect(x, y, pw, ph);
+      const result = evaluate(rect);
+
+      const travel = hasPrevious
+        ? Math.hypot(x - oldX, y - oldY)
+        : 0;
+
+      const gap = c1Gap(rect, diamond);
+
+      const attachment = Math.max(0, gap - clearance - 6);
+      const overAttach = Math.max(0, gap - maxOwnGap);
+      if (overAttach > 0.01) result.valid = false;
+
+      const score =
+        result.penalty +
+        preference +
+        Math.min(travel, 120) * 0.30 +
+        attachment * 0.80 +
+        (
+          item.c1Direction != null &&
+          direction !== item.c1Direction
+            ? 4
+            : 0
+        ) + overAttach * 25.0;
+
+      if (
+        !best ||
+        (result.valid && !best.valid) ||
+        (result.valid === best.valid && score < best.score)
+      ) {
+        best = {
+          rect,
+          valid: result.valid,
+          score,
+          direction
+        };
+      }
+    }
+
+    const directions = [
+      0,
+      0.42, -0.42,
+      0.82, -0.82,
+      1.22, -1.22,
+      Math.PI * 0.5,
+      -Math.PI * 0.5,
+      2.08, -2.08,
+      Math.PI
+    ];
+
+    for (let j = 0; j < directions.length; j++) {
+      const angle = radial + directions[j];
+
+      const ux = Math.cos(angle);
+      const uy = Math.sin(angle);
+
+      const rx = diamond.w * 0.5 + pw * 0.5 + clearance + 1;
+      const ry = diamond.h * 0.5 + ph * 0.5 + clearance + 1;
+
+      const tx = Math.abs(ux) > 0.0001
+        ? rx / Math.abs(ux)
+        : Infinity;
+
+      const ty = Math.abs(uy) > 0.0001
+        ? ry / Math.abs(uy)
+        : Infinity;
+
+      const distance = Math.min(tx, ty);
+
+      const x = diamond.cx + ux * distance - pw * 0.5;
+      const y = diamond.cy + uy * distance - ph * 0.5;
+
+      consider(
+        x,
+        y,
+        j,
+        Math.abs(directions[j]) * 10
+      );
+
+      if (best?.valid && j === 0 && best.score < 2) {
+        break;
+      }
+    }
+
+    if (!best?.valid) {
+      const stride = Math.max(10, ph * 0.55);
+
+      for (let ring = 1; ring <= 5; ring++) {
+        for (let j = 0; j < 16; j++) {
+          const angle = radial + j * Math.PI / 8;
+
+          const ux = Math.cos(angle);
+          const uy = Math.sin(angle);
+
+          const x = diamond.cx +
+            ux * (diamond.w * 0.5 + pw * 0.5 +
+              clearance + ring * stride) -
+            pw * 0.5;
+
+          const y = diamond.cy +
+            uy * (diamond.h * 0.5 + ph * 0.5 +
+              clearance + ring * stride) -
+            ph * 0.5;
+
+          consider(
+            x,
+            y,
+            100 + ring * 16 + j,
+            25 + ring * 8 + Math.min(j, 16 - j)
+          );
+        }
+
+        if (best?.valid) break;
+      }
+    }
+
+    if (!best) continue;
+
+    let finalRect = best.rect;
+
+    if (
+      hasPrevious &&
+      dtSec > 0 &&
+      dtSec < 0.25
+    ) {
+      const alpha = 1 - Math.exp(-15 * dtSec);
+
+      const smooth = c1Rect(
+        oldX + (best.rect.x - oldX) * alpha,
+        oldY + (best.rect.y - oldY) * alpha,
+        pw,
+        ph
+      );
+
+      if (evaluate(smooth).valid) {
+        finalRect = smooth;
+      }
+    }
+
+    item.c1X = finalRect.x;
+    item.c1Y = finalRect.y;
+    item.c1Direction = best.direction;
+
+    item.curX = finalRect.x;
+    item.curY = finalRect.y;
+
+    const transform =
+      `translate3d(${finalRect.x.toFixed(2)}px,` +
+      `${finalRect.y.toFixed(2)}px,0)`;
+
+    if (item.c1Transform !== transform) {
+      item.btn.style.transform = transform;
+      item.c1Transform = transform;
+    }
+
+    const z = String(
+      20 + Math.round((1 - diamond.depth) * 8) +
+      (item.btn === document.activeElement ? 12 : 0)
+    );
+
+    if (item.lastZ !== z) {
+      item.btn.style.zIndex = z;
+      item.lastZ = z;
+    }
+
+    item.btn.style.opacity = "1";
+
+    placed.push(finalRect);
+
+    solved[index] = {
+      rect: finalRect,
+      item,
+      diamond,
+      valid: evaluateWithoutSelf(finalRect)
+    };
+
+    function evaluateWithoutSelf(rect) {
+      placed.pop();
+      const valid = evaluate(rect).valid;
+      placed.push(rect);
+      return valid;
+    }
+  }
+
+  c1Audit = solved.map((entry, index) => {
+    if (!entry) return null;
+
+    const { rect, item, diamond } = entry;
+
+    const centers = c1Diamonds.map(d =>
+      c1PointGap(rect, d.cx, d.cy)
+    );
+
+    const edges = c1Diamonds.map(d =>
+      c1Gap(rect, d)
+    );
+
+    const nearestCenter = Math.min(...centers);
+    const nearestEdge = Math.min(...edges);
+
+    const otherLabels = solved.filter(
+      (other, j) => !!other && j !== index
+    );
+
+    const nearestLabel = otherLabels.length
+      ? Math.min(...otherLabels.map(
+          other => c1Gap(rect, other.rect)
+        ))
+      : null;
+
+    const cx = rect.x + rect.w * 0.5;
+    const cy = rect.y + rect.h * 0.5;
+
+    return {
+      label: item.node.label,
+      dotX: diamond.cx,
+      dotY: diamond.cy,
+      pillCx: cx,
+      pillCy: cy,
+
+      centerDistPx: Math.hypot(
+        cx - diamond.cx,
+        cy - diamond.cy
+      ),
+
+      edgeGapPx: c1PointGap(
+        rect,
+        diamond.cx,
+        diamond.cy
+      ),
+
+      nearestDiamondGapPx: nearestCenter,
+
+      ownDiamondBoundaryGapPx: c1Gap(rect, diamond),
+      maxOwnGapPx: maxOwnGap,
+      ownAttachmentPass: c1Gap(rect, diamond) <= maxOwnGap + 0.1,
+      stationBounds: c1StationRect ? { x: c1StationRect.x, y: c1StationRect.y, width: c1StationRect.w, height: c1StationRect.h } : null,
+      hudBounds: c1HudRect ? { x: c1HudRect.x, y: c1HudRect.y, width: c1HudRect.w, height: c1HudRect.h } : null,
+      nearestDiamondBoundaryGapPx: nearestEdge,
+
+      nearestLabelGapPx: nearestLabel,
+
+      diamondBounds: {
+        x: diamond.x,
+        y: diamond.y,
+        width: diamond.w,
+        height: diamond.h
+      },
+
+      labelBounds: {
+        x: rect.x,
+        y: rect.y,
+        width: rect.w,
+        height: rect.h
+      },
+
+      overlapsAnyPill: nearestLabel !== null &&
+        nearestLabel < -0.01,
+
+      overlapsHud: !!c1HudRect &&
+        c1Gap(rect, c1HudRect) < -0.01,
+
+      overlapsStation: !!c1StationRect &&
+        c1Gap(rect, c1StationRect) < -0.01,
+
+      overlapsAttacker: !!c1AttackRect &&
+        c1Gap(rect, c1AttackRect) < -0.01,
+
+      clampedInBounds:
+        rect.left >= minX - 0.1 &&
+        rect.right <= maxX + 0.1 &&
+        rect.top >= minY - 0.1 &&
+        rect.bottom <= maxY + 0.1,
+
+      diamondInBounds:
+        diamond.left >= minX - 0.1 &&
+        diamond.right <= maxX + 0.1 &&
+        diamond.top >= minY - 0.1 &&
+        diamond.bottom <= maxY + 0.1,
+
+      inLayer: pillsLayer.contains(item.btn),
+
+      solverValid: entry.valid,
+
+      requiredBoundaryGapPx: clearance,
+
+      clearancePass: nearestEdge >= clearance - 0.1
+    };
+  }).filter(Boolean);
+}
 
   syncNodes([], null, "");
 
@@ -1472,7 +2456,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   let lastDragX = 0;
   let lastDragY = 0;
 
-  function onPointerDown(e) {
+  function c1OriginalPointerDown(e) {
     if (e.target && e.target.closest && e.target.closest("button, a, input, dialog, .glass-card, .rail-sidebar")) {
       return;
     }
@@ -1481,7 +2465,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     lastDragY = e.clientY;
   }
 
-  function onPointerMove(e) {
+  function c1OriginalPointerMove(e) {
     boostUntil = performance.now() + 900;
     pointerX = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 0.65;
     pointerY = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 0.35;
@@ -1495,9 +2479,178 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     }
   }
 
-  function onPointerUp() {
+  function c1OriginalPointerUp() {
     dragging = false;
   }
+
+  
+function c1CanUseStage(e) {
+  if (
+    !cachedBounds ||
+    !pillsLayer ||
+    pillsLayer.hidden ||
+    pillsLayer.classList.contains("compact-hidden")
+  ) return false;
+
+  if (
+    currentViewMode !== "home" &&
+    !(currentViewMode === "baits" && baitsMapMode)
+  ) return false;
+
+  if (document.querySelector("dialog[open]")) return false;
+
+  const target = document.elementFromPoint(e.clientX, e.clientY);
+
+  if (!target) return false;
+
+  if (target.closest(
+    "button, a, input, select, textarea, dialog, " +
+    "[role='dialog'], [role='button'], [inert], " +
+    ".glass-card, .rail-sidebar, .home-right-col, " +
+    ".hero-copy, .sparkline-card, .bait-pill, " +
+    "#baitsInspectorDrawer, #historyInspector, " +
+    ".workstation-hud, .attacker-hud-tag"
+  )) return false;
+
+  const bounds = cachedBounds;
+
+  return (
+    e.clientX >= bounds.minX &&
+    e.clientX <= bounds.maxX &&
+    e.clientY >= bounds.pillMinY &&
+    e.clientY <= bounds.maxY
+  );
+}
+
+function c1HitDiamond(e) {
+  if (!c1CanUseStage(e)) return null;
+
+  const rect = canvas.getBoundingClientRect();
+
+  if (rect.width < 1 || rect.height < 1) return null;
+
+  c1Ndc.set(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1
+  );
+
+  camera.updateMatrixWorld();
+
+  nodeInstanced.updateWorldMatrix(true, false);
+
+  // Instance transforms move continuously.
+  // Recompute the broad-phase volume only for actual hit tests.
+  nodeInstanced.computeBoundingSphere();
+
+  c1Ray.setFromCamera(c1Ndc, camera);
+
+  const hits = c1Ray.intersectObject(nodeInstanced, false);
+
+  for (const hit of hits) {
+    const index = hit.instanceId;
+
+    if (
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index < currentNodes.length &&
+      currentNodes[index]?.path
+    ) {
+      return {
+        path: currentNodes[index].path,
+        index
+      };
+    }
+  }
+
+  return null;
+}
+
+function onPointerDown(e) {
+  if (
+    e.button !== 0 ||
+    e.isPrimary === false ||
+    c1Pointer
+  ) return;
+
+  const stage = c1CanUseStage(e);
+
+  if (!stage) return;
+
+  const hit = c1HitDiamond(e);
+
+  c1Pointer = {
+    id: e.pointerId,
+    x: e.clientX,
+    y: e.clientY,
+    path: hit?.path || "",
+    view: currentViewMode,
+    moved: false
+  };
+
+  c1OriginalPointerDown(e);
+}
+
+function onPointerMove(e) {
+  if (c1Pointer) {
+    if (e.pointerId !== c1Pointer.id) return;
+
+    const movement = Math.hypot(
+      e.clientX - c1Pointer.x,
+      e.clientY - c1Pointer.y
+    );
+
+    if (movement >= 5) {
+      c1Pointer.moved = true;
+    }
+
+    if (!c1Pointer.moved) return;
+  }
+
+  c1OriginalPointerMove(e);
+}
+
+function onPointerUp(e) {
+  if (!c1Pointer) {
+    c1OriginalPointerUp();
+    return;
+  }
+
+  if (e.pointerId !== c1Pointer.id) return;
+
+  const down = c1Pointer;
+
+  c1Pointer = null;
+
+  c1OriginalPointerUp();
+
+  if (
+    down.moved ||
+    !down.path ||
+    down.view !== currentViewMode ||
+    Math.hypot(
+      e.clientX - down.x,
+      e.clientY - down.y
+    ) >= 5
+  ) return;
+
+  const hit = c1HitDiamond(e);
+
+  if (!hit || hit.path !== down.path) return;
+
+  c1SetSelection(down.path);
+}
+
+function c1CancelPointer(e) {
+  if (
+    c1Pointer &&
+    e?.pointerId != null &&
+    e.pointerId !== c1Pointer.id
+  ) return;
+
+  c1Pointer = null;
+  c1OriginalPointerUp();
+}
+
 
   function setTheme(themeName) {
     const palette = THEMES[themeName] || THEMES.normal;
@@ -1511,14 +2664,14 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     if (scene.fog) scene.fog.color.setHex(palette.bg);
     isNormalMode = Boolean(palette.isNormal);
     scene.fog = isNormalMode ? null : new THREE.FogExp2(palette.bg, 0.032);
-    gridBaseOpacity = isNormalMode ? 0.30 : 0.34;
-    baseShieldOuterOpacity = isNormalMode ? 0.44 : 0.68;
-    baseShieldInnerOpacity = isNormalMode ? 0.34 : 0.72;
-    spireMat.opacity = isNormalMode ? 0.22 : 0.56;
+    gridBaseOpacity = isNormalMode ? 0.22 : 0.34;
+    baseShieldOuterOpacity = isNormalMode ? 0.34 : 0.68;
+    baseShieldInnerOpacity = isNormalMode ? 0.24 : 0.72;
+    spireMat.opacity = isNormalMode ? 0.16 : 0.42;
     spireMat.blending = isNormalMode ? THREE.NormalBlending : THREE.AdditiveBlending;
     spireMat.needsUpdate = true;
-    bubbleMat.opacity = isNormalMode ? 0.22 : 0.48;
-    bubbleMat.blending = isNormalMode ? THREE.NormalBlending : THREE.AdditiveBlending;
+    bubbleMat.opacity = isNormalMode ? 0.22 : 0.42;
+    bubbleMat.blending = THREE.NormalBlending;
     bubbleMat.needsUpdate = true;
     beamMat.opacity = isNormalMode ? 0.30 : 0.44;
     gridUniforms.uColor.value.setHex(palette.grid ?? palette.primary);
@@ -1534,19 +2687,24 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     shieldInnerMat.color.setHex(palette.secondary);
     alertWaveMat.color.setHex(palette.alert);
     beamMat.color.setHex(palette.secondary);
-    packetMat.color.setHex(palette.secondary);
+    packetMat.color.setHex(palette.secondaryBright ?? palette.secondary);
     applyAmbientColors(palette);
     attackArcMat.color.setHex(palette.alert);
     attackSpikeMat.color.setHex(palette.alert);
     const interceptHex = isNormalMode ? palette.primary : palette.secondary;
     counterBeamMat.color.setHex(interceptHex);
     containmentCageMat.color.setHex(interceptHex);
+    coreGlowMat.color.setHex(palette.secondary);
+    ambientGlowMat.color.setHex(palette.primary);
+    coreGlowMat.opacity = isNormalMode ? 0.22 : 0.36;
+    ambientGlowMat.opacity = isNormalMode ? 0.16 : 0.22;
     currentPrimaryHex = palette.primary;
     currentSecondaryHex = palette.secondary;
     currentAlertHex = palette.alert;
     currentIceHex = palette.ice ?? palette.secondary;
     currentIceRimHex = palette.iceRim ?? palette.primary;
-    armedColor.setHex(palette.secondary);
+    armedColor.setHex(palette.secondaryBright ?? palette.secondary);
+    spireArmedColor.setHex(palette.secondary);
     missingColor.setHex(palette.alert);
     themeGlideKick = 0.6;
   }
@@ -1567,7 +2725,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   function isThreatPath(pathStr, groupKey) {
     if (!activeThreatPath && !activeThreatGroup) return false;
     const pLow = String(pathStr || "").toLowerCase();
-    return (activeThreatPath && pLow === activeThreatPath) || (activeThreatGroup && groupKey === activeThreatGroup);
+    return Boolean(activeThreatPath && pLow === activeThreatPath);
   }
 
   function applyThreatHighlightToDom() {
@@ -1586,14 +2744,15 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   }
 
   function resolveNodeIdxForPath(decoyPath) {
-    if (currentNodes.length === 0) return 0;
-    const pLow = String(decoyPath || "").toLowerCase();
-    const gKey = inferGroupKeyFromPath(decoyPath);
-    const idx = currentNodes.findIndex((n) => (pLow && n.path.toLowerCase() === pLow) || (gKey && n.groupKey === gKey));
-    return idx >= 0 ? idx : 0;
-  }
+  const requested = String(decoyPath || "").toLowerCase();
+  if (!requested) return -1;
 
-  function triggerSafeTestSequence(optsOrMs) {
+  return currentNodes.findIndex(
+    (node) => String(node.path || "").toLowerCase() === requested
+  );
+}
+
+function triggerSafeTestSequence(optsOrMs) {
     const opts = typeof optsOrMs === "object" && optsOrMs !== null ? optsOrMs : {};
     if (reducedMotion || currentNodes.length === 0) {
       if (typeof opts.onPhase === "function") opts.onPhase("frozen", 0);
@@ -1601,7 +2760,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       return;
     }
     actionSeq.active = false;
-    const targetIdx = currentNodes.length > 2 ? 1 : 0;
+    let targetIdx = resolveNodeIdxForPath(opts.decoyPath);
+    if (targetIdx < 0 && activeThreatPath) targetIdx = resolveNodeIdxForPath(activeThreatPath);
+    if (targetIdx < 0 && selectedPath) targetIdx = resolveNodeIdxForPath(selectedPath);
+    if (targetIdx < 0) targetIdx = currentNodes.findIndex((node) => !node.missing);
+    if (targetIdx < 0) targetIdx = 0;
     const tgt = currentNodes[targetIdx];
     safeTestSeq.active = true;
     safeTestSeq.elapsed = 0;
@@ -1637,6 +2800,10 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     actionSeq.kind = kind || "kill";
     actionSeq.elapsed = 0;
     actionSeq.targetIdx = resolveNodeIdxForPath(decoyPath);
+if (actionSeq.targetIdx < 0) {
+  actionSeq.active = false;
+  return;
+}
     alertWaveProgress = 0.0;
     boostUntil = performance.now() + 1600;
   }
@@ -1797,7 +2964,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       if (safeTestSeq.phase !== "frozen") {
         safeTestSeq.phase = "frozen";
         webPulseProgress = 0.0;
-        if (attackerTagTextEl) attackerTagTextEl.textContent = `${safeTestSeq.processLabel} · Frozen`;
+        if (attackerTagTextEl) attackerTagTextEl.textContent = "Simulated containment";
         if (attackerTagEl) attackerTagEl.classList.add("frozen");
         if (safeTestSeq.onPhase) safeTestSeq.onPhase("frozen", el, safeTestSeq.baitLabel);
       }
@@ -1888,11 +3055,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     bgUniforms.uGlow.value = val;
     gridUniforms.uOpacity.value = Math.min(0.5, gridBaseOpacity * val);
     edgesMat.opacity = Math.min(0.95, 0.78 * val);
-    baseShieldOuterOpacity = Math.min(0.82, 0.52 * val);
-    baseShieldInnerOpacity = Math.min(0.86, 0.56 * val);
+    baseShieldOuterOpacity = Math.min(0.82, (isNormalMode ? 0.34 : 0.68) * val);
+    baseShieldInnerOpacity = Math.min(0.86, (isNormalMode ? 0.24 : 0.72) * val);
     shieldOuterMat.opacity = baseShieldOuterOpacity;
     shieldInnerMat.opacity = baseShieldInnerOpacity;
-    beamMat.opacity = Math.min(0.75, 0.42 * val);
+    beamMat.opacity = Math.min(0.75, (isNormalMode ? 0.30 : 0.44) * val);
   }
 
   function triggerChromaPulse(boost = 2.2) {
@@ -1903,11 +3070,13 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   function setViewMode(viewName) {
     const prevMode = currentViewMode;
     currentViewMode = viewName || "home";
-    const showCanvas =
-      currentViewMode === "home"
-      || currentViewMode === "history"
+    const showCanvas = true;
+    const isAmbientView =
+      currentViewMode === "history"
       || currentViewMode === "incident"
-      || (currentViewMode === "baits" && baitsMapMode);
+      || currentViewMode === "trusted"
+      || currentViewMode === "settings"
+      || (currentViewMode === "baits" && !baitsMapMode);
     const showPills =
       currentViewMode === "home"
       || (currentViewMode === "baits" && baitsMapMode);
@@ -1915,7 +3084,7 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     viewActive = showCanvas;
     if (canvas) {
       canvas.classList.toggle("scene-hidden", !showCanvas);
-      canvas.classList.toggle("scene-dimmed", currentViewMode === "history" || currentViewMode === "incident");
+      canvas.classList.toggle("scene-dimmed", isAmbientView);
     }
     if (pillsLayer) {
       pillsLayer.classList.toggle("hidden", !showPills);
@@ -1963,9 +3132,15 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         entryProgress = Math.min(1.0, entryProgress + dtSec * 0.85);
       }
 
-      // Smooth choreography interpolation across Home / Baits / History / Incident
-      const choreoDamp = 1 - Math.exp(-5.2 * dtSec);
-      if (currentViewMode === "history" || currentViewMode === "incident") {
+      // Smooth choreography interpolation across Home / Baits / History / Trusted / Settings / Incident
+      const choreoDamp = 1 - Math.exp(-3.7 * dtSec); // ~0.06 at 60Hz, normalized across 60/120/144Hz
+      if (
+        currentViewMode === "history"
+        || currentViewMode === "incident"
+        || currentViewMode === "trusted"
+        || currentViewMode === "settings"
+        || (currentViewMode === "baits" && !baitsMapMode)
+      ) {
         syncHubPosition(
           hubX + (hubXGoal - hubX) * choreoDamp,
           hubY + (hubYGoal - hubY) * choreoDamp
@@ -1974,6 +3149,9 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         orbitRz += (orbitRzGoal - orbitRz) * choreoDamp;
       }
       gridUniforms.uWebDim.value += (webDimGoal - gridUniforms.uWebDim.value) * choreoDamp;
+      const glowPulse = 0.90 + 0.10 * Math.sin(t * 0.72);
+      coreGlowMat.opacity = (isNormalMode ? 0.28 : 0.36) * glowPulse * Math.max(0.45, gridUniforms.uWebDim.value);
+      ambientGlowMat.opacity = (isNormalMode ? 0.14 : 0.22) * Math.max(0.4, gridUniforms.uWebDim.value);
 
       if (webPulseProgress < 1.0) {
         webPulseProgress = Math.min(1.0, webPulseProgress + dtSec * 0.92);
@@ -1987,21 +3165,22 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         gridUniforms.uPulseStrength.value = (1.0 - sonarPhase) * 0.26;
       }
 
-      // Calm relaxed ambient orbital drift (~0.035 rad/s) with gentle hover slow-down
-      const targetVel = hoveredNodeIdx >= 0 ? 0.008 : 0.035;
+      // Subtle ambient orbital drift (0.035 rad/s Home, 0.025 rad/s Baits) — continuous integrated phase
+      const baseOrbitVel = currentViewMode === "baits" ? 0.025 : 0.035;
+      const targetVel = hoveredNodeIdx >= 0 ? 0.008 : baseOrbitVel;
       orbitVelocity += (targetVel - orbitVelocity) * (1 - Math.exp(-6.0 * dtSec));
       orbitAngle += dtSec * orbitVelocity;
       themeGlideKick = Math.max(0, themeGlideKick - dtSec * 1.4);
 
       // Dual counter-rotating holographic shield rings with subtle emissive breath
-      shieldOuterRing.rotation.z += dtSec * (0.06 + themeGlideKick * 1.2);
-      shieldInnerRing.rotation.z -= dtSec * (0.085 + themeGlideKick * 1.4);
+      shieldOuterRing.rotation.z += dtSec * (0.055 + themeGlideKick * 1.2);
+      shieldInnerRing.rotation.z -= dtSec * (0.075 + themeGlideKick * 1.4);
       const breath = 0.88 + 0.12 * Math.sin(t * 0.65);
       shieldOuterMat.opacity = baseShieldOuterOpacity * breath;
       shieldInnerMat.opacity = baseShieldInnerOpacity * (0.9 + 0.1 * Math.cos(t * 0.65));
-      shieldInnerRing.position.y = Math.sin(t * 0.4) * 0.025;
-      workstationGroup.rotation.y = Math.sin(t * 0.14) * 0.10 + dragYaw * 0.35;
-      gridLines.rotation.y += dtSec * 0.008;
+      shieldInnerRing.position.y = Math.sin(t * 0.4) * 0.02;
+      workstationGroup.rotation.y = dragYaw * 0.35;
+      gridLines.rotation.y += dtSec * 0.006;
 
       updateOrbitTransforms(t);
       updateSafeTestSequence(dtSec);
@@ -2024,11 +3203,11 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
         hoverY = hn.pos.y * 0.12;
       }
 
-      const camDamp = 1 - Math.exp(-5.0 * dtSec);
+      const camDamp = 1 - Math.exp(-3.7 * dtSec);
       camBasePos.lerp(camGoalPos, camDamp);
       camTarget.lerp(camTargetGoal, camDamp);
-      const desiredX = camBasePos.x + pointerX + dragYaw * 1.3 + hoverX;
-      const desiredY = camBasePos.y - pointerY + dragPitch * 0.85 + hoverY + themeGlideKick * 0.24;
+      const desiredX = camBasePos.x + dragYaw * 1.3 + hoverX;
+      const desiredY = camBasePos.y + dragPitch * 0.85 + hoverY + themeGlideKick * 0.24;
       const desiredZ = camBasePos.z;
       camera.position.x += (desiredX - camera.position.x) * camDamp;
       camera.position.y += (desiredY - camera.position.y) * camDamp;
@@ -2160,6 +3339,39 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
   window.addEventListener("pointerdown", onPointerDown, { passive: true });
   window.addEventListener("pointermove", onPointerMove, { passive: true });
   window.addEventListener("pointerup", onPointerUp, { passive: true });
+
+  window.addEventListener(
+    "pointercancel",
+    c1CancelPointer,
+    { passive: true }
+  );
+
+  window.addEventListener("blur", c1CancelPointer);
+
+  {
+    const drawer = document.getElementById("baitsInspectorDrawer");
+
+    if (drawer && typeof MutationObserver !== "undefined") {
+      c1DrawerObserver = new MutationObserver(() => {
+        if (currentViewMode === "baits" && baitsMapMode) {
+          c1RequestLayout();
+        }
+      });
+
+      c1DrawerObserver.observe(drawer, {
+        attributes: true,
+        attributeFilter: ["class", "hidden"]
+      });
+
+      drawer.addEventListener("transitionend", c1RequestLayout);
+    }
+  }
+
+  if (document.fonts?.ready) {
+    document.fonts.ready.then(() => {
+      if (!c1Disposed) c1RequestLayout();
+    });
+  }
   window.addEventListener("blur", onWindowBlur);
   window.addEventListener("focus", onWindowFocus);
   window.addEventListener("pagehide", onPageHide);
@@ -2215,39 +3427,88 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
     triggerActionSequence,
     setActiveThreat,
     getPillAlignAudit: () => {
-      const layerRect = pillsLayer?.getBoundingClientRect();
-      return pillButtons.map((item) => {
-        const r = item.btn.getBoundingClientRect();
-        const cx = r.left + r.width * 0.5;
-        const cy = r.top + r.height * 0.5;
-        const dx = cx - (item.node.screenX ?? cx);
-        const dy = cy - (item.node.screenY ?? cy);
-        const edgeDist = Math.max(
-          0,
-          (item.node.screenX ?? cx) < r.left ? r.left - item.node.screenX
-            : (item.node.screenX ?? cx) > r.right ? item.node.screenX - r.right : 0,
-          (item.node.screenY ?? cy) < r.top ? r.top - item.node.screenY
-            : (item.node.screenY ?? cy) > r.bottom ? item.node.screenY - r.bottom : 0
+      if (!cachedBounds || !pillsLayer || pillsLayer.hidden) {
+        return [];
+      }
+
+      return c1Audit.map((entry, index) => {
+        const item = pillButtons[index];
+        const actual = item?.btn?.getBoundingClientRect();
+
+        if (!actual) return entry;
+
+        const rect = c1Rect(
+          actual.left,
+          actual.top,
+          actual.width,
+          actual.height
         );
+
+        const nearest = Math.min(
+          ...c1Diamonds.map(d => c1Gap(rect, d))
+        );
+
+        const b = cachedBounds;
+
         return {
-          label: item.node.label,
-          dotX: Math.round(item.node.screenX ?? 0),
-          dotY: Math.round(item.node.screenY ?? 0),
-          pillCx: Math.round(cx),
-          pillCy: Math.round(cy),
-          centerDistPx: Math.round(Math.hypot(dx, dy)),
-          edgeGapPx: Math.round(edgeDist),
-          inLayer: Boolean(layerRect && r.width > 0),
+          ...entry,
+
+          nearestDiamondBoundaryGapPx: nearest,
+          renderedOwnDiamondBoundaryGapPx: (c1Diamonds[index] ? c1Gap(rect, c1Diamonds[index]) : null),
+
+          clearancePass:
+            nearest >= entry.requiredBoundaryGapPx - 0.1,
+
+          renderedLabelBounds: {
+            x: rect.x,
+            y: rect.y,
+            width: rect.w,
+            height: rect.h
+          },
+
+          renderedPositionErrorPx: Math.hypot(
+            rect.x - entry.labelBounds.x,
+            rect.y - entry.labelBounds.y
+          ),
+
+          overlapsHud:
+            !!c1HudRect && c1Gap(rect, c1HudRect) < -0.01,
+
+          overlapsStation:
+            !!c1StationRect && c1Gap(rect, c1StationRect) < -0.01,
+
+          clampedInBounds:
+            rect.left >= b.minX - 0.5 &&
+            rect.right <= b.maxX + 0.5 &&
+            rect.top >= b.pillMinY - 0.5 &&
+            rect.bottom <= b.maxY + 0.5
         };
       });
     },
-    dispose() {
+
+  dispose() {
       stopLoop();
       if (obstacleObserver) obstacleObserver.disconnect();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
+
+      c1Disposed = true;
+      c1Pointer = null;
+
+      window.removeEventListener("pointercancel", c1CancelPointer);
+      window.removeEventListener("blur", c1CancelPointer);
+
+      c1DrawerObserver?.disconnect();
+
+      document.getElementById("baitsInspectorDrawer")
+        ?.removeEventListener("transitionend", c1RequestLayout);
+
+      c1ClearCameraOffset();
+
+      c1Diamonds = [];
+      c1Audit = [];
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("pagehide", onPageHide);
@@ -2265,6 +3526,15 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       edgesMat.dispose();
       screenGeo.dispose();
       screenMat.dispose();
+      c2TrimGeo.dispose();
+      c2GoldMat.dispose();
+      c2KeyGeo.dispose();
+      c2KeyMat.dispose();
+      c2LedGeo.dispose();
+      c2LedMat.dispose();
+      c2ShadowGeo.dispose();
+      c2ShadowMat.dispose();
+      c2ShadowTex.dispose();
       beamGeo.dispose();
       beamMat.dispose();
       nodeGeo.dispose();
@@ -2296,6 +3566,21 @@ export function initTripwireScene(canvas, pillsLayer, onSelectPill) {
       containmentCageMat.dispose();
       partGeo.dispose();
       partMat.dispose();
+bubbleGeo.dispose();
+bubbleMat.dispose();
+coreGlowMat.dispose();
+ambientGlowMat.dispose();
+glowTexture.dispose();
+
+for (const mesh of [
+  nodeInstanced,
+  spireInstanced,
+  packetInstanced,
+  partInstanced,
+  bubbleInstanced
+]) {
+  mesh.dispose?.();
+}
       renderer.dispose();
       delete window.__TRIPWIRE_RENDERER__;
       delete window.__tripwireSceneCheck;

@@ -30,7 +30,6 @@ const ROOT = path.resolve(__dirname, "..");
 const TAURI_DIR = path.join(__dirname, "src-tauri");
 const TOOLS_DIR = path.join(TAURI_DIR, "target", "tools");
 const MANIFEST = path.join(TAURI_DIR, "Cargo.toml");
-const AGENT_MANIFEST = path.join(ROOT, "agent", "Cargo.toml");
 
 function findLinker() {
   const envLinker = process.env.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER;
@@ -89,6 +88,30 @@ function runChecked(cmd, args, opts = {}) {
   if (res.status !== 0) process.exit(res.status || 1);
 }
 
+function loadSigningKeyEnv(env) {
+  if (env.TAURI_SIGNING_PRIVATE_KEY && env.TAURI_SIGNING_PRIVATE_KEY.trim()) {
+    if (env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
+      env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "";
+    }
+    return;
+  }
+  const keyPath = path.join(os.homedir(), ".tauri", "win-tripwire.key");
+  if (fs.existsSync(keyPath)) {
+    const keyContent = fs.readFileSync(keyPath, "utf8").trim();
+    if (keyContent) {
+      env.TAURI_SIGNING_PRIVATE_KEY = keyContent;
+      if (env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined) {
+        env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "";
+      }
+      console.log("[INFO] Loaded Tauri updater signing key from local ~/.tauri/win-tripwire.key (child process only).");
+      return;
+    }
+  }
+  console.warn(
+    `[WARN] TAURI_SIGNING_PRIVATE_KEY is not set and ${keyPath} was not found. Updater artifact signing may fail unless createUpdaterArtifacts is disabled or a signing key is provided.`
+  );
+}
+
 function main() {
   const checkOnly = process.argv.includes("--check-only");
   const skipClippy = process.argv.includes("--skip-clippy");
@@ -108,7 +131,12 @@ function main() {
     env.CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = linker;
   }
 
-  if (!skipClippy) {
+  if (buildReleaseNsis) {
+    loadSigningKeyEnv(env);
+  }
+
+  // Skip redundant dev-profile clippy check during --release builds (tauri build compiles in release mode).
+  if (!skipClippy && (!buildReleaseNsis || checkOnly)) {
     runChecked(CARGO_BIN, ["clippy", "--manifest-path", MANIFEST, "--all-targets", "--", "-D", "warnings"], { env });
   }
 
@@ -117,38 +145,13 @@ function main() {
   }
 
   const distDir = path.join(ROOT, "dist");
-  const binDir = path.join(ROOT, "bin");
   fs.mkdirSync(distDir, { recursive: true });
-  fs.mkdirSync(binDir, { recursive: true });
 
   if (buildReleaseNsis) {
-    runChecked(process.execPath, [path.join(ROOT, "node_modules", "esbuild", "bin", "esbuild"), "ui/src/app.js", "--bundle", "--minify", "--format=iife", "--outfile=ui/dist/app.js"], { cwd: ROOT, env });
+    runChecked(process.execPath, [path.join(ROOT, "node_modules", "esbuild", "bin", "esbuild"), "ui/src/app.js", "--bundle", "--minify", "--tree-shaking=true", "--format=iife", "--outfile=ui/dist/app.js"], { cwd: ROOT, env });
     fs.mkdirSync(path.join(ROOT, "ui", "dist"), { recursive: true });
     fs.copyFileSync(path.join(ROOT, "ui", "src", "index.html"), path.join(ROOT, "ui", "dist", "index.html"));
     fs.copyFileSync(path.join(ROOT, "ui", "src", "app.css"), path.join(ROOT, "ui", "dist", "app.css"));
-
-    runChecked(CARGO_BIN, ["build", "--release", "--manifest-path", AGENT_MANIFEST, "--bins"], { env });
-
-    const agentBuilt = path.join(ROOT, "agent", "target", "release", "tripwire-agent.exe");
-    const wtwBuilt = path.join(ROOT, "agent", "target", "release", "wtw.exe");
-    const agentBin = path.join(binDir, "tripwire-agent.exe");
-    const wtwBin = path.join(binDir, "wtw.exe");
-    try {
-      fs.copyFileSync(agentBuilt, agentBin);
-    } catch (err) {
-      if (!fs.existsSync(agentBin)) throw err;
-      console.warn(
-        `[WARN] ${agentBin} is locked by running WinTripwire service (${err.code || err.message}); dist/Win-Tripwire-Setup.exe packs the fresh release binary from ${agentBuilt}.`
-      );
-    }
-    try {
-      fs.copyFileSync(wtwBuilt, wtwBin);
-    } catch (err) {
-      if (!fs.existsSync(wtwBin)) throw err;
-      console.warn(
-        `[WARN] ${wtwBin} is locked (${err.code || err.message}); dist/Win-Tripwire-Setup.exe packs the fresh release binary from ${wtwBuilt}.`
-      );
-    }
 
     const tauriJs = path.join(ROOT, "node_modules", "@tauri-apps", "cli", "tauri.js");
     if (!fs.existsSync(tauriJs)) {
@@ -156,52 +159,76 @@ function main() {
     }
     runChecked(process.execPath, [tauriJs, "build", "--bundles", "nsis"], { cwd: TAURI_DIR, env });
 
+    const tauriConf = JSON.parse(fs.readFileSync(path.join(TAURI_DIR, "tauri.conf.json"), "utf8"));
+    const expectedInstallerName = `${tauriConf.productName}_${tauriConf.version}_x64-setup.exe`;
     const nsisDir = path.join(TAURI_DIR, "target", "release", "bundle", "nsis");
-    const installers = fs.existsSync(nsisDir)
-      ? fs.readdirSync(nsisDir).filter((f) => f.toLowerCase().endsWith("-setup.exe"))
-      : [];
-    if (installers.length === 0) {
-      throw new Error(`Expected NSIS installer in ${nsisDir}`);
+    const setupSrc = path.join(nsisDir, expectedInstallerName);
+    if (!fs.existsSync(setupSrc)) {
+      const found = fs.existsSync(nsisDir)
+        ? fs.readdirSync(nsisDir).filter((f) => f.toLowerCase().endsWith("-setup.exe"))
+        : [];
+      throw new Error(
+        `Expected deterministic NSIS installer "${expectedInstallerName}" not found in ${nsisDir}. Found: ${found.join(", ") || "none"}`
+      );
     }
-    const setupSrc = path.join(nsisDir, installers[0]);
     const setupDst = path.join(distDir, "Win-Tripwire-Setup.exe");
     fs.copyFileSync(setupSrc, setupDst);
 
-    const builtExe = path.join(TAURI_DIR, "target", "release", "Win-Tripwire.exe");
-    const distExe = path.join(distDir, "Win-Tripwire.exe");
+    const sigSrc = `${setupSrc}.sig`;
+    const sigDst = path.join(distDir, "Win-Tripwire-Setup.exe.sig");
+    let hasSig = false;
+    if (fs.existsSync(sigSrc)) {
+      fs.copyFileSync(sigSrc, sigDst);
+      hasSig = true;
+    } else if (tauriConf.bundle?.createUpdaterArtifacts && env.TAURI_SIGNING_PRIVATE_KEY) {
+      throw new Error(`Updater signing key was provided, but expected signature file is missing: ${sigSrc}`);
+    } else {
+      if (fs.existsSync(sigDst)) {
+        fs.unlinkSync(sigDst);
+      }
+      console.warn(`[WARN] Updater signature not generated (${sigSrc} missing).`);
+    }
+
+    const builtExe = path.join(TAURI_DIR, "target", "release", "Win-TripWire.exe");
+    const distExe = path.join(distDir, "Win-TripWire.exe");
     fs.copyFileSync(builtExe, distExe);
     try {
-      fs.copyFileSync(builtExe, path.join(ROOT, "Win-Tripwire.exe"));
+      fs.copyFileSync(builtExe, path.join(ROOT, "Win-TripWire.exe"));
     } catch {
     }
 
     const lines = [
       `${sha256File(setupDst)}  Win-Tripwire-Setup.exe`,
-      `${sha256File(distExe)}  Win-Tripwire.exe`,
-      `${sha256File(agentBuilt)}  tripwire-agent.exe`,
-      `${sha256File(wtwBuilt)}  wtw.exe`,
+      ...(hasSig ? [`${sha256File(sigDst)}  Win-Tripwire-Setup.exe.sig`] : []),
+      `${sha256File(distExe)}  Win-TripWire.exe`,
     ];
     fs.writeFileSync(path.join(distDir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
+
+    const sbomScript = path.join(__dirname, "generate-sbom.js");
+    if (fs.existsSync(sbomScript)) {
+      runChecked(process.execPath, [sbomScript], { cwd: ROOT, env });
+    }
+
     const mb = (fs.statSync(setupDst).size / (1024 * 1024)).toFixed(2);
-    console.log(`Built Win-Tripwire-Setup.exe (${mb} MB) -> ${setupDst}`);
+    console.log(`Built Win-Tripwire-Setup.exe (${mb} MB, sig=${hasSig ? "present" : "missing"}) -> ${setupDst}`);
     return;
   }
 
   runChecked(CARGO_BIN, ["build", "--release", "--manifest-path", MANIFEST], { env });
 
-  const builtExe = path.join(TAURI_DIR, "target", "release", "Win-Tripwire.exe");
+  const builtExe = path.join(TAURI_DIR, "target", "release", "Win-TripWire.exe");
   if (!fs.existsSync(builtExe)) {
     throw new Error(`Expected built binary missing: ${builtExe}`);
   }
 
-  const rootExe = path.join(ROOT, "Win-Tripwire.exe");
-  const distExe = path.join(distDir, "Win-Tripwire.exe");
+  const rootExe = path.join(ROOT, "Win-TripWire.exe");
+  const distExe = path.join(distDir, "Win-TripWire.exe");
   fs.copyFileSync(builtExe, rootExe);
   fs.copyFileSync(builtExe, distExe);
 
   const stat = fs.statSync(rootExe);
   const mb = (stat.size / (1024 * 1024)).toFixed(2);
-  console.log(`Built Win-Tripwire.exe (${mb} MB) -> ${rootExe} & ${distExe}`);
+  console.log(`Built Win-TripWire.exe (${mb} MB) -> ${rootExe} & ${distExe}`);
 }
 
 main();

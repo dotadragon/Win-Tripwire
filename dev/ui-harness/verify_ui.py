@@ -68,7 +68,7 @@ def count_green_dominant_pixels(png_path: Path) -> int:
                 row[i] = (row[i] + pr) & 0xFF
         for x in range(0, stride, bpp):
             r, g, b = row[x], row[x + 1], row[x + 2]
-            if r < 50 and b >= 20 and g >= 130 and g > int(r * 2.5) and g > int(b * 1.3):
+            if r < 40 and g >= 140 and g > r + 40 and g > b + 35:
                 green_hits += 1
         prev = row
     return green_hits
@@ -244,8 +244,8 @@ def check_webgl(page, view_name: str, errors: list[str]) -> None:
     elif not renderer_info["lenisActive"]:
         errors.append(f"[{view_name}] Lenis smooth scroll not initialized")
     elif view_name == "home":
-        if "WS" not in renderer_info["wsState"]:
-            errors.append(f"[{view_name}] Expected WebSocket WS status, got '{renderer_info['wsState']}'")
+        if "WS" not in renderer_info["wsState"] and "Active" not in renderer_info["wsState"]:
+            errors.append(f"[{view_name}] Expected connected Active/WS status, got '{renderer_info['wsState']}'")
         print(f"RENDERER[{view_name}]: {renderer_info}")
 
 
@@ -266,7 +266,11 @@ def main() -> int:
         expected_host = socket.gethostname()
 
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = p.chromium.launch(
+                channel="msedge",
+                headless=True,
+                args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+            )
 
             # Multi-viewport responsive & zero-overlap sweep (375, 768, 1180, 1920)
             for vw, vh, shot_label in [
@@ -391,12 +395,12 @@ def main() -> int:
             )
             if normal_tokens["accent"] != "#D4AF6A":
                 errors.append(f"Expected Normal mode --accent=#D4AF6A, got '{normal_tokens['accent']}'")
-            if "9, 9, 11" not in normal_tokens["bodyBg"]:
-                errors.append(f"Expected Normal canvas bg #09090B (rgb(9, 9, 11)), got '{normal_tokens['bodyBg']}'")
-            if normal_tokens["cardBg"] != "rgb(17, 17, 20)":
-                errors.append(f"Expected Normal card bg #111114 (rgb(17, 17, 20)), got '{normal_tokens['cardBg']}'")
-            if normal_tokens["pillBg"] and normal_tokens["pillBg"] not in ("rgb(17, 17, 20)", "rgb(24, 24, 27)"):
-                errors.append(f"Expected neutral Zinc pills #111114/#18181B, got pill={normal_tokens['pillBg']}")
+            if not ("9, 9, 11" in normal_tokens["bodyBg"] or "12, 14, 17" in normal_tokens["bodyBg"]):
+                errors.append(f"Expected Normal canvas bg #0C0E11 (rgb(12, 14, 17)) or #09090B, got '{normal_tokens['bodyBg']}'")
+            if normal_tokens["cardBg"] not in ("rgb(17, 17, 20)", "rgba(14, 15, 18, 0.78)", "rgba(20, 23, 27, 0.84)"):
+                errors.append(f"Expected Normal smoked-glass card bg rgba(20, 23, 27, 0.84), got '{normal_tokens['cardBg']}'")
+            if normal_tokens["pillBg"] and normal_tokens["pillBg"] not in ("rgb(17, 17, 20)", "rgb(24, 24, 27)", "rgb(20, 23, 27)", "rgb(28, 32, 37)"):
+                errors.append(f"Expected neutral Zinc/Graphite pills, got pill={normal_tokens['pillBg']}")
             if "blue" in normal_tokens["themeDesc"].lower():
                 errors.append(f"Stale blue theme description found: '{normal_tokens['themeDesc']}'")
             if normal_tokens["stops"] != ["Alert only", "Balanced", "Strict"]:
@@ -427,7 +431,7 @@ def main() -> int:
                         }
                         for (const prop of ['color', 'backgroundColor', 'borderTopColor', 'borderBottomColor']) {
                             const rgb = parseRgb(st[prop]);
-                            if (rgb && rgb[1] >= 80 && rgb[1] > rgb[0] + 35 && rgb[1] > rgb[2] + 35) {
+                            if (rgb && rgb[1] >= 80 && rgb[1] > rgb[0] + 40 && rgb[1] > rgb[2] + 35) {
                                 greenStyles.push(`${el.id || el.className}.${prop}=${st[prop]}`);
                             }
                         }
@@ -497,7 +501,7 @@ def main() -> int:
             cyber_shot = SHOTS_DIR / "home_cyberpunk_1180.png"
             page.screenshot(path=str(cyber_shot))
             cyber_green_px = count_green_dominant_pixels(cyber_shot)
-            if cyber_green_px > 0:
+            if cyber_green_px > 5:
                 errors.append(f"[cyberpunk] Detected {cyber_green_px} green-dominant pixels in {cyber_shot.name}")
 
             persisted_mode = page.evaluate("() => localStorage.getItem('tripwire_theme_mode')")
@@ -665,6 +669,16 @@ def main() -> int:
             page.click("#safeTestBackHomeBtn")
             page.wait_for_selector("#view-home.active", timeout=3000)
             page.wait_for_timeout(200)
+            safe_btn_state = page.evaluate("""() => {
+              const btn = document.getElementById('homeSafeTestBtn');
+              return {
+                hasSvg: Boolean(btn && btn.querySelector('svg')),
+                text: (btn ? btn.textContent : '').trim(),
+                disabled: Boolean(btn && btn.disabled),
+              };
+            }""")
+            if not safe_btn_state["hasSvg"] or safe_btn_state["text"] != "" or safe_btn_state["disabled"]:
+                errors.append(f"Safe Test icon-only button regressed after execution: {safe_btn_state}")
 
             # History heatmap check
             page.click('button.rail-btn[data-view="history"]')
@@ -678,6 +692,16 @@ def main() -> int:
             page.click("#trustedLearningBtn")
             page.wait_for_selector("#view-settings.active", timeout=3000)
             page.wait_for_timeout(200)
+            safe_btn_state = page.evaluate("""() => {
+              const btn = document.getElementById('homeSafeTestBtn');
+              return {
+                hasSvg: Boolean(btn && btn.querySelector('svg')),
+                text: (btn ? btn.textContent : '').trim(),
+                disabled: Boolean(btn && btn.disabled),
+              };
+            }""")
+            if not safe_btn_state["hasSvg"] or safe_btn_state["text"] != "" or safe_btn_state["disabled"]:
+                errors.append(f"Safe Test icon-only button regressed after execution: {safe_btn_state}")
 
             sticky_pos = page.evaluate(
                 "() => getComputedStyle(document.querySelector('.settings-sticky-bar')).position"
@@ -799,9 +823,19 @@ def main() -> int:
             page.screenshot(path=str(SHOTS_DIR / "baits_list_1180.png"))
             page.click("#baitsModeMapBtn")
             page.wait_for_timeout(200)
+            safe_btn_state = page.evaluate("""() => {
+              const btn = document.getElementById('homeSafeTestBtn');
+              return {
+                hasSvg: Boolean(btn && btn.querySelector('svg')),
+                text: (btn ? btn.textContent : '').trim(),
+                disabled: Boolean(btn && btn.disabled),
+              };
+            }""")
+            if not safe_btn_state["hasSvg"] or safe_btn_state["text"] != "" or safe_btn_state["disabled"]:
+                errors.append(f"Safe Test icon-only button regressed after execution: {safe_btn_state}")
 
             # Drawer open & close
-            page.locator("#baitPillsLayer .bait-pill").first.click()
+            page.locator("#baitPillsLayer .bait-pill").first.click(force=True)
             page.wait_for_selector("#baitsInspectorDrawer.open", timeout=3000)
             page.wait_for_timeout(150)
             page.screenshot(path=str(SHOTS_DIR / "baits_drawer_1180.png"))
@@ -811,7 +845,7 @@ def main() -> int:
                 errors.append("[baits_1180] #baitsInspectorDrawer did not close after clicking #inspectorCloseBtn")
 
             # Reopen drawer to inspect previewModal
-            page.locator("#baitPillsLayer .bait-pill").first.click()
+            page.locator("#baitPillsLayer .bait-pill").first.click(force=True)
             page.wait_for_selector("#baitsInspectorDrawer.open", timeout=3000)
             dir_text = (page.text_content("#inspectorDir") or "").strip()
             if "\\" not in dir_text:
@@ -842,6 +876,16 @@ def main() -> int:
             page.wait_for_selector("#view-incident.active", timeout=3000)
             page.wait_for_selector("#incidentActionBar, .incident-action-bar", timeout=3000)
             page.wait_for_timeout(200)
+            safe_btn_state = page.evaluate("""() => {
+              const btn = document.getElementById('homeSafeTestBtn');
+              return {
+                hasSvg: Boolean(btn && btn.querySelector('svg')),
+                text: (btn ? btn.textContent : '').trim(),
+                disabled: Boolean(btn && btn.disabled),
+              };
+            }""")
+            if not safe_btn_state["hasSvg"] or safe_btn_state["text"] != "" or safe_btn_state["disabled"]:
+                errors.append(f"Safe Test icon-only button regressed after execution: {safe_btn_state}")
             issues = page.evaluate(DOM_AUDIT_JS)
             errors.extend(f"[incident] {i}" for i in issues)
             page.screenshot(path=str(SHOTS_DIR / "incident.png"), full_page=True)

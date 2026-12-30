@@ -8,10 +8,12 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-windows-release:
-    name: Build Windows x64 Installer
+    name: Build Windows x64 Installer & Attest Provenance
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -21,9 +23,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo and NSIS artifacts
         uses: actions/cache@v4
@@ -33,27 +38,71 @@ jobs:
             ~\.cargo\git
             agent\target
             app\src-tauri\target
-          key: win-x64-${{ hashFiles('agent/Cargo.toml', 'app/src-tauri/Cargo.toml', 'package.json') }}
+          key: win-x64-${{ hashFiles('agent/Cargo.toml', 'app/src-tauri/Cargo.toml', 'package-lock.json') }}
           restore-keys: |
             win-x64-
 
       - name: Install frontend & Tauri CLI dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
-      - name: Lint and test Rust agent + CLI
+      - name: Lint and test Rust agent, CLI & Tauri shell
         shell: pwsh
         run: |
           cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path agent/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build UI, Agent, WTW CLI, and NSIS Installer
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           npm run build:release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nsisDir = "app/src-tauri/target/release/bundle/nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*.sig" -ErrorAction SilentlyContinue | Copy-Item -Destination "dist/" -Force
+          $latestJson = Join-Path $nsisDir "latest.json"
+          if (Test-Path $latestJson) {
+            Copy-Item $latestJson "dist/latest.json" -Force
+          } elseif ($env:GITHUB_REF_NAME) {
+            $sigFile = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($sigFile) {
+              $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+              $sig = (Get-Content $sigFile.FullName -Raw).Trim()
+              $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              $manifest = @{
+                version = $ver
+                notes = "Win-Tripwire $env:GITHUB_REF_NAME"
+                pub_date = $pubDate
+                platforms = @{
+                  "windows-x86_64" = @{
+                    signature = $sig
+                    url = "https://github.com/${{ github.repository }}/releases/download/$($env:GITHUB_REF_NAME)/Win-Tripwire-Setup.exe"
+                  }
+                }
+              } | ConvertTo-Json -Depth 4
+              [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path "dist/latest.json"), $manifest, [System.Text.UTF8Encoding]::new($false))
+            }
+          }
           Get-Content dist/SHA256SUMS.txt
+
+      - name: Generate SPDX 2.3 SBOM
+        shell: pwsh
+        run: |
+          node app/generate-sbom.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attest build provenance and SBOM
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/Win-Tripwire-Setup.exe
+            dist/Win-Tripwire.exe
+          sbom-path: dist/win-tripwire.spdx.json
 
       - name: Attach artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -63,4 +112,7 @@ jobs:
           files: |
             dist/Win-Tripwire-Setup.exe
             dist/Win-Tripwire.exe
+            dist/*.sig
+            dist/latest.json
             dist/SHA256SUMS.txt
+            dist/win-tripwire.spdx.json

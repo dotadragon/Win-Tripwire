@@ -3,33 +3,34 @@ import { initTripwireScene } from "./scene.js";
 
 const THEME_PALETTES = {
   normal: {
-    bg: "#09090B",
-    bg2: "#09090B",
-    rail: "#0B0B0E",
-    surface: "#111114",
-    surfaceRaised: "#18181B",
-    surfaceElevated: "#18181B",
-    border: "#27272A",
-    borderSubtle: "#27272A",
+    bg: "#0C0E11",
+    bg2: "#08090B",
+    rail: "#101215",
+    surface: "#14171B",
+    surfaceRaised: "#1C2025",
+    surfaceElevated: "#1C2025",
+    border: "#2A2F37",
+    borderSubtle: "#1E2228",
     borderStrong: "#3F3F46",
     text: "#F4F4F5",
-    textMuted: "#A1A1AA",
-    textFaint: "#71717A",
+    textMuted: "#ABB1BA",
+    textFaint: "#9098A3",
     accent: "#D4AF6A",
-    accentHover: "#C49B52",
+    accentHover: "#EAC887",
     accentSoft: "rgba(212, 175, 106, 0.14)",
-    accentSecondary: "#94A3B8",
+    accentSecondary: "#14B8A6",
+    accentSecondaryBright: "#2DD4BF",
     onAccent: "#09090B",
     frost: "#7DD3FC",
     frostSurface: "#0F1B29",
-    accentBright: "#94A3B8",
+    accentBright: "#2DD4BF",
     accentInk: "#09090B",
-    cyan: "#94A3B8",
+    cyan: "#14B8A6",
     magenta: "#FF5D73",
     btnPrimaryBg: "#D4AF6A",
     btnPrimaryFg: "#09090B",
-    btnPrimaryHover: "#C49B52",
-    warn: "#D4AF6A",
+    btnPrimaryHover: "#EAC887",
+    warn: "#E7AD57",
     danger: "#FF5D73",
     dangerSoft: "rgba(255, 93, 115, 0.14)",
     mode: "normal",
@@ -206,6 +207,11 @@ const state = {
   wsTimer: 0,
   modalAutoCloseTimer: 0,
   modalBusy: false,
+  safeTestRunning: false,
+  safeTestUiTimers: [],
+  safeTestUiResolve: null,
+  cancelSafeTestUi: null,
+  latestCombinedItems: null,
   tourStep: 0,
   tourAutoEvaluated: false,
   tourSafeResult: "",
@@ -258,12 +264,15 @@ const els = {
   homeSafeTestBtn: document.getElementById("homeSafeTestBtn"),
   homeSafeTestResult: document.getElementById("homeSafeTestResult"),
   homeBaitsMeterLabel: document.getElementById("homeBaitsMeterLabel"),
+  homeBaitsTileCount: document.getElementById("homeBaitsTileCount"),
   homeBaitsBar: document.getElementById("homeBaitsBar"),
   homeClipToggle: document.getElementById("homeClipToggle"),
   homeClipState: document.getElementById("homeClipState"),
   homeMinerToggle: document.getElementById("homeMinerToggle"),
   homeMinerState: document.getElementById("homeMinerState"),
   sparklineSvg: document.getElementById("sparklineSvg"),
+  sparklineWrap: document.getElementById("sparklineWrap"),
+  sparklineSummary: document.getElementById("sparklineSummary"),
   sparklineTooltip: document.getElementById("sparklineTooltip"),
   homeSparklinePanel: document.getElementById("homeSparklinePanel"),
   safeTestProgressPanel: document.getElementById("safeTestProgressPanel"),
@@ -324,6 +333,26 @@ const els = {
   trustIncidentProcBtn: document.getElementById("trustIncidentProcBtn"),
   releaseNetworkBtn: document.getElementById("releaseNetworkBtn"),
   histCaught: document.getElementById("histCaught"),
+  histSearchInput: document.getElementById("histSearchInput"),
+  histFilterChips: document.getElementById("histFilterChips"),
+  histClearFiltersBtn: document.getElementById("histClearFiltersBtn"),
+  historyLayout: document.getElementById("historyLayout"),
+  historyInspector: document.getElementById("historyInspector"),
+  histInspectorCloseBtn: document.getElementById("histInspectorCloseBtn"),
+  histInspEventId: document.getElementById("histInspEventId"),
+  histInspTitle: document.getElementById("histInspTitle"),
+  histInspOutcome: document.getElementById("histInspOutcome"),
+  histInspSummary: document.getElementById("histInspSummary"),
+  histInspApp: document.getElementById("histInspApp"),
+  histInspPid: document.getElementById("histInspPid"),
+  histInspSig: document.getElementById("histInspSig"),
+  histInspTime: document.getElementById("histInspTime"),
+  histInspExePath: document.getElementById("histInspExePath"),
+  histInspBaitPath: document.getElementById("histInspBaitPath"),
+  histOpenFullBtn: document.getElementById("histOpenFullBtn"),
+  histCopyPathBtn: document.getElementById("histCopyPathBtn"),
+  histCopyExeBtn: document.getElementById("histCopyExeBtn"),
+  histCopyShaBtn: document.getElementById("histCopyShaBtn"),
   histTrusted: document.getElementById("histTrusted"),
   histNoted: document.getElementById("histNoted"),
   heatmapGrid: document.getElementById("heatmapGrid"),
@@ -415,14 +444,37 @@ const els = {
 };
 
 const sceneCtrl = initTripwireScene(els.canvas, els.pillsLayer, (baitPath) => {
+  if (typeof baitPath !== "string" || !baitPath.trim()) return;
+
   state.selectedBaitPath = baitPath;
-  if (state.activeView !== "baits") {
+
+  const enteringBaits = state.activeView !== "baits";
+
+  state.pendingBaitOpen = enteringBaits;
+
+  if (enteringBaits) {
     switchView("baits");
+  } else {
+    state.pendingBaitOpen = false;
   }
+
   els.baitsInspectorDrawer?.classList.add("open");
-  if (state.snapshot) renderSnapshot(state.snapshot);
+
+  if (state.snapshot) {
+    renderSnapshot(state.snapshot);
+  }
+
+  window.requestAnimationFrame(() => {
+    if (
+      state.activeView !== "baits" ||
+      state.selectedBaitPath !== baitPath
+    ) return;
+
+    sceneCtrl.refreshLayout();
+  });
 });
-window.__TRIPWIRE_SCENE_CTRL__ = sceneCtrl;
+
+  window.__TRIPWIRE_SCENE_CTRL__ = sceneCtrl;
 
 function showToast(msg, isError = false) {
   let displayMsg = msg;
@@ -463,14 +515,20 @@ async function sendIpc(payload, extraHeaders = {}) {
   if (IS_TAURI) {
     try {
       const res = await window.__TAURI__.core.invoke("tripwire_ipc", { payload });
-      if (res && res.ok === false && res.error) {
-        throw new Error(res.error);
+      if (res && res.ok === false) {
+        const ipcErr = new Error(res.error || res.detail || "Service rejected the request.");
+        ipcErr.code = res.code || null;
+        ipcErr.offline = Boolean(res.offline);
+        ipcErr.hint = res.hint || null;
+        ipcErr.payload = res;
+        throw ipcErr;
       }
       return res;
     } catch (err) {
       if (payload?.op === "preview_bait") {
         const cat = extraHeaders["X-Tripwire-Preview-Cat"] || "ssh-key";
-        return window.__TAURI__.core.invoke("tripwire_preview_synthetic", { category: cat });
+        const preview = await window.__TAURI__.core.invoke("tripwire_preview_synthetic", { category: cat });
+        return preview ? { ...preview, synthetic_preview: true } : preview;
       }
       throw err;
     }
@@ -480,10 +538,59 @@ async function sendIpc(payload, extraHeaders = {}) {
     headers: extraHeaders,
     body: JSON.stringify(payload),
   });
-  if (res && res.ok === false && res.error) {
-    throw new Error(res.error);
+  if (res && res.ok === false) {
+    const ipcErr = new Error(res.error || res.detail || "Service rejected the request.");
+    ipcErr.code = res.code || null;
+    ipcErr.offline = Boolean(res.offline);
+    ipcErr.hint = res.hint || null;
+    ipcErr.payload = res;
+    throw ipcErr;
   }
   return res;
+}
+
+function formatLatencyMs(ms) {
+  const n = typeof ms === "number" ? ms : ms !== null && ms !== undefined && ms !== "" ? Number(ms) : NaN;
+  return Number.isFinite(n) && n >= 0 ? `${Math.round(n)} ms` : "Not recorded";
+}
+
+function formatLatencySec(ms) {
+  const n = typeof ms === "number" ? ms : ms !== null && ms !== undefined && ms !== "" ? Number(ms) : NaN;
+  return Number.isFinite(n) && n >= 0 ? `+${(n / 1000).toFixed(2)}s` : "Not recorded";
+}
+
+function formatRiskScore(score) {
+  const n = typeof score === "number" ? score : score !== null && score !== undefined && score !== "" ? Number(score) : NaN;
+  return Number.isFinite(n) && n >= 0 ? `${Math.round(n)}/100` : "Not recorded";
+}
+
+function normalizeVerdict(verdict) {
+  const raw = String(verdict || "").trim().toLowerCase();
+  const isFrozen = raw === "frozen";
+  const isKilled = raw === "killed" || raw === "terminated";
+  const isLetGo = raw === "let_go" || raw === "allowed" || raw === "allowed_once";
+  const isTrusted = raw === "trusted";
+  const isAlert = raw === "alert" || raw === "logged" || raw === "detected";
+  const label = isFrozen
+    ? "Frozen"
+    : isKilled
+      ? "Killed"
+      : isLetGo
+        ? "Let go"
+        : isTrusted
+          ? "Trusted"
+          : isAlert
+            ? "Logged"
+            : "Unknown";
+  return {
+    key: isFrozen ? "frozen" : isKilled ? "killed" : isLetGo ? "let_go" : isTrusted ? "trusted" : isAlert ? "alert" : "unknown",
+    label,
+    isFrozen,
+    isKilled,
+    isLetGo,
+    isTrusted,
+    isResolved: isKilled || isLetGo || isTrusted,
+  };
 }
 
 function animateCounter(el, targetVal, suffix = "", durationMs = 260) {
@@ -558,11 +665,27 @@ async function withBusyButton(btn, busyText, fn) {
 }
 
 let activeViewTransition = null;
+let c1ViewRevision = 0;
 
 function switchView(viewName, syncHash = true) {
+  const c1Revision = ++c1ViewRevision;
+
+  if (viewName !== "baits") {
+    state.pendingBaitOpen = false;
+  }
+  if (viewName !== "home") {
+    state.cancelSafeTestUi?.();
+  }
+
   const sameView = state.activeView === viewName;
   state.activeView = viewName;
   const applyDom = () => {
+    if (
+      c1Revision !== c1ViewRevision ||
+      state.activeView !== viewName
+    ) return;
+
+
     for (const b of document.querySelectorAll(".rail-btn")) {
       b.classList.toggle(
         "active",
@@ -578,7 +701,15 @@ function switchView(viewName, syncHash = true) {
       els.homeSparklinePanel.classList.remove("hidden");
     }
     if (viewName === "baits" && !sameView) {
-      els.baitsInspectorDrawer?.classList.remove("open");
+      if (state.pendingBaitOpen) {
+        els.baitsInspectorDrawer?.classList.add("open");
+        state.pendingBaitOpen = false;
+      } else {
+        els.baitsInspectorDrawer?.classList.remove("open");
+      }
+    } else if (viewName === "baits" && state.pendingBaitOpen) {
+      els.baitsInspectorDrawer?.classList.add("open");
+      state.pendingBaitOpen = false;
     }
     sceneCtrl.setViewMode(viewName);
     if (syncHash) syncHashForState();
@@ -727,6 +858,27 @@ function updateTrustSelectedButton() {
   }
 }
 
+function getProcessSha256(proc) {
+  if (!proc || typeof proc !== "object") return "";
+  const sha = proc.exe_sha256 || proc.sha256 || "";
+  return typeof sha === "string" ? sha : String(sha || "");
+}
+
+function shortEventId(rawId) {
+  const clean = String(rawId || "").replace(/-/g, "");
+  return clean.length > 12 ? clean.slice(-12) : clean;
+}
+
+function formatDayKey(rawTs) {
+  if (rawTs === null || rawTs === undefined || rawTs === "") return "Recent";
+  const ms = typeof rawTs === "number" ? rawTs * 1000 : new Date(rawTs).getTime();
+  if (!Number.isFinite(ms)) return "Recent";
+  const d = new Date(ms);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
 function formatHumanTime(raw) {
   if (!raw || raw === "none") return "none";
   const dt = typeof raw === "number" ? new Date(raw * 1000) : new Date(raw);
@@ -779,6 +931,7 @@ function applyDisplayTokens(theme, brightness) {
   root.setProperty("--accent-hover", pal.accentHover || pal.btnPrimaryHover);
   root.setProperty("--accent-soft", pal.accentSoft || "rgba(212, 175, 106, 0.14)");
   root.setProperty("--accent-secondary", pal.accentSecondary || pal.cyan);
+  root.setProperty("--accent-secondary-bright", pal.accentSecondaryBright || pal.accentBright || pal.cyan);
   root.setProperty("--on-accent", pal.onAccent || pal.accentInk);
   root.setProperty("--frost", pal.frost || "#7DD3FC");
   root.setProperty("--frost-surface", pal.frostSurface || "#0F1B29");
@@ -818,12 +971,12 @@ function updateDialVisual(tier) {
     balanced: {
       idx: 1,
       label: "Balanced",
-      summary: "Balanced: verify PID + CreateTime & auto-freeze bait readers.",
+      summary: "Checks app identity before automatically freezing bait readers.",
     },
     strict: {
       idx: 2,
       label: "Strict",
-      summary: "Strict: instant process-tree freeze + automatic WFP outbound cut + foreground report.",
+      summary: "Freezes the process tree, cuts outbound network, and raises a foreground report.",
     },
     custom: {
       idx: 2,
@@ -834,9 +987,12 @@ function updateDialVisual(tier) {
   const cfg = map[key] || map.alert_only;
   if (els.homeTierControl) {
     els.homeTierControl.style.setProperty("--seg-idx", String(cfg.idx));
+els.homeTierControl.classList.toggle("custom-tier", key === "custom");
   }
   setText(els.homeTierSummary, cfg.summary);
-  setText(els.homeTierBadge, cfg.label);
+  setText(els.homeTierBadge, key === "custom" ? "Custom" : cfg.label);
+  els.homeTierBadge?.classList.toggle("hidden", key !== "custom");
+  els.homeTierControl?.setAttribute("aria-label", `Protection level: ${cfg.label}`);
   for (const btn of document.querySelectorAll("[data-tier]")) {
     const match = btn.dataset.tier === key;
     setClass(btn, "active", match);
@@ -851,35 +1007,109 @@ function formatMb(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+let lastDaily30d = [];
+let sparkResizeTimer = null;
+let sparkResizeObserver = null;
+
+function ensureSparklineResizeObserver() {
+  if (sparkResizeObserver || typeof ResizeObserver === "undefined") return;
+  const wrap = els.sparklineWrap || els.sparklineSvg?.parentElement;
+  if (!wrap) return;
+  sparkResizeObserver = new ResizeObserver(() => {
+    if (sparkResizeTimer) clearTimeout(sparkResizeTimer);
+    sparkResizeTimer = setTimeout(() => {
+      sparkResizeTimer = null;
+      if (lastDaily30d.length > 0) {
+        renderSparkline(lastDaily30d);
+      }
+    }, 80);
+  });
+  sparkResizeObserver.observe(wrap);
+}
+
 function renderSparkline(daily30d) {
   const points = daily30d && daily30d.length ? daily30d : [];
-  const sparkKey = points.map((p) => `${p.date}:${p.harmless}:${p.caught}`).join("|");
+  lastDaily30d = points;
+  ensureSparklineResizeObserver();
+
+  const svg = els.sparklineSvg;
+  const wrap = els.sparklineWrap || svg.parentElement;
+  const rawW = (wrap && wrap.clientWidth) || svg.clientWidth || 960;
+  const rawH = (wrap && wrap.clientHeight) || svg.clientHeight || 72;
+  const w = Math.max(120, Math.round(rawW));
+  const h = Math.max(48, Math.round(rawH));
+
+  const sparkKey = `${w}x${h}|` + points.map((p) => `${p.date}:${p.harmless}:${p.caught}`).join("|");
   if (renderCache.sparkKey === sparkKey) return;
   renderCache.sparkKey = sparkKey;
 
-  const svg = els.sparklineSvg;
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   svg.replaceChildren();
+
+  const totalTouches = points.reduce((acc, p) => acc + p.harmless + p.caught, 0);
+  const peakVal = points.reduce((mx, p) => Math.max(mx, p.harmless + p.caught), 0);
+  if (els.sparklineSummary) {
+    els.sparklineSummary.textContent = `${totalTouches} ${totalTouches === 1 ? "touch" : "touches"} · Peak ${peakVal}`;
+  }
+
   if (points.length === 0) return;
 
-  const w = 900;
-  const h = 120;
   const padX = 8;
-  const padTop = 14;
-  const padBottom = 22;
+  const padTop = 8;
+  const padBottom = 8;
   const baseY = h - padBottom;
-  const maxVal = Math.max(2, ...points.map((p) => p.harmless + p.caught));
+  const chartH = Math.max(12, baseY - padTop);
+  const maxVal = Math.max(2, peakVal);
   const stepX = (w - padX * 2) / Math.max(1, points.length - 1);
 
   const pathCoords = points.map((p, idx) => {
     const x = padX + idx * stepX;
     const total = p.harmless + p.caught;
-    const y = baseY - (total / maxVal) * (baseY - padTop);
-    return { x, y, p };
+    const y = baseY - (total / maxVal) * chartH;
+    return { x, y, total, p };
   });
 
   const ns = "http://www.w3.org/2000/svg";
-  const areaD = `M ${padX} ${baseY} ` + pathCoords.map((c) => `L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" ") + ` L ${(w - padX)} ${baseY} Z`;
-  const lineD = `M ` + pathCoords.map((c) => `${c.x.toFixed(1)} ${c.y.toFixed(1)}`).join(" L ");
+  // Smooth monotone cubic-bezier spline (no overshoot below zero baseline)
+  let lineD = `M ${pathCoords[0].x.toFixed(1)} ${pathCoords[0].y.toFixed(1)}`;
+  if (pathCoords.length === 2) {
+    lineD += ` L ${pathCoords[1].x.toFixed(1)} ${pathCoords[1].y.toFixed(1)}`;
+  } else if (pathCoords.length > 2) {
+    const n = pathCoords.length;
+    const d = new Array(n - 1);
+    const m = new Array(n);
+    for (let i = 0; i < n - 1; i += 1) {
+      const dx = Math.max(0.001, pathCoords[i + 1].x - pathCoords[i].x);
+      d[i] = (pathCoords[i + 1].y - pathCoords[i].y) / dx;
+    }
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for (let i = 1; i < n - 1; i += 1) {
+      m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) * 0.5;
+    }
+    for (let i = 0; i < n - 1; i += 1) {
+      if (Math.abs(d[i]) < 1e-6) {
+        m[i] = 0;
+        m[i + 1] = 0;
+      } else {
+        const a = m[i] / d[i];
+        const b = m[i + 1] / d[i];
+        const s = a * a + b * b;
+        if (s > 9) {
+          const t = 3 / Math.sqrt(s);
+          m[i] = t * a * d[i];
+          m[i + 1] = t * b * d[i];
+        }
+      }
+      const dx = pathCoords[i + 1].x - pathCoords[i].x;
+      const c1x = pathCoords[i].x + dx / 3;
+      const c1y = Math.max(padTop, Math.min(baseY, pathCoords[i].y + (m[i] * dx) / 3));
+      const c2x = pathCoords[i + 1].x - dx / 3;
+      const c2y = Math.max(padTop, Math.min(baseY, pathCoords[i + 1].y - (m[i + 1] * dx) / 3));
+      lineD += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${pathCoords[i + 1].x.toFixed(1)} ${pathCoords[i + 1].y.toFixed(1)}`;
+    }
+  }
+  const areaD = `${lineD} L ${(w - padX)} ${baseY} L ${padX} ${baseY} Z`;
 
   const defs = document.createElementNS(ns, "defs");
   const grad = document.createElementNS(ns, "linearGradient");
@@ -891,13 +1121,29 @@ function renderSparkline(daily30d) {
   const stopTop = document.createElementNS(ns, "stop");
   stopTop.setAttribute("offset", "0%");
   stopTop.setAttribute("stop-color", "var(--accent)");
-  stopTop.setAttribute("stop-opacity", "0.10");
+  stopTop.setAttribute("stop-opacity", "0.14");
   const stopBot = document.createElementNS(ns, "stop");
   stopBot.setAttribute("offset", "100%");
   stopBot.setAttribute("stop-color", "var(--accent)");
   stopBot.setAttribute("stop-opacity", "0");
   grad.append(stopTop, stopBot);
   defs.appendChild(grad);
+
+  const gridGroup = document.createElementNS(ns, "g");
+  gridGroup.setAttribute("aria-hidden", "true");
+  for (const frac of [0, 0.5]) {
+    const gy = Math.round(padTop + frac * chartH) + 0.5;
+    const gl = document.createElementNS(ns, "line");
+    gl.setAttribute("x1", String(padX));
+    gl.setAttribute("x2", String(w - padX));
+    gl.setAttribute("y1", String(gy));
+    gl.setAttribute("y2", String(gy));
+    gl.setAttribute("stroke", "var(--border)");
+    gl.setAttribute("stroke-opacity", "0.55");
+    gl.setAttribute("stroke-width", "1");
+    gl.setAttribute("stroke-dasharray", "3 5");
+    gridGroup.appendChild(gl);
+  }
 
   const area = document.createElementNS(ns, "path");
   area.setAttribute("d", areaD);
@@ -908,25 +1154,39 @@ function renderSparkline(daily30d) {
   line.setAttribute("fill", "none");
   line.setAttribute("stroke", "var(--accent)");
   line.setAttribute("stroke-width", "1.5");
+  line.setAttribute("stroke-linejoin", "round");
+  line.setAttribute("stroke-linecap", "round");
   line.setAttribute("shape-rendering", "geometricPrecision");
-  line.setAttribute("vector-effect", "non-scaling-stroke");
 
-  svg.append(defs, area, line);
+  svg.append(defs, gridGroup, area, line);
 
+  // Only draw visible circular markers on non-zero days; keep full 30-day hover hit targets.
   for (const c of pathCoords) {
-    const circle = document.createElementNS(ns, "circle");
-    circle.setAttribute("cx", c.x.toFixed(1));
-    circle.setAttribute("cy", c.y.toFixed(1));
-    circle.setAttribute("r", c.p.caught > 0 ? "3.5" : "2.5");
-    circle.setAttribute("fill", c.p.caught > 0 ? "var(--danger)" : "var(--accent)");
-    circle.addEventListener("mouseenter", () => {
+    if (c.total > 0) {
+      const circle = document.createElementNS(ns, "circle");
+      circle.setAttribute("cx", c.x.toFixed(1));
+      circle.setAttribute("cy", c.y.toFixed(1));
+      circle.setAttribute("r", c.p.caught > 0 ? "3.5" : "3.2");
+      circle.setAttribute("fill", c.p.caught > 0 ? "var(--danger)" : "var(--accent)");
+      circle.setAttribute("pointer-events", "none");
+      svg.appendChild(circle);
+    }
+
+    const hitW = Math.max(8, stepX);
+    const hit = document.createElementNS(ns, "rect");
+    hit.setAttribute("x", Math.max(0, c.x - hitW * 0.5).toFixed(1));
+    hit.setAttribute("y", "0");
+    hit.setAttribute("width", hitW.toFixed(1));
+    hit.setAttribute("height", String(h));
+    hit.setAttribute("fill", "transparent");
+    hit.addEventListener("mouseenter", () => {
       els.sparklineTooltip.textContent = `${c.p.date}: ${c.p.harmless} harmless, ${c.p.caught} caught`;
       els.sparklineTooltip.classList.add("visible");
     });
-    circle.addEventListener("mouseleave", () => {
+    hit.addEventListener("mouseleave", () => {
       els.sparklineTooltip.classList.remove("visible");
     });
-    svg.appendChild(circle);
+    svg.appendChild(hit);
   }
 }
 
@@ -951,6 +1211,7 @@ function renderAutoStartHealth(check) {
 }
 
 function renderSelfRepairState(check) {
+  state.lastSelfCheck = check || null;
   renderAutoStartHealth(check);
   if (!check || check.ok || state.selfRepairDismissed) {
     els.selfRepairBanner.classList.add("hidden");
@@ -1068,12 +1329,13 @@ function syncIncidentActionModalContent(alert) {
   setClass(els.incidentModalFreezeBadge, "frozen", isFrozen);
   setClass(els.incidentModalFreezeBadge, "killed", isKilled);
   setClass(els.incidentModalFreezeBadge, "trusted", isTrusted || isLetGo);
-  setText(els.incidentModalNetBadge, netCut ? "NETWORK CUT (WFP)" : "NETWORK ACTIVE");
+  setText(els.incidentModalNetBadge, alert.network_cut === true ? "NETWORK CUT (WFP)" : alert.network_cut === false ? "NO BLOCK REPORTED" : "NETWORK UNKNOWN");
   setClass(els.incidentModalNetBadge, "netcut", netCut);
-  setText(els.incidentModalLatency, `Detected in ${alert.detection_latency_ms ?? 12} ms`);
+  setText(els.incidentModalLatency, `Detected in ${formatLatencyMs(alert.detection_latency_ms)}`);
   setText(els.incidentModalProc, procName);
-  setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "exited"}`);
-  const sigText = `${p.signature_status || "Unverified"}${p.exe_sha256 ? ` · ${p.exe_sha256}` : ""}`;
+  setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "Start time not recorded"}`);
+  const incidentModalSha = getProcessSha256(p);
+  const sigText = `${p.signature_status || "Unverified"}${incidentModalSha ? ` · ${incidentModalSha}` : ""}`;
   setText(document.getElementById("incidentModalSigSha"), sigText);
   setText(els.incidentModalExePath, procPath);
   setText(els.incidentModalBaitPath, alert.decoy_path || "—");
@@ -1122,80 +1384,109 @@ function openIncidentDetail(alert) {
   const p = alert.process || {};
   const procPath = p.verified_exe_path || p.event_process_name || "Unknown process";
   const procName = procPath.split("\\").pop() || procPath;
-  const risk = alert.threat?.risk_score ?? 25;
-  const ttps = alert.threat?.matched_ttps?.length ? alert.threat.matched_ttps.join(", ") : "decoy_read_access";
-  const verdict = alert.verdict || "alert";
-  const isKilled = verdict === "killed";
-  const isLetGo = verdict === "let_go";
-  const isFrozen = verdict === "frozen";
-  const isResolved = isKilled || isLetGo;
+  const riskLabel = formatRiskScore(alert.threat?.risk_score);
+  const ttps = alert.threat?.matched_ttps?.length ? alert.threat.matched_ttps.join(", ") : "Not recorded";
+  const vInfo = normalizeVerdict(alert.verdict);
+  const isKilled = vInfo.isKilled;
+  const isLetGo = vInfo.isLetGo;
+  const isFrozen = vInfo.isFrozen;
+  const isResolved = vInfo.isResolved;
 
   const badgeText = isKilled
     ? "Killed"
     : isLetGo
       ? "Let go"
-      : isFrozen
-        ? (alert.network_cut ? "Frozen + Offline" : "Frozen")
-        : alert.network_cut
-          ? "Network Cut"
-          : `Caught (${alert.threat?.severity || "alert"})`;
+      : vInfo.isTrusted
+        ? "Trusted"
+        : isFrozen
+          ? (alert.network_cut ? "Frozen + Offline" : "Frozen")
+          : alert.network_cut
+            ? "Network Cut"
+            : alert.threat?.severity
+              ? `${vInfo.label} (${alert.threat.severity})`
+              : vInfo.label;
 
   els.incidentBadge.textContent = badgeText;
   els.incidentTitle.textContent = isKilled
     ? "Process terminated."
     : isLetGo
       ? "Let go."
-      : isFrozen
-        ? "Caught and frozen."
-        : "Caught.";
+      : vInfo.isTrusted
+        ? "Trusted."
+        : isFrozen
+          ? "Caught and frozen."
+          : "Logged.";
   els.incidentSummary.textContent = alert.summary || `${procName} touched ${alert.decoy_path}.`;
-  const latSec = ((alert.detection_latency_ms || 50) / 1000).toFixed(2);
-  els.incidentLatencyBadge.textContent = `+${latSec}s`;
+  els.incidentLatencyBadge.textContent = formatLatencySec(alert.detection_latency_ms);
 
   els.incidentPeakEndNote.classList.toggle("hidden", !isResolved);
-  if (isResolved) {
-    els.incidentPeakEndTitle.textContent = "All clear.";
-    els.incidentPeakEndDetail.textContent = isKilled
-      ? `${procName} terminated and temporary network blocks cleared. Perimeter active.`
-      : `${procName} released once and network blocks cleared. Perimeter active.`;
-  }
 
-  els.incidentProcName.textContent = procName;
-  animateCounter(els.incidentRiskBadge, risk, "/100");
+if (isResolved) {
+  els.incidentPeakEndTitle.textContent = "Recorded outcome";
+
+  const networkState = alert.network_cut === true
+    ? "Network isolation is still reported."
+    : alert.network_cut === false
+      ? "No network isolation reported in this record."
+      : "Network isolation status not recorded.";
+
+  els.incidentPeakEndDetail.textContent =
+    `${procName}: ${vInfo.label}. ${networkState}`;
+}
+
+els.incidentProcName.textContent = procName;
+  if (riskLabel === "Not recorded") {
+    setText(els.incidentRiskBadge, "Not recorded");
+  } else {
+    animateCounter(els.incidentRiskBadge, alert.threat.risk_score, "/100");
+  }
   els.incidentProcPath.textContent = procPath;
   els.incidentDecoyPath.textContent = alert.decoy_path;
-  els.incidentPidInfo.textContent = `PID ${p.pid || 0} · ${p.create_time_utc || "exited"}${p.pid_reused ? " (PID reused)" : ""}`;
+  els.incidentPidInfo.textContent = `PID ${p.pid || 0} · ${p.create_time_utc || "Start time not recorded"}${p.pid_reused ? " (PID reused)" : ""}`;
   const parentName = p.parent_name || (p.parent_exe_path ? p.parent_exe_path.split("\\").pop() : null);
   els.incidentParentInfo.textContent = p.parent_pid
     ? `${parentName || "parent"} (PID ${p.parent_pid})${p.parent_exe_path ? ` · ${p.parent_exe_path}` : ""}`
-    : "Unavailable (parent exited)";
-  els.incidentCmdLine.textContent = p.command_line || "Unavailable (process exited before read)";
+    : "Not recorded";
+  els.incidentCmdLine.textContent = p.command_line || "Not recorded";
   els.incidentSignature.textContent = p.signature_status || "unverified";
-  els.incidentSha256.textContent = p.exe_sha256 || "Unavailable";
-  els.copyShaBtn.disabled = !p.exe_sha256;
-  els.checkVtBtn.disabled = !p.exe_sha256;
+  const incidentSha256 = getProcessSha256(p);
+  els.incidentSha256.textContent = incidentSha256 || "Unavailable";
+  els.copyShaBtn.disabled = !incidentSha256;
+  els.checkVtBtn.disabled = !incidentSha256;
   els.incidentTtps.textContent = ttps;
-  els.incidentPlainText.textContent = alert.summary || "An unverified process opened a read-audited decoy file.";
+  els.incidentPlainText.textContent = alert.summary || "No additional incident summary was recorded.";
   els.incidentRawReport.textContent = JSON.stringify(alert, null, 2);
   els.incidentRawReport.classList.add("hidden");
 
-  els.incidentTimelineMeta.textContent = `Event ${alert.event_id || 4663} · ${alert.category || "decoy"}`;
-  els.incidentTimeline.replaceChildren();
-  const steps = alert.timeline && alert.timeline.length ? alert.timeline : [
-    { offset_ms: 0, label: `Bait opened (${alert.decoy_path})` },
-    { offset_ms: 40, label: `Attributed to ${procName}` },
-  ];
-  steps.forEach((s, idx) => {
+  els.incidentTimelineMeta.textContent =
+  alert.event_id != null
+    ? `Event ${alert.event_id} · ${alert.category || "Category not recorded"}`
+    : (alert.category || "Event ID not recorded");
+
+els.incidentTimeline.replaceChildren();
+
+const steps = Array.isArray(alert.timeline)
+  ? alert.timeline
+  : [];
+
+if (steps.length === 0) {
+  const empty = document.createElement("span");
+  empty.className = "muted";
+  empty.textContent = "Timeline not recorded.";
+  els.incidentTimeline.appendChild(empty);
+}
+
+steps.forEach((s, idx) => {
     const chip = document.createElement("div");
     chip.className = "timeline-step mono";
     chip.style.setProperty("--stagger-idx", String(idx));
-    chip.textContent = `+${s.offset_ms}ms · ${s.label}`;
+    chip.textContent = Number.isFinite(s.offset_ms) ? `+${s.offset_ms} ms · ${s.label || "Recorded event"}` : (s.label || "Recorded event");
     els.incidentTimeline.appendChild(chip);
   });
 
   const checklistItems = [
     isFrozen ? "Keep process frozen until executable origin is verified." : "Confirm whether this process was launched by you.",
-    p.exe_sha256 ? `Verify SHA-256 (${p.exe_sha256.slice(0, 12)}…) on VirusTotal.` : "Locate and hash the binary before re-running.",
+    incidentSha256 ? `Verify SHA-256 (${incidentSha256.slice(0, 12)}…) on VirusTotal.` : "Locate and hash the binary before re-running.",
     "Check parent process & command-line arguments on the right.",
     "Rotate any credentials/keys if the program ran before containment.",
     "Audit Windows Startup / Scheduled Tasks for unexpected persistence.",
@@ -1237,7 +1528,7 @@ function openIncidentDetail(alert) {
   const indicators = Array.isArray(p.extracted_indicators) ? p.extracted_indicators : [];
   if (indicators.length === 0) {
     const li = document.createElement("li");
-    li.textContent = "None extracted from executable binary scan.";
+    li.textContent = "No indicators recorded.";
     els.incidentIndicators.appendChild(li);
   } else {
     for (const ind of indicators) {
@@ -1250,7 +1541,7 @@ function openIncidentDetail(alert) {
   els.incidentWatchedSurfaces.replaceChildren();
   const surfaces = Array.isArray(alert.watched_surfaces) && alert.watched_surfaces.length
     ? alert.watched_surfaces
-    : ["Event 4663 SACLs", "Oplock traps"];
+    : [];
   for (const surf of surfaces) {
     const chip = document.createElement("span");
     chip.className = "surface-chip mono";
@@ -1288,8 +1579,8 @@ function renderSnapshot(snap) {
     sceneCtrl.setHostIdentity(snap.host_user, snap.host_name);
   }
 
-  const expectedBaits = st.sacl_expected_count || decoys.length;
-  const verifiedBaits = st.sacl_verified_count || 0;
+  const expectedBaits = st.sacl_expected_count ?? decoys.length;
+  const verifiedBaits = st.sacl_verified_count ?? 0;
   const hasRealBaits = expectedBaits > 0 && (decoys.length > 0 || items.some((d) => d.planted && d.armed));
   const baitSource = hasRealBaits ? (items.length ? items : decoys) : [];
   const decoysKey = JSON.stringify({
@@ -1304,16 +1595,59 @@ function renderSnapshot(snap) {
     sceneCtrl.setDecoys(baitSource, missingSet, state.selectedBaitPath);
   }
 
-  const armed = st.overall === "ARMED";
-  setClass(els.homeStatusLine, "degraded", !armed);
-  setText(els.homeStatusLabel, st.overall || "DEGRADED");
-  setText(els.homeTitle, armed ? "Protected" : "Needs setup");
-  const lastCatchRaw = alerts.length ? alerts[alerts.length - 1].timestamp_utc : "none";
+  const serviceOffline = snap.service_offline === true;
+const serviceEvidence =
+  Number(st.monitor_pid) > 0 || st.service_running === true;
+
+const serviceKnown =
+  !serviceOffline && serviceEvidence;
+
+const armed =
+  serviceKnown && st.overall === "ARMED";
+
+const serviceText = serviceOffline
+  ? "Offline"
+  : serviceKnown
+    ? "Active"
+    : "Checking";
+
+setText(els.sidebarWsState, serviceText);
+
+els.sidebarWsState.title = serviceOffline
+  ? "Monitoring service is unavailable"
+  : serviceKnown
+    ? "Monitoring service reported by snapshot"
+    : "Waiting for monitoring service evidence";
+
+setClass(els.sidebarWsState, "offline", serviceOffline);
+setClass(els.homeStatusLine, "degraded", serviceOffline || (serviceKnown && !armed));
+
+setText(
+  els.homeStatusLabel,
+  serviceOffline
+    ? "OFFLINE"
+    : serviceKnown
+      ? (st.overall || "CHECKING")
+      : "CHECKING"
+);
+
+setText(
+  els.homeTitle,
+  serviceOffline
+    ? "Service offline"
+    : !serviceKnown
+      ? "Checking protection"
+      : armed
+        ? (cfg.protection_tier === "alert_only" ? "Monitoring" : "Protected")
+        : "Needs attention"
+);
+
+const lastCatchRaw = alerts.length ? alerts[alerts.length - 1].timestamp_utc : "none";
   const lastCatchFmt = lastCatchRaw === "none" ? "none" : formatHumanTime(lastCatchRaw);
   setText(els.homeSubtitle, `${verifiedBaits}/${expectedBaits} baits armed · Last catch: ${lastCatchFmt}`);
   setText(
     els.homeLearningLine,
-    snap.learning_days_remaining > 0 ? `Learning mode is on (${snap.learning_days_remaining}d left)` : "Learning mode is off"
+    snap.learning_days_remaining > 0 ? `${snap.learning_days_remaining}d left` : "Off"
   );
   animateCounter(els.homeCaughtChip, snap.alerts_count || 0, "");
   animateCounter(els.homeTrustedChip, snap.trusted_count || 0, "");
@@ -1322,7 +1656,10 @@ function renderSnapshot(snap) {
   updateDialVisual(state.userTierOverride || cfg.protection_tier || "alert_only");
 
   setText(els.homeBaitsMeterLabel, `${verifiedBaits}/${expectedBaits} armed`);
-  const baitsBarRatio = expectedBaits > 0 ? Math.max(0.08, Math.min(1, verifiedBaits / expectedBaits)) : 0.08;
+  if (els.homeBaitsTileCount) {
+    setText(els.homeBaitsTileCount, `${verifiedBaits} armed`);
+  }
+  const baitsBarRatio = expectedBaits > 0 ? Math.max(0, Math.min(1, verifiedBaits / expectedBaits)) : 0;
   const ratioStr = baitsBarRatio.toFixed(3);
   if (renderCache.baitsRatioKey !== ratioStr) {
     renderCache.baitsRatioKey = ratioStr;
@@ -1331,11 +1668,22 @@ function renderSnapshot(snap) {
   const clipOn = Boolean(cfg.clipboard_bait_enabled);
   setClass(els.homeClipToggle, "active", clipOn);
   els.homeClipToggle?.setAttribute("aria-pressed", clipOn ? "true" : "false");
-  setText(els.homeClipState, clipOn ? "On" : "Off");
+  const serviceReachable = serviceKnown;
+  setText(els.homeClipState, serviceOffline ? "Offline" : !serviceReachable ? "Checking" : clipOn ? "Enabled" : "Off");
   const minerOn = Boolean(cfg.miner_trap_enabled);
   setClass(els.homeMinerToggle, "active", minerOn);
   els.homeMinerToggle?.setAttribute("aria-pressed", minerOn ? "true" : "false");
-  setText(els.homeMinerState, minerOn ? "On" : "Off");
+  const minerListening = Boolean(snap.miner_trap_addr);
+  setText(
+    els.homeMinerState,
+    !serviceReachable
+      ? "Offline"
+      : !minerOn
+        ? "Off"
+        : minerListening
+          ? "Active"
+          : "Unavailable"
+  );
 
   renderSparkline(snap.daily_30d);
 
@@ -1416,61 +1764,177 @@ function renderSnapshot(snap) {
     setText(els.histLatestVerdict, "All quiet");
   }
 
-  const feedAlerts = alerts.toReversed().slice(0, 20);
-  const feedTrusted = trusted.toReversed().slice(0, 12);
+  const feedAlerts = alerts.toReversed();
+  const feedTrusted = trusted.toReversed();
+  const histQuery = (state.histSearch || "").trim().toLowerCase();
+  const histFilter = state.histFilter || "all";
+
+  const matchesQuery = (text) => !histQuery || String(text || "").toLowerCase().includes(histQuery);
+  const filteredAlerts = feedAlerts.filter((a) => {
+    const verdict = a.verdict === "let_go" ? "let_go" : "caught";
+    if (histFilter !== "all" && histFilter !== verdict) return false;
+    return matchesQuery(`${a.decoy_path} ${a.summary || ""} ${a.process?.verified_exe_path || ""} ${a.process?.event_process_name || ""} ${a.category || ""}`);
+  });
+  const filteredTrusted = feedTrusted.filter((t) => {
+    if (histFilter !== "all" && histFilter !== "trusted") return false;
+    return matchesQuery(`${t.process_name} ${t.decoy_path} ${t.rule || ""}`);
+  });
+  setText(els.histFeedCount, `${filteredAlerts.length + filteredTrusted.length} items`);
+  if (els.histClearFiltersBtn) {
+    setClass(els.histClearFiltersBtn, "hidden", !histQuery && histFilter === "all");
+  }
+
+  const combinedItems = [
+    ...filteredAlerts.map((a) => ({ kind: "alert", ts: a.timestamp_utc || "", id: a.alert_id || `${a.decoy_path || "decoy"}:${a.timestamp_utc || "unknown-time"}`, data: a })),
+    ...filteredTrusted.map((t) => ({ kind: "trusted", ts: t.timestamp_utc || "", id: `${t.timestamp_utc}:${t.process_name}`, data: t })),
+  ].sort((x, y) => String(y.ts).localeCompare(String(x.ts)));
+  state.latestCombinedItems = combinedItems;
+
   const feedKey = JSON.stringify({
-    a: feedAlerts.map((a) => [a.alert_id, a.verdict, a.timestamp_utc, a.decoy_path]),
-    t: feedTrusted.map((t) => [t.timestamp_utc, t.rule, t.process_name, t.decoy_path]),
+    q: histQuery,
+    f: histFilter,
+    sel: state.histSelectedId || "",
+    items: combinedItems.map((i) => [i.kind, i.id, i.ts, i.data.verdict, i.data.network_cut, i.data.category, i.data.decoy_path, i.data.summary, i.data.process_name, i.data.rule, i.data.process?.pid, i.data.process?.verified_exe_path, i.data.process?.event_process_name, i.data.process?.signature_status, getProcessSha256(i.data.process)]),
   });
   if (renderCache.feedKey !== feedKey) {
     renderCache.feedKey = feedKey;
     els.historyFeed.replaceChildren();
-    if (feedAlerts.length === 0 && feedTrusted.length === 0) {
+    if (combinedItems.length === 0) {
       const empty = document.createElement("p");
       empty.className = "muted";
-      empty.textContent = "No decoy catches or trusted touches logged yet.";
+      empty.textContent = (histQuery || histFilter !== "all")
+        ? "No events match your current search or filter."
+        : "No decoy catches or trusted touches logged yet.";
       els.historyFeed.appendChild(empty);
     } else {
-      feedAlerts.forEach((a) => {
+      let lastDateLabel = "";
+      for (const entry of combinedItems) {
+        const dayKey = formatDayKey(entry.ts);
+        if (dayKey !== lastDateLabel) {
+          lastDateLabel = dayKey;
+          const lbl = document.createElement("div");
+          lbl.className = "hist-date-group-label mono";
+          lbl.textContent = dayKey;
+          els.historyFeed.appendChild(lbl);
+        }
+        const shortBase = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const shortParent = (p) => {
+          const parts = String(p || "").split(/[\\/]/).filter(Boolean);
+          if (parts.length <= 2) return parts.join(" / ");
+          return parts.slice(Math.max(0, parts.length - 4), -1).join(" / ");
+        };
+        const friendlyBaitLabel = (rawPath, cat) => {
+          const low = String(rawPath || "").toLowerCase();
+          if (cat === "cloud-creds" || low.includes("aws")) return "AWS credentials";
+          if (cat === "env-secrets" || low.includes(".env")) return "Production .env";
+          if (cat === "ssh-key" || low.includes("id_ed25519") || low.includes("id_rsa")) return "SSH private key";
+          if (cat === "wallet-notes" || low.includes("wallet")) return "Wallet recovery";
+          if (cat === "browser-chrome" && low.includes("login data")) return "Chrome · Login Data";
+          if (cat === "browser-chrome" && low.includes("cookies")) return "Chrome · Cookies";
+          if (cat === "browser-chrome" && low.includes("web data")) return "Chrome · Web Data";
+          if (cat === "browser-edge" && low.includes("login data")) return "Edge · Login Data";
+          if (cat === "browser-edge" && low.includes("cookies")) return "Edge · Cookies";
+          if (cat === "browser-edge" && low.includes("web data")) return "Edge · Web Data";
+          if (cat === "discord-token") return "Social logins";
+          return shortBase(rawPath) || "Bait file";
+        };
+        const makeRowIcon = (isFrost) => {
+          const well = document.createElement("span");
+          well.className = `hist-row-icon ${isFrost ? "is-frost" : "is-gold"}`;
+          well.setAttribute("aria-hidden", "true");
+          const ns = "http://www.w3.org/2000/svg";
+          const svg = document.createElementNS(ns, "svg");
+          svg.setAttribute("viewBox", "0 0 16 16");
+          svg.setAttribute("width", "15");
+          svg.setAttribute("height", "15");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "1.5");
+          const path = document.createElementNS(ns, "path");
+          path.setAttribute(
+            "d",
+            isFrost
+              ? "M8 1.75v12.5M2.5 4.8l11 6.4M13.5 4.8l-11 6.4"
+              : "M8 2.2L3.2 4.2v3.6c0 3 2 5.7 4.8 6.5 2.8-.8 4.8-3.5 4.8-6.5V4.2L8 2.2Z"
+          );
+          path.setAttribute("stroke-linecap", "round");
+          path.setAttribute("stroke-linejoin", "round");
+          svg.appendChild(path);
+          well.appendChild(svg);
+          return well;
+        };
+        const makeChevron = () => {
+          const ns = "http://www.w3.org/2000/svg";
+          const svg = document.createElementNS(ns, "svg");
+          svg.setAttribute("viewBox", "0 0 16 16");
+          svg.setAttribute("width", "14");
+          svg.setAttribute("height", "14");
+          svg.setAttribute("fill", "none");
+          svg.setAttribute("stroke", "currentColor");
+          svg.setAttribute("stroke-width", "1.5");
+          svg.setAttribute("class", "hist-row-chev");
+          svg.setAttribute("aria-hidden", "true");
+          const path = document.createElementNS(ns, "path");
+          path.setAttribute("d", "M6 4l4 4-4 4");
+          path.setAttribute("stroke-linecap", "round");
+          path.setAttribute("stroke-linejoin", "round");
+          svg.appendChild(path);
+          return svg;
+        };
+
+        const isAlert = entry.kind === "alert";
+        const d = entry.data;
         const row = document.createElement("button");
         row.type = "button";
-        row.className = "feed-row";
+        row.className = "feed-row hist-event-row";
+        if (state.histSelectedId === entry.id) row.classList.add("hist-selected");
+
+        const vInfo = isAlert ? normalizeVerdict(d.verdict) : { label: "Trusted", isFrozen: false };
+        const isFrozen = isAlert && vInfo.isFrozen;
+        const left = document.createElement("div");
+        left.className = "hist-row-left";
+        const iconWell = makeRowIcon(isFrozen);
+
         const main = document.createElement("div");
-        main.className = "feed-main";
-        const strong = document.createElement("strong");
-        strong.textContent = `${a.verdict === "let_go" ? "[Let go]" : "[Caught]"} ${a.decoy_path}`;
-        const sub = document.createElement("span");
-        sub.className = "mono muted";
-        sub.textContent = a.summary || (a.process?.verified_exe_path || a.process?.event_process_name || "");
-        main.append(strong, sub);
+        main.className = "hist-row-copy";
+        const titleLine = document.createElement("div");
+        titleLine.className = "hist-row-title-line";
+        const titleEl = document.createElement("span");
+        titleEl.className = "hist-row-title";
+        titleEl.textContent = friendlyBaitLabel(d.decoy_path, d.category);
+        const appEl = document.createElement("span");
+        appEl.className = "mono hist-row-app";
+        appEl.textContent = isAlert
+          ? (shortBase(d.process?.verified_exe_path) || shortBase(d.process?.event_process_name) || "Unknown app")
+          : (shortBase(d.process_name) || "Trusted app");
+        titleLine.append(titleEl, appEl);
+
+        const metaEl = document.createElement("span");
+        metaEl.className = "hist-row-loc";
+        const loc = shortParent(d.decoy_path);
+        const shortId = isAlert && d.alert_id
+          ? ` · #${shortEventId(d.alert_id)}`
+          : "";
+        metaEl.textContent = `${loc || "Decoy location"}${shortId}`;
+        main.append(titleLine, metaEl);
+        left.append(iconWell, main);
+
+        const right = document.createElement("div");
+        right.className = "hist-row-right";
+        const badge = document.createElement("span");
+        badge.className = `hist-outcome-pill ${isFrozen ? "is-frost" : "is-gold"}`;
+        badge.textContent = vInfo.label;
         const ts = document.createElement("span");
-        ts.className = "mono muted";
-        ts.dataset.tsRaw = a.timestamp_utc || "";
-        ts.title = a.timestamp_utc || "";
-        ts.textContent = formatHumanTime(a.timestamp_utc);
-        row.append(main, ts);
-        row.addEventListener("click", () => openIncidentDetail(a));
+        ts.className = "mono hist-row-ts";
+        ts.dataset.tsRaw = d.timestamp_utc || "";
+        ts.title = d.timestamp_utc || "";
+        ts.textContent = formatHumanTime(d.timestamp_utc);
+        right.append(badge, ts, makeChevron());
+
+        row.append(left, right);
+        row.addEventListener("click", () => openHistoryInspector(entry, row));
         els.historyFeed.appendChild(row);
-      });
-      feedTrusted.forEach((t) => {
-        const row = document.createElement("div");
-        row.className = "feed-row";
-        const main = document.createElement("div");
-        main.className = "feed-main";
-        const strong = document.createElement("strong");
-        strong.textContent = `[Trusted · ${t.rule}] ${t.process_name}`;
-        const sub = document.createElement("span");
-        sub.className = "mono muted";
-        sub.textContent = t.decoy_path;
-        main.append(strong, sub);
-        const ts = document.createElement("span");
-        ts.className = "mono muted";
-        ts.dataset.tsRaw = t.timestamp_utc || "";
-        ts.title = t.timestamp_utc || "";
-        ts.textContent = formatHumanTime(t.timestamp_utc);
-        row.append(main, ts);
-        els.historyFeed.appendChild(row);
-      });
+      }
     }
   } else {
     for (const tsEl of els.historyFeed.querySelectorAll("[data-ts-raw]")) {
@@ -1567,7 +2031,14 @@ function renderSnapshot(snap) {
     renderBreakablePath(els.inspectorPath, "Run `wtw install` as Administrator to plant decoys.");
   }
 
-  setText(els.healthSummaryText, `All ${verifiedBaits}/${expectedBaits} in place`);
+  setText(
+    els.healthSummaryText,
+    expectedBaits === 0
+      ? "No baits configured"
+      : verifiedBaits === expectedBaits
+        ? `All ${verifiedBaits}/${expectedBaits} in place`
+        : `${verifiedBaits}/${expectedBaits} verified`
+  );
   const ratio = expectedBaits > 0 ? verifiedBaits / expectedBaits : 0;
   const dashOff = (113.1 * (1 - ratio)).toFixed(1);
   if (els.healthRingCircle.getAttribute("stroke-dashoffset") !== dashOff) {
@@ -1693,7 +2164,7 @@ function renderSnapshot(snap) {
   setText(els.learnDraftDays, `${state.draftLearningDays}d`);
 
   const trapsKey = JSON.stringify(
-    TRAPS_META.map((t) => [Boolean(cfg[t.cfgKey]), state.trapTestResults.get(t.key) || null])
+    TRAPS_META.map((t) => [Boolean(cfg[t.cfgKey]), serviceKnown, serviceOffline, Boolean(snap.miner_trap_addr), state.trapTestResults.get(t.key) || null])
   );
   if (renderCache.trapsKey !== trapsKey) {
     renderCache.trapsKey = trapsKey;
@@ -1712,7 +2183,19 @@ function renderSnapshot(snap) {
       statusLine.className = lastRes
         ? `trap-status ${lastRes.ok ? "accent-text" : "danger-text"}`
         : "trap-status muted";
-      statusLine.textContent = lastRes ? lastRes.detail : (enabled ? "Armed" : "Off");
+      const runtimeLabel = serviceOffline
+  ? "Offline"
+  : !serviceKnown
+    ? "Checking"
+    : !enabled
+      ? "Off"
+      : trap.key === "miner_trap"
+        ? (snap.miner_trap_addr ? "Active" : "Unavailable")
+        : "Enabled";
+
+statusLine.textContent = lastRes
+  ? `${runtimeLabel} · Last test: ${lastRes.detail}`
+  : runtimeLabel;
       const actions = document.createElement("div");
       actions.className = "trap-actions";
       const toggleBtn = document.createElement("button");
@@ -1819,12 +2302,14 @@ async function flushTierSelection() {
   if (state.tierIpcInFlight) return;
   while (state.tierPendingVal !== null) {
     const tier = state.tierPendingVal;
+    const prevConfirmedTier = state.confirmedTier || state.snapshot?.config?.protection_tier || "alert_only";
     state.tierPendingVal = null;
     state.tierIpcInFlight = true;
     try {
       const res = await sendIpc({ op: "set_config", protection_tier: tier });
       if (state.tierPendingVal === null) {
         if (res.config && state.snapshot) {
+          state.confirmedTier = res.config.protection_tier;
           state.userTierOverride = null;
           state.snapshot.config = res.config;
           renderSnapshot(state.snapshot);
@@ -1832,7 +2317,12 @@ async function flushTierSelection() {
         showToast(`Protection level set to ${tier.replace("_", " ")}.`);
       }
     } catch (err) {
-      if (state.tierPendingVal === null) showToast(err.message, true);
+      if (state.tierPendingVal === null) {
+        state.userTierOverride = null;
+        if (state.snapshot?.config) state.snapshot.config.protection_tier = prevConfirmedTier;
+        updateDialVisual(prevConfirmedTier);
+        showToast(err.message, true);
+      }
     } finally {
       state.tierIpcInFlight = false;
     }
@@ -1840,9 +2330,11 @@ async function flushTierSelection() {
 }
 
 function applyTierSelection(tier) {
+  if (!state.confirmedTier && state.snapshot?.config?.protection_tier) {
+    state.confirmedTier = state.snapshot.config.protection_tier;
+  }
   state.userTierOverride = tier;
   updateDialVisual(tier);
-  if (state.snapshot?.config) state.snapshot.config.protection_tier = tier;
   state.tierPendingVal = tier;
   window.clearTimeout(state.tierDebounceTimer);
   state.tierDebounceTimer = window.setTimeout(() => {
@@ -1979,32 +2471,44 @@ function wireControls() {
     toastMsg,
     autoClose = false,
   }) {
-    if (!alert || state.modalBusy) return;
+    if (!alert || !alert.alert_id || state.modalBusy) {
+      if (alert && !alert.alert_id) showToast("Cannot act on an incident without a confirmed alert ID.", true);
+      return;
+    }
     clearIncidentAutoCloseTimer();
     const isModal = Boolean(triggerBtn);
+    state.modalBusy = true;
     if (isModal) {
       setIncidentModalBusy(triggerBtn, true);
       setIncidentModalFeedback(workingMsg, "working");
     }
+    let refreshOk = false;
     try {
       await run();
-      state.modalBusy = false;
       syncIncidentActionModalContent(alert);
-      if (state.activeView === "incident") openIncidentDetail(alert);
+      if (state.activeView === "incident" && state.selectedIncident?.alert_id === alert.alert_id) {
+        openIncidentDetail(alert);
+      }
       sceneCtrl.triggerActionSequence(seqKind, alert.decoy_path);
       if (isModal) setIncidentModalFeedback(doneMsg, "success");
-      await refreshNow();
-      showToast(toastMsg || doneMsg);
-      if (autoClose && isModal && els.incidentActionModal?.open) {
+      refreshOk = await refreshNow();
+      if (refreshOk) showToast(toastMsg || doneMsg);
+      if (autoClose && isModal && refreshOk && els.incidentActionModal?.open) {
+        const closingAlertId = alert.alert_id;
         state.modalAutoCloseTimer = window.setTimeout(() => {
-          closeIncidentActionModal();
+          state.modalAutoCloseTimer = 0;
+          if (state.selectedIncident?.alert_id === closingAlertId) {
+            closeIncidentActionModal();
+          }
         }, 900);
       }
     } catch (err) {
-      state.modalBusy = false;
       syncIncidentActionModalContent(alert);
       if (isModal) setIncidentModalFeedback(`✗ Action failed: ${err.message}`, "error");
       showToast(err.message, true);
+    } finally {
+      state.modalBusy = false;
+      syncIncidentActionModalContent(alert);
     }
   }
 
@@ -2020,7 +2524,7 @@ function wireControls() {
         await sendIpc({ op: "kill_process", alert_id: alert.alert_id });
         await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
         alert.verdict = "killed";
-        alert.network_cut = false;
+      // Preserve network state until confirmed by service evidence.
       },
     });
   }
@@ -2030,13 +2534,13 @@ function wireControls() {
       workingMsg: "Working... Allowing process once...",
       seqKind: "allow",
       doneMsg: "✓ Action taken: Allowed once",
-      toastMsg: "✓ Allowed once and temporary network blocks cleared.",
+      toastMsg: "✓ Allowed once. Review network isolation separately.",
       autoClose: true,
       run: async () => {
         await sendIpc({ op: "let_go_once", alert_id: alert.alert_id });
         await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
         alert.verdict = "let_go";
-        alert.network_cut = false;
+      // Preserve network state until confirmed by service evidence.
       },
     });
   }
@@ -2098,11 +2602,19 @@ function wireControls() {
           process_name: pname,
           note: "Trusted from forensic report",
         });
-        await sendIpc({ op: "let_go_once", alert_id: alert.alert_id }).catch(() => {});
+        try {
+  await sendIpc({ op: "let_go_once", alert_id: alert.alert_id });
+} catch (releaseError) {
+  await refreshNow();
+  throw new Error(
+    "Trust rule saved, but process release was not confirmed. " +
+    (releaseError?.message || String(releaseError))
+  );
+}
         await sendIpc({ op: "ack_incident", alert_id: alert.alert_id }).catch(() => {});
         alert.verdict = "trusted";
         alert.trusted = true;
-        alert.network_cut = false;
+      // Preserve network state until confirmed by service evidence.
         if (res.config && state.snapshot) state.snapshot.config = res.config;
       },
     });
@@ -2120,19 +2632,24 @@ function wireControls() {
 
   els.releaseNetworkBtn.addEventListener("click", async (e) => {
     await withBusyButton(e.currentTarget, "Releasing...", async () => {
-      const alertId = state.selectedIncident?.alert_id || null;
-      if (state.selectedIncident) {
-        state.selectedIncident.network_cut = false;
-        openIncidentDetail(state.selectedIncident);
-      }
+      const target = state.selectedIncident;
+      const alertId = target?.alert_id || null;
+      if (!alertId || state.modalBusy) return;
+      state.modalBusy = true;
       try {
         await sendIpc({ op: "release_network", alert_id: alertId });
+        if (target && state.selectedIncident?.alert_id === alertId) {
+          target.network_cut = false;
+          openIncidentDetail(target);
+        }
         await refreshNow();
         triggerPeakEndPulse(els.incidentPeakEndNote);
         showToast("Released WFP network isolation filters.");
       } catch (err) {
         triggerShake(els.releaseNetworkBtn);
         showToast(err.message, true);
+      } finally {
+        state.modalBusy = false;
       }
     });
   });
@@ -2165,7 +2682,7 @@ function wireControls() {
   }
 
   els.copyShaBtn.addEventListener("click", async () => {
-    const sha = state.selectedIncident?.process?.exe_sha256;
+    const sha = getProcessSha256(state.selectedIncident?.process);
     if (!sha) return;
     try {
       await navigator.clipboard.writeText(sha);
@@ -2176,7 +2693,7 @@ function wireControls() {
   });
 
   els.checkVtBtn.addEventListener("click", async () => {
-    const sha = state.selectedIncident?.process?.exe_sha256;
+    const sha = getProcessSha256(state.selectedIncident?.process);
     if (!sha || !/^[0-9a-fA-F]{64}$/.test(sha)) {
       showToast("Valid 64-char SHA-256 hash unavailable for this incident.", true);
       return;
@@ -2291,8 +2808,17 @@ function wireControls() {
     try {
       const snap = await apiFetch("/api/snapshot");
       renderSnapshot(snap);
+      if (state.histSelectedId && Array.isArray(state.latestCombinedItems)) {
+        const match = state.latestCombinedItems.find((entry) => entry.id === state.histSelectedId);
+        if (match) {
+          const selRow = els.historyFeed ? els.historyFeed.querySelector(".hist-event-row.hist-selected") : null;
+          openHistoryInspector(match, selRow);
+        }
+      }
+      return true;
     } catch (err) {
       showToast(err.message, true);
+      return false;
     }
   }
 
@@ -2323,6 +2849,16 @@ function wireControls() {
     els.homeSparklinePanel?.classList.remove("hidden");
   }
 
+  state.cancelSafeTestUi = () => {
+    const timers = Array.isArray(state.safeTestUiTimers) ? state.safeTestUiTimers : [];
+    state.safeTestUiTimers = [];
+    for (const id of timers) window.clearTimeout(id);
+    const resolve = state.safeTestUiResolve;
+    state.safeTestUiResolve = null;
+    if (typeof resolve === "function") resolve();
+    if (state.activeView !== "home") hideSafeProgressCard();
+  };
+
   function openSafeTestResultView(res, baitLabel) {
     state.selectedIncident = { is_safe_test: true, ...res };
     const totalMs = res.total_ms ?? res.latency_ms ?? 0;
@@ -2343,9 +2879,9 @@ function wireControls() {
     els.incidentLatencyBadge.textContent = `+${totalMs} ms`;
 
     els.incidentPeakEndNote.classList.remove("hidden");
-    els.incidentPeakEndTitle.textContent = "Nothing left this PC.";
+    els.incidentPeakEndTitle.textContent = "Simulated test finished.";
     els.incidentPeakEndDetail.textContent =
-      "You don't need to change anything. Isolated test decoy cleaned up automatically.";
+      "Review the measured detection results below.";
 
     els.incidentProcName.textContent = "Win-Tripwire Safe Test Probe";
     els.incidentRiskBadge.textContent = "Verified";
@@ -2354,7 +2890,7 @@ function wireControls() {
     els.incidentPidInfo.textContent = `Oplock ${opMs} · 4663 ${evMs}`;
     els.incidentParentInfo.textContent = "Win-Tripwire Console / Local IPC";
     els.incidentCmdLine.textContent = "safe_test (isolated read-audit roundtrip)";
-    els.incidentSignature.textContent = "Verified · Signed local service probe";
+    els.incidentSignature.textContent = "Signature not recorded";
     els.incidentSha256.textContent = "In-memory isolated verification";
     els.copyShaBtn.disabled = true;
     els.checkVtBtn.disabled = true;
@@ -2368,12 +2904,12 @@ function wireControls() {
     [
       { offset_ms: 0, label: `Bait opened (${targetName})` },
       { offset_ms: res.oplock_ms ?? 0, label: "Kernel Oplock break triggered" },
-      { offset_ms: totalMs, label: "Fake stealer frozen & isolated" },
+      { offset_ms: totalMs, label: "Detection test completed" },
     ].forEach((s, idx) => {
       const chip = document.createElement("div");
       chip.className = "timeline-step mono";
       chip.style.setProperty("--stagger-idx", String(idx));
-      chip.textContent = `+${s.offset_ms}ms · ${s.label}`;
+      chip.textContent = Number.isFinite(s.offset_ms) ? `+${s.offset_ms} ms · ${s.label || "Recorded event"}` : (s.label || "Recorded event");
       els.incidentTimeline.appendChild(chip);
     });
 
@@ -2381,8 +2917,8 @@ function wireControls() {
     els.incidentChecklist.replaceChildren();
     [
       `Kernel Oplock intercepted the probe in ${opMs}.`,
-      `NTFS SACL & Event 4663 read auditing verified (${evMs}).`,
-      "Nothing left this PC — zero credentials or real profiles were touched.",
+      `Event 4663 read auditing (${evMs}).`,
+      "Test ran against an isolated temporary decoy — real profiles were not modified.",
     ].forEach((text, idx) => {
       const row = document.createElement("div");
       row.className = "checklist-step verified";
@@ -2398,16 +2934,16 @@ function wireControls() {
 
     els.incidentTouchedFiles.replaceChildren();
     const liFile = document.createElement("li");
-    liFile.textContent = `${targetName} (isolated test decoy — cleaned up)`;
+    liFile.textContent = `${targetName} (test target)`;
     els.incidentTouchedFiles.appendChild(liFile);
 
     els.incidentIndicators.replaceChildren();
     const liInd = document.createElement("li");
-    liInd.textContent = "None — safe test generates zero network traffic.";
+    liInd.textContent = "Network activity was not measured by this result.";
     els.incidentIndicators.appendChild(liInd);
 
     els.incidentWatchedSurfaces.replaceChildren();
-    ["NTFS Oplock", "Event 4663 SACL", "Zero Egress"].forEach((surf) => {
+    ["NTFS Oplock", "Event 4663 SACL", "Isolated Decoy"].forEach((surf) => {
       const chip = document.createElement("span");
       chip.className = "surface-chip mono";
       chip.textContent = surf;
@@ -2415,7 +2951,7 @@ function wireControls() {
     });
 
     setText(els.safeTimelineMidLabel, `Oplock ${opMs} · 4663 ${evMs}`);
-    setText(els.safeTimelineEndLabel, `+${totalMs} ms · Frozen`);
+    setText(els.safeTimelineEndLabel, `+${totalMs} ms · Test completed`);
     if (els.safeTimelineFill) {
       els.safeTimelineFill.classList.remove("animate-draw");
       void els.safeTimelineFill.offsetWidth;
@@ -2425,17 +2961,29 @@ function wireControls() {
     switchView("incident");
   }
 
+  function setSafeTestButtonsBusy(busy) {
+    const ids = ["homeSafeTestBtn", "settingsSafeTestBtn", "tourSafeTestBtn"];
+    for (const id of ids) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      btn.disabled = Boolean(busy);
+      btn.classList.toggle("is-busy", Boolean(busy));
+      if (busy) btn.setAttribute("aria-busy", "true");
+      else btn.removeAttribute("aria-busy");
+    }
+  }
+
   async function runSafeTest(opts = {}) {
     const fromTour = Boolean(opts && typeof opts === "object" && opts.fromTour);
-    const onHome = state.activeView === "home";
-    const sampleDecoy = (state.snapshot?.decoys || [])[1] || (state.snapshot?.decoys || [])[0];
-    const targetBaitName = sampleDecoy?.display_label || "Chrome — Login Data";
-
-    sceneCtrl.triggerChromaPulse(2.8);
-    if (els.homeSafeTestBtn) {
-      els.homeSafeTestBtn.disabled = true;
-      els.homeSafeTestBtn.textContent = "Testing…";
+    if (state.safeTestRunning) {
+      return { ok: false, detail: "Protection test already running." };
     }
+    state.safeTestRunning = true;
+    state.cancelSafeTestUi?.();
+    const onHome = state.activeView === "home";
+    const targetBaitName = "Isolated test decoy";
+    sceneCtrl.triggerChromaPulse(2.8);
+    setSafeTestButtonsBusy(true);
     if (els.homeSafeTestResult) {
       els.homeSafeTestResult.textContent = "Probing kernel Oplock & 4663…";
       els.homeSafeTestResult.classList.remove("accent-text");
@@ -2474,25 +3022,28 @@ function wireControls() {
           const finish = () => {
             if (settled) return;
             settled = true;
+            state.safeTestUiResolve = null;
             resolve();
           };
+          state.safeTestUiResolve = finish;
           // Safety timer in case tab is backgrounded / RAF throttled
           const safetyId = window.setTimeout(finish, reducedMotion ? 100 : 3700);
+          state.safeTestUiTimers.push(safetyId);
           sceneCtrl.triggerSafeTestSequence({
             duration: 3.4,
             processLabel: "tripwire-agent.exe",
             onPhase: (phase, _el, baitLbl) => {
               if (phase === "frozen") {
                 setSafeStepState(els.safeStep2, "done");
-                setText(els.safeStep2Text, `Kernel Oplock (${opMs}) + Event 4663 verified`);
-                setText(els.safeStep3Text, `Caught and frozen in ${totalMs} ms.`);
+                setText(els.safeStep2Text, `Oplock: ${opMs} · Event 4663: ${evMs}`);
+                setText(els.safeStep3Text, `Detection test completed in ${totalMs} ms.`);
                 setSafeStepState(els.safeStep3, "done");
                 setSafeStepState(els.safeStep4, "active");
               } else if (phase === "done") {
                 setSafeStepState(els.safeStep4, "done");
               }
               if (baitLbl) {
-                setText(els.safeStep1Text, `Spawning harmless fake stealer targeting ${baitLbl}…`);
+                setText(els.safeStep1Text, `Showing a simulated approach to a decoy…`);
               }
             },
             onComplete: () => {
@@ -2500,7 +3051,8 @@ function wireControls() {
               setSafeStepState(els.safeStep2, "done");
               setSafeStepState(els.safeStep3, "done");
               setSafeStepState(els.safeStep4, "done");
-              window.setTimeout(finish, reducedMotion ? 0 : 180);
+              const finishId = window.setTimeout(finish, reducedMotion ? 0 : 180);
+              state.safeTestUiTimers.push(finishId);
             },
           });
         });
@@ -2513,7 +3065,9 @@ function wireControls() {
         hideSafeProgressCard();
         triggerShake(els.homeSafeTestBtn);
       }
-      showToast(msg, !res.ok);
+      if (!res.ok) {
+        showToast(msg, true);
+      }
       return { ok: Boolean(res.ok), detail: inlineSummary, res };
     } catch (err) {
       const errMsg = err?.message || String(err);
@@ -2527,10 +3081,9 @@ function wireControls() {
       showToast(errMsg, true);
       return { ok: false, detail: errMsg };
     } finally {
-      if (els.homeSafeTestBtn) {
-        els.homeSafeTestBtn.disabled = false;
-        els.homeSafeTestBtn.textContent = "Run safe test";
-      }
+      state.safeTestRunning = false;
+      state.cancelSafeTestUi?.();
+      setSafeTestButtonsBusy(false);
     }
   }
 
@@ -2867,10 +3420,10 @@ function showCriticalAlertBanner(alert, playSound = true) {
   state.liveBannerAlert = alert;
   const proc = alert.process?.verified_exe_path || alert.process?.event_process_name || "Unknown process";
   const procShort = proc.split("\\").pop() || proc;
-  const risk = alert.threat?.risk_score ?? 25;
-  const action = alert.verdict === "frozen" ? "Frozen" : "Logged";
-  els.criticalAlertTitle.textContent = `${action}: ${procShort} (PID ${alert.process?.pid || 0})`;
-  els.criticalAlertDetail.textContent = `${alert.decoy_path} · Risk ${risk}/100`;
+  const riskLabel = formatRiskScore(alert.threat?.risk_score);
+  const vInfo = normalizeVerdict(alert.verdict);
+  els.criticalAlertTitle.textContent = `${vInfo.label}: ${procShort} (PID ${alert.process?.pid || 0})`;
+  els.criticalAlertDetail.textContent = `${alert.decoy_path || "Unknown decoy"} · Risk ${riskLabel}`;
   els.criticalAlertBanner.classList.remove("hidden");
   sceneCtrl.triggerChromaPulse(4.0);
   if (playSound) playAlertChime();
@@ -2883,13 +3436,13 @@ function connectWebSocket() {
     `${wsProto}//${window.location.host}/ws?token=${encodeURIComponent(SESSION_TOKEN)}`
   );
   state.ws = ws;
-  els.sidebarWsState.textContent = "● IPC";
+  els.sidebarWsState.textContent = "IPC";
   els.sidebarWsState.title = "Connecting to UI bridge";
 
   ws.addEventListener("open", () => {
     state.wsRetryMs = 1000;
-    els.sidebarWsState.textContent = "● WS";
-    els.sidebarWsState.title = "Live WebSocket IPC connected";
+    els.sidebarWsState.textContent = state.snapshot?.service_offline === true ? "Offline" : state.snapshot?.status?.monitor_pid ? "Active" : "Checking";
+    els.sidebarWsState.title = "UI bridge connected; service health comes from snapshots";
     els.sidebarWsState.classList.remove("offline");
     ws.send(JSON.stringify({ op: "auth", token: SESSION_TOKEN }));
   });
@@ -2913,13 +3466,17 @@ function connectWebSocket() {
         }
         renderSnapshot(msg.data);
       }
-    } catch {
+    } catch (err) {
+      console.warn("[tripwire-ws] message handling failed", err);
+      if (els.sidebarWsState) {
+        els.sidebarWsState.title = "Live update handling failed; waiting for the next snapshot.";
+      }
     }
   });
 
   ws.addEventListener("close", () => {
     if (state.disposed) return;
-    els.sidebarWsState.textContent = "○ Retry";
+    els.sidebarWsState.textContent = "Retry";
     els.sidebarWsState.title = "Reconnecting IPC";
     els.sidebarWsState.classList.add("offline");
     const delay = state.wsRetryMs;
@@ -2928,7 +3485,7 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("error", () => {
-    els.sidebarWsState.textContent = "○ Err";
+    els.sidebarWsState.textContent = "Err";
     els.sidebarWsState.title = "IPC disconnected";
     els.sidebarWsState.classList.add("offline");
   });
@@ -2936,54 +3493,60 @@ function connectWebSocket() {
 
 async function resolveAndOpenModal(payloadOrAlert) {
   if (!payloadOrAlert) return;
-  let match = payloadOrAlert.decoy_path ? payloadOrAlert : null;
+  let match = payloadOrAlert.alert_id && payloadOrAlert.decoy_path ? payloadOrAlert : null;
   if (!match) {
     const snap = await apiFetch("/api/snapshot");
     renderSnapshot(snap);
     const list = Array.isArray(snap.alerts) ? snap.alerts : [];
     const targetId = typeof payloadOrAlert === "string" ? payloadOrAlert : payloadOrAlert.alert_id;
-    match = list.find((a) => a.alert_id === targetId) || list[list.length - 1];
+    if (!targetId) {
+      showToast("Alert notification was missing a valid incident ID.", true);
+      return;
+    }
+    match = list.find((a) => a.alert_id === targetId) || null;
+    if (!match) {
+      showToast(`Incident ${targetId} could not be found in current history.`, true);
+      return;
+    }
   } else {
     apiFetch("/api/snapshot").then(renderSnapshot).catch(() => {});
   }
-  if (match) {
-    state.lastSeenAlertId = match.alert_id;
-    showCriticalAlertBanner(match, false);
-    openIncidentActionModal(match);
-  }
+  state.lastSeenAlertId = match.alert_id;
+  showCriticalAlertBanner(match, false);
+  openIncidentActionModal(match);
 }
 
 const TOUR_STORAGE_KEY = "wtw_tour_completed_v1";
 
 const WELCOME_TOUR_STEPS = [
   {
-    title: "System Ready Check",
-    body: "Win-Tripwire runs a lightweight Windows service that arms credential decoys with NTFS SACLs and kernel Oplock traps—even when this desktop window is closed.",
+    title: "System Readiness",
+    body: "Win-Tripwire runs a lightweight background service on Windows to monitor decoy files even when this window is closed. The service monitors the decoys configured on this PC.",
     interactive: "system_check",
   },
   {
-    title: "Non-Destructive Credential Baits",
-    body: "The 3D orbital stage visualizes exact-filename canary decoys across browser profiles, Discord LevelDB, crypto wallets, SSH keys, and .env files. Real user files are never overwritten or modified.",
+    title: "How Decoys Work",
+    body: "The map shows planted decoy files placed alongside common credential locations such as browser profiles, wallets, SSH keys, and project configs.",
     interactive: "pills_note",
   },
   {
-    title: "Protection Levels: Alert Only / Balanced / Strict",
-    body: "Oplock traps fire before a single byte is read. Balanced suspends suspicious readers via NtSuspendProcess, while Strict freezes the process tree immediately and blocks outbound network via WFP.",
+    title: "Protection Levels",
+    body: "Choose how Win-Tripwire responds when an unexpected program accesses a decoy: Alert only logs the event, Balanced suspends suspicious processes, and Strict isolates them immediately.",
     interactive: "tiers_note",
   },
   {
-    title: "Traps & Low-RAM System Tray",
-    body: "The Session 1 System Tray runs your Clipboard crypto-swap watcher and Stratum Miner Trap trigger. Closing the window destroys the WebView2 UI (shrinking to a lightweight tray icon) while the Windows Service guards 24/7.",
+    title: "Clipboard & Miner Trap",
+    body: "Enable or disable the optional Clipboard Watcher (detects crypto address swaps) and local Miner Trap listener directly from Home or Settings at any time.",
     interactive: "tray_note",
   },
   {
-    title: "Try a Live Safe Test",
-    body: "Run an isolated Oplock + Event 4663 read verification right now. Watch the Crimson attack strike the bait node, get intercepted, and neutralize in under 100 ms.",
+    title: "Optional Safe Test",
+    body: "Run a quick check against an isolated temporary decoy to verify detection is working and preview the containment animation. You can skip this and run it later.",
     interactive: "safe_test",
   },
   {
-    title: "Incident Actions & wtw CLI",
-    body: "When an unknown binary touches a bait, Win-Tripwire opens 1-click containment controls and exports forensic reports. You can also manage everything from Windows Terminal via the wtw CLI.",
+    title: "Setup Summary",
+    body: "When an unknown process touches a decoy, Win-Tripwire opens incident controls and records the evidence in History. You can replay this tour anytime from Settings.",
     interactive: "cli_note",
   },
 ];
@@ -3025,10 +3588,18 @@ function renderWelcomeTourStep() {
     const baitsOk = saclExpected > 0 && saclVerified >= saclExpected;
     const auditOk = Boolean(st.auditpol_file_system_success);
     const rows = [
-      ["WinTripwire Service", serviceOk ? `RUNNING (PID ${st.monitor_pid})` : "OFFLINE", serviceOk],
-      ["Decoy Baits & SACLs", saclExpected ? `${saclVerified}/${saclExpected} armed` : "Not initialized", baitsOk],
-      ["Audit Policy (4663)", auditOk ? "File System ON" : "Disabled", auditOk],
-      ["System Tray Task", st.monitor_pid ? "Win-Tripwire Tray (--tray)" : "Background guard", true],
+      ["Protection service", serviceOk ? "Running" : "Offline", serviceOk],
+      ["Decoy baits", saclExpected ? `${saclVerified} of ${saclExpected} armed` : "Not initialized", baitsOk],
+      ["Read-audit logging", auditOk ? "On" : "Off", auditOk],
+      [
+        "System Tray Task",
+        state.lastSelfCheck?.scheduled_task_installed === true
+          ? "Installed (--tray)"
+          : state.lastSelfCheck?.scheduled_task_installed === false
+            ? "Not scheduled"
+            : "Unknown",
+        state.lastSelfCheck?.scheduled_task_installed === true,
+      ],
     ];
     for (const [label, val, ok] of rows) {
       const row = document.createElement("div");
@@ -3036,7 +3607,7 @@ function renderWelcomeTourStep() {
       const k = document.createElement("span");
       k.textContent = label;
       const b = document.createElement("span");
-      b.className = `tour-check-badge mono${ok ? "" : " warn"}`;
+      b.className = `tour-check-badge mono${val === "Unknown" ? " unknown" : ok ? "" : " warn"}`;
       b.textContent = val;
       row.append(k, b);
       slot.appendChild(row);
@@ -3073,11 +3644,11 @@ function renderWelcomeTourStep() {
     btn.type = "button";
     btn.id = "tourSafeTestBtn";
     btn.className = "tour-btn-mono";
-    btn.textContent = "Run Safe Test Now";
+    btn.textContent = "Run protection test";
     const resSpan = document.createElement("span");
     resSpan.id = "tourSafeTestResult";
     resSpan.className = "mono muted";
-    resSpan.textContent = state.tourSafeResult || "Expects < 100 ms kernel Oplock confirmation.";
+    resSpan.textContent = state.tourSafeResult || "Detection timings will be shown after the test.";
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       btn.textContent = "Watching live 3D…";
@@ -3095,7 +3666,7 @@ function renderWelcomeTourStep() {
         els.welcomeTourModal?.classList.remove("tour-docked-live");
         document.body.classList.remove("tour-live-preview");
         btn.disabled = false;
-        btn.textContent = "Run Safe Test Now";
+        btn.textContent = "Run protection test";
       }
     });
     row.append(btn, resSpan);
@@ -3156,6 +3727,7 @@ function openWelcomeTour(startStep = 0) {
 function closeWelcomeTour(markDone = true) {
   els.welcomeTourModal?.classList.remove("tour-docked-live");
   document.body.classList.remove("tour-live-preview");
+  state.cancelSafeTestUi?.();
   if (markDone) {
     localStorage.setItem(TOUR_STORAGE_KEY, "1");
   }
@@ -3214,8 +3786,8 @@ function maybeAutoLaunchWelcomeTour(firstRunFlag = false) {
 }
 
 async function startNativeBridge() {
-  els.sidebarWsState.textContent = "● IPC";
-  els.sidebarWsState.title = "Native IPC connected";
+  els.sidebarWsState.textContent = "Checking";
+  els.sidebarWsState.title = "Checking native monitoring service status";
   els.sidebarWsState.classList.remove("offline");
   if (window.__TAURI__?.event?.listen) {
     const unlistenAlert = await window.__TAURI__.event.listen(
@@ -3294,8 +3866,303 @@ window.addEventListener("beforeunload", () => {
   sceneCtrl.dispose();
 });
 
+function wireAppUpdates() {
+  const verEl = document.getElementById("appCurrentVersion");
+  const lastEl = document.getElementById("appLastChecked");
+  const pillEl = document.getElementById("appUpdateStatusPill");
+  const msgEl = document.getElementById("appUpdateMessage");
+  const btnEl = document.getElementById("appUpdateActionBtn");
+  const wrapEl = document.getElementById("appUpdateProgressWrap");
+  const fillEl = document.getElementById("appUpdateProgressFill");
+  const pctEl = document.getElementById("appUpdatePercent");
+  const speedEl = document.getElementById("appUpdateSpeed");
+  const autoToggle = document.getElementById("appAutoCheckToggle");
+  const autoState = document.getElementById("appAutoCheckState");
+  if (!btnEl || !pillEl) return;
+
+  const AUTO_KEY = "tripwire_auto_update_check";
+  const LAST_KEY = "tripwire_last_update_check";
+  let availableVersion = null;
+  let busy = false;
+
+  const syncAutoUi = (enabled) => {
+    setClass(autoToggle, "active", enabled);
+    if (autoToggle) autoToggle.setAttribute("aria-pressed", String(enabled));
+    setText(autoState, enabled ? "On" : "Off");
+  };
+
+  let autoEnabled = localStorage.getItem(AUTO_KEY) !== "false";
+  syncAutoUi(autoEnabled);
+  const savedLast = localStorage.getItem(LAST_KEY);
+  if (savedLast) setText(lastEl, savedLast);
+
+  if (autoToggle) {
+    autoToggle.addEventListener("click", () => {
+      autoEnabled = !autoEnabled;
+      localStorage.setItem(AUTO_KEY, String(autoEnabled));
+      syncAutoUi(autoEnabled);
+    });
+  }
+
+  const stampNow = () => {
+    const label = new Date().toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    localStorage.setItem(LAST_KEY, label);
+    setText(lastEl, label);
+  };
+
+  const runCheck = async (silent) => {
+    if (busy) return;
+    busy = true;
+    btnEl.disabled = true;
+    if (!silent) {
+      setText(pillEl, "Checking…");
+      setText(msgEl, "Checking GitHub Releases for signed updates…");
+    }
+    try {
+      if (!IS_TAURI || !window.__TAURI__?.core?.invoke) {
+        if (!silent) {
+          setText(pillEl, "Desktop only");
+          setText(msgEl, "In-app signed updates are available in the Windows desktop app.");
+        }
+        return;
+      }
+      const res = await window.__TAURI__.core.invoke("check_for_update");
+      stampNow();
+      if (res?.currentVersion) setText(verEl, `v${res.currentVersion}`);
+      if (res?.available && res?.latestVersion) {
+        availableVersion = res.latestVersion;
+        setText(pillEl, `Update available`);
+        setClass(pillEl, "degraded", false);
+        setText(msgEl, res.message || `Version v${res.latestVersion} is ready to install.`);
+        setText(btnEl, `Download & Install v${res.latestVersion}`);
+      } else {
+        availableVersion = null;
+        const updStatus = res && typeof res === "object" && typeof res.status === "string" ? res.status : "";
+        if (!res || typeof res !== "object") {
+          setText(pillEl, "Check failed");
+          setClass(pillEl, "degraded", true);
+          setText(msgEl, "Update check returned no response.");
+        } else if (updStatus === "offline") {
+          setText(pillEl, "Offline");
+          setClass(pillEl, "degraded", true);
+          setText(msgEl, res.message || "Update server unreachable. Check your connection.");
+        } else if (res.ok === false || updStatus === "error" || updStatus === "rate_limited" || updStatus === "failed") {
+          setText(pillEl, "Check failed");
+          setClass(pillEl, "degraded", true);
+          setText(msgEl, res.message || "Could not check for updates.");
+        } else {
+          setText(pillEl, "Up to date");
+          setClass(pillEl, "degraded", false);
+          setText(msgEl, res.message || "You are running the latest version.");
+        }
+        setText(btnEl, "Check for updates");
+      }
+    } catch (err) {
+      if (!silent) {
+        setText(pillEl, "Check failed");
+        setClass(pillEl, "degraded", true);
+        setText(msgEl, err?.message || "Could not check for updates.");
+      }
+    } finally {
+      busy = false;
+      btnEl.disabled = false;
+    }
+  };
+
+  const runInstall = async () => {
+    if (busy || !IS_TAURI || !window.__TAURI__?.core?.invoke) return;
+    busy = true;
+    btnEl.disabled = true;
+    setText(pillEl, "Downloading…");
+    setText(msgEl, `Downloading signed v${availableVersion || ""} installer…`);
+    if (wrapEl) wrapEl.classList.remove("hidden");
+    if (fillEl) fillEl.style.transform = "scaleX(0)";
+    setText(pctEl, "0%");
+    setText(speedEl, "0.0 MB/s");
+
+    let unlisten = null;
+    try {
+      if (window.__TAURI__?.event?.listen) {
+        unlisten = await window.__TAURI__.event.listen("update-progress", (evt) => {
+          const p = evt?.payload || {};
+          const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+          const spd = Number(p.speedMbps) || 0;
+          if (fillEl) fillEl.style.transform = `scaleX(${(pct / 100).toFixed(4)})`;
+          setText(pctEl, `${pct.toFixed(0)}%`);
+          setText(speedEl, `${spd.toFixed(1)} MB/s`);
+        });
+      }
+      await window.__TAURI__.core.invoke("download_and_install_update");
+    } catch (err) {
+      setText(pillEl, "Install failed");
+      setText(msgEl, err?.message || "Update download or signature check failed.");
+      btnEl.disabled = false;
+      busy = false;
+    } finally {
+      if (typeof unlisten === "function") unlisten();
+    }
+  };
+
+  btnEl.addEventListener("click", () => {
+    if (availableVersion) runInstall();
+    else runCheck(false);
+  });
+
+  if (autoEnabled && IS_TAURI) {
+    window.setTimeout(() => runCheck(true), 1500);
+  }
+}
+
+let histReturnFocusEl = null;
+let histSelectedEntry = null;
+
+function openHistoryInspector(entry, sourceEl) {
+  if (!entry || !els.historyInspector) return;
+  histSelectedEntry = entry;
+  histReturnFocusEl = sourceEl || document.activeElement;
+  state.histSelectedId = entry.id;
+  for (const el of els.historyFeed.querySelectorAll(".hist-selected")) {
+    el.classList.remove("hist-selected");
+  }
+  if (sourceEl) sourceEl.classList.add("hist-selected");
+
+  const isAlert = entry.kind === "alert";
+  const d = entry.data || {};
+  const baitName = String(d.decoy_path || "").split(/[\\/]/).pop() || "Decoy";
+  const exeFull = isAlert ? (d.process?.verified_exe_path || "") : "";
+  const exeBase = String(exeFull || (isAlert ? d.process?.event_process_name : d.process_name) || "")
+    .split(/[\\/]/)
+    .filter(Boolean)
+    .pop() || "Not recorded";
+  const vInfo = isAlert ? normalizeVerdict(d.verdict) : { label: "Trusted", isFrozen: false };
+  const outcomeLabel = vInfo.label;
+  const shortId = isAlert && d.alert_id
+    ? `#${shortEventId(d.alert_id)}`
+    : "Trusted";
+  const dayDate = d.timestamp_utc ? formatDayKey(d.timestamp_utc) : "";
+
+  setText(els.histInspEventId, dayDate ? `${shortId} · ${dayDate}` : shortId);
+  setText(els.histInspTitle, baitName);
+  setText(els.histInspOutcome, outcomeLabel);
+  setClass(els.histInspOutcome, "is-frost", isAlert && vInfo.isFrozen);
+  setText(
+    els.histInspSummary,
+    isAlert
+      ? "Recorded decoy access. Outcome reflects the state reported at detection time."
+      : `Recorded access exempted by trusted rule (${d.rule || "allowlist"}).`
+  );
+  setText(els.histInspApp, exeBase);
+  setText(els.histInspPid, isAlert && d.process?.pid ? String(d.process.pid) : "Not recorded");
+  const sigStatus = isAlert ? (d.process?.signature_status || d.process?.signer_status || "") : "";
+  setText(els.histInspSig, sigStatus ? String(sigStatus) : "Not recorded");
+  setText(els.histInspTime, formatHumanTime(d.timestamp_utc) || d.timestamp_utc || "—");
+  setText(els.histInspExePath, exeFull || "Not recorded");
+  setText(els.histInspBaitPath, d.decoy_path || "—");
+  setClass(els.histCopyExeBtn, "hidden", !exeFull);
+
+  const shaVal = isAlert ? (d.process?.exe_sha256 || d.process?.sha256 || "") : "";
+  setClass(els.histOpenFullBtn, "hidden", !isAlert);
+  setClass(els.histCopyShaBtn, "hidden", !shaVal);
+
+  els.historyInspector.classList.remove("hidden");
+  if (els.historyLayout) els.historyLayout.classList.add("inspector-open");
+  if (els.histInspectorCloseBtn) els.histInspectorCloseBtn.focus({ preventScroll: true });
+}
+
+function closeHistoryInspector() {
+  if (!els.historyInspector || els.historyInspector.classList.contains("hidden")) return;
+  els.historyInspector.classList.add("hidden");
+  if (els.historyLayout) els.historyLayout.classList.remove("inspector-open");
+  state.histSelectedId = "";
+  histSelectedEntry = null;
+  for (const el of els.historyFeed.querySelectorAll(".hist-selected")) {
+    el.classList.remove("hist-selected");
+  }
+  if (histReturnFocusEl && typeof histReturnFocusEl.focus === "function") {
+    histReturnFocusEl.focus({ preventScroll: true });
+  }
+  histReturnFocusEl = null;
+}
+
+function wireHistoryControls() {
+  if (els.histSearchInput) {
+    els.histSearchInput.addEventListener("input", () => {
+      state.histSearch = els.histSearchInput.value;
+      renderCache.feedKey = "";
+      if (state.snapshot) renderSnapshot(state.snapshot);
+    });
+  }
+  if (els.histFilterChips) {
+    for (const btn of els.histFilterChips.querySelectorAll("[data-hist-filter]")) {
+      btn.addEventListener("click", () => {
+        state.histFilter = btn.dataset.histFilter || "all";
+        for (const b of els.histFilterChips.querySelectorAll("[data-hist-filter]")) {
+          setClass(b, "active", b === btn);
+        }
+        renderCache.feedKey = "";
+        if (state.snapshot) renderSnapshot(state.snapshot);
+      });
+    }
+  }
+  if (els.histClearFiltersBtn) {
+    els.histClearFiltersBtn.addEventListener("click", () => {
+      state.histSearch = "";
+      state.histFilter = "all";
+      if (els.histSearchInput) els.histSearchInput.value = "";
+      if (els.histFilterChips) {
+        for (const b of els.histFilterChips.querySelectorAll("[data-hist-filter]")) {
+          setClass(b, "active", b.dataset.histFilter === "all");
+        }
+      }
+      renderCache.feedKey = "";
+      if (state.snapshot) renderSnapshot(state.snapshot);
+    });
+  }
+  if (els.histInspectorCloseBtn) {
+    els.histInspectorCloseBtn.addEventListener("click", closeHistoryInspector);
+  }
+  if (els.histOpenFullBtn) {
+    els.histOpenFullBtn.addEventListener("click", () => {
+      if (histSelectedEntry && histSelectedEntry.kind === "alert") {
+        openIncidentDetail(histSelectedEntry.data);
+      }
+    });
+  }
+  if (els.histCopyPathBtn) {
+    els.histCopyPathBtn.addEventListener("click", () => {
+      const p = histSelectedEntry?.data?.decoy_path || "";
+      if (p && navigator.clipboard) {
+        navigator.clipboard.writeText(p).then(() => showToast("Bait path copied.")).catch(() => {});
+      }
+    });
+  }
+  if (els.histCopyExeBtn) {
+    els.histCopyExeBtn.addEventListener("click", () => {
+      const p = histSelectedEntry?.data?.process?.verified_exe_path || "";
+      if (p && navigator.clipboard) {
+        navigator.clipboard.writeText(p).then(() => showToast("Executable path copied.")).catch(() => {});
+      }
+    });
+  }
+  if (els.histCopyShaBtn) {
+    els.histCopyShaBtn.addEventListener("click", () => {
+      const sha = histSelectedEntry?.data?.process?.exe_sha256 || histSelectedEntry?.data?.process?.sha256 || "";
+      if (sha && navigator.clipboard) {
+        navigator.clipboard.writeText(sha).then(() => showToast("SHA-256 copied.")).catch(() => {});
+      }
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.activeView === "history" && els.historyInspector && !els.historyInspector.classList.contains("hidden")) {
+      closeHistoryInspector();
+    }
+  });
+}
+
 window.addEventListener("hashchange", applyHashRoute);
 wireControls();
+wireHistoryControls();
+wireAppUpdates();
 wireWelcomeTourControls();
 applyHashRoute();
 apiFetch("/api/snapshot")
@@ -3319,7 +4186,7 @@ apiFetch("/api/snapshot")
         service_running: Boolean(snap.status?.monitor_pid),
         sacl_ok: (snap.status?.sacl_verified_count || 0) > 0 &&
           snap.status?.sacl_verified_count === snap.status?.sacl_expected_count,
-        scheduled_task_installed: true,
+        scheduled_task_installed: Boolean(snap.status?.scheduled_task_installed),
         detail: snap.status?.detail || "WinTripwire service offline.",
       });
     } else if (!IS_TAURI) {

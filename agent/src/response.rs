@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
@@ -40,15 +42,13 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSSendMessageW, WTS_CURRENT_SERVER_HANDLE,
+    WTSGetActiveConsoleSessionId, WTSQueryUserToken,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, TerminateProcess, CREATE_NO_WINDOW,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    MB_ICONWARNING, MB_OK, MB_TOPMOST, MESSAGEBOX_RESULT,
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, TerminateProcess,
+    WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, STARTUPINFOW,
 };
 
 #[link(name = "ntdll")]
@@ -87,7 +87,7 @@ fn default_true() -> bool {
 }
 
 fn default_display_theme() -> String {
-    "edgerunners".to_string()
+    "cyberdeck".to_string()
 }
 
 fn default_display_brightness() -> String {
@@ -192,10 +192,12 @@ pub struct AgentConfig {
     pub flight_recorder_enabled: bool,
     #[serde(default = "default_true")]
     pub wallet_bait_enabled: bool,
+    /// Opt-in test-only canary URL (reachable probe via `test_trap`, never auto-posted on alert).
     #[serde(default)]
     pub canary_tokens_enabled: bool,
     #[serde(default)]
     pub canary_token_url: Option<String>,
+    /// Forces instant pre-ACK process suspension even under AlertOnly/Custom matrix.
     #[serde(default)]
     pub instant_freeze_enabled: bool,
     #[serde(default)]
@@ -221,8 +223,8 @@ impl Default for AgentConfig {
             canary_tokens_enabled: false,
             canary_token_url: None,
             instant_freeze_enabled: false,
-            clipboard_bait_enabled: false,
-            miner_trap_enabled: false,
+            clipboard_bait_enabled: true,
+            miner_trap_enabled: true,
             response_matrix: ResponseMatrix::default(),
             trusted_rules: Vec::new(),
         }
@@ -413,6 +415,16 @@ pub struct AlertRecord {
     pub detection_latency_ms: u64,
     #[serde(default)]
     pub network_cut: bool,
+    #[serde(default)]
+    pub wfp_filter_keys: Vec<String>,
+    #[serde(default)]
+    pub wfp_target_exe: Option<String>,
+    #[serde(default)]
+    pub network_cut_partial: bool,
+    #[serde(default)]
+    pub network_cut_error: Option<String>,
+    #[serde(default)]
+    pub frozen_pids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1084,23 +1096,19 @@ pub fn locate_tray_app_exe() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
     let exe_dir = exe.parent()?;
     let candidates = [
-        exe_dir.join("Win-Tripwire.exe"),
-        exe_dir.parent().map(|p| p.join("Win-Tripwire.exe")).unwrap_or_default(),
-        exe_dir.join("dist").join("Win-Tripwire.exe"),
+        exe_dir.join("Win-TripWire.exe"),
+        exe_dir.parent().map(|p| p.join("Win-TripWire.exe")).unwrap_or_default(),
+        exe_dir.join("dist").join("Win-TripWire.exe"),
         exe_dir
             .parent()
-            .map(|p| p.join("dist").join("Win-Tripwire.exe"))
+            .map(|p| p.join("dist").join("Win-TripWire.exe"))
             .unwrap_or_default(),
     ];
     candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())
 }
 
 /// Tier 2: Spawns `Win-Tripwire.exe --incident <alert_id>` from Session 0 into the active user desktop session.
-fn spawn_user_process_in_active_session(
-    exe_path: &Path,
-    cmd_line: &str,
-    hide_window: bool,
-) -> Result<u32, String> {
+fn spawn_user_process_in_active_session(exe_path: &Path, cmd_line: &str) -> Result<u32, String> {
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };
     if session_id == 0xFFFF_FFFF {
         return Err("No active console user session (WTSGetActiveConsoleSessionId)".to_string());
@@ -1137,14 +1145,11 @@ fn spawn_user_process_in_active_session(
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
-    let mut flags = if env_ok {
+    let flags = if env_ok {
         CREATE_UNICODE_ENVIRONMENT
     } else {
         Default::default()
     };
-    if hide_window {
-        flags |= CREATE_NO_WINDOW;
-    }
 
     let res = unsafe {
         CreateProcessAsUserW(
@@ -1188,127 +1193,7 @@ fn spawn_user_process_in_active_session(
 
 pub fn spawn_desktop_app_in_active_session(exe_path: &Path, alert_id: &str) -> Result<u32, String> {
     let cmd = format!("\"{}\" --incident {}", exe_path.display(), alert_id);
-    spawn_user_process_in_active_session(exe_path, &cmd, false)
-}
-
-pub fn escape_xml(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn encode_base64_utf16le(script: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for u in script.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-pub fn build_toast_ps_script(title: &str, body: &str, urgent: bool) -> String {
-    let scenario = if urgent { " scenario=\"urgent\"" } else { "" };
-    let xml = format!(
-        "<toast{scenario}><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(title),
-        escape_xml(body)
-    );
-    let ps_xml = xml.replace('\'', "''");
-    format!(
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-         [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-         $doc = [Windows.Data.Xml.Dom.XmlDocument]::new(); \
-         $doc.LoadXml('{ps_xml}'); \
-         $aumid = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe'; \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show([Windows.UI.Notifications.ToastNotification]::new($doc))"
-    )
-}
-
-/// Fires a native Windows 11 WinRT Toast notification into the active interactive user session.
-pub fn send_windows_toast_in_active_session(
-    title: &str,
-    body: &str,
-    urgent: bool,
-) -> Result<u32, String> {
-    let sys_root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let ps_exe = sys_root
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    let encoded = encode_base64_utf16le(&build_toast_ps_script(title, body, urgent));
-    let cmd = format!(
-        "\"{}\" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}",
-        ps_exe.display()
-    );
-    spawn_user_process_in_active_session(&ps_exe, &cmd, true)
-}
-
-/// Non-blocking fire-and-forget wrapper so WinRT toast dispatch never delays IPC or cascade timing.
-pub fn send_windows_toast_async(title: String, body: String, urgent: bool) {
-    let _ = thread::Builder::new()
-        .name("tripwire-toast".to_string())
-        .spawn(move || {
-            let _ = send_windows_toast_in_active_session(&title, &body, urgent);
-        });
-}
-
-/// Tier 3: Non-blocking OS native interactive desktop alert in the active console session via WTSSendMessageW.
-pub fn send_wts_fallback_alert(title: &str, message: &str) -> Result<(), String> {
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == 0xFFFF_FFFF {
-        return Err("No active console session for WTSSendMessageW".to_string());
-    }
-    let mut title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    let title_bytes = ((title_w.len() - 1) * 2) as u32;
-    let msg_bytes = ((msg_w.len() - 1) * 2) as u32;
-    let mut response = MESSAGEBOX_RESULT::default();
-    unsafe {
-        WTSSendMessageW(
-            WTS_CURRENT_SERVER_HANDLE,
-            session_id,
-            PWSTR(title_w.as_mut_ptr()),
-            title_bytes,
-            PWSTR(msg_w.as_mut_ptr()),
-            msg_bytes,
-            MB_OK | MB_ICONWARNING | MB_TOPMOST,
-            0,
-            &mut response,
-            false,
-        )
-    }
-    .map_err(|e| format!("WTSSendMessageW failed: {e}"))
+    spawn_user_process_in_active_session(exe_path, &cmd)
 }
 
 pub fn validate_webhook_url(url: &str) -> Result<String, String> {
@@ -1351,7 +1236,7 @@ pub fn load_config(data_dir: &Path) -> AgentConfig {
 
 pub fn validate_display_theme(theme: &str) -> String {
     match theme {
-        "normal" | "chromatic_prism" | "edgerunners" | "crimson_ice" | "emerald_matrix" => {
+        "normal" | "chromatic_prism" | "cyberdeck" | "crimson_ice" | "emerald_matrix" => {
             theme.to_string()
         }
         _ => default_display_theme(),
@@ -1445,7 +1330,17 @@ impl Drop for WebhookWorker {
     }
 }
 
-fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<(), String> {
+fn with_winhttp_request<T, F>(
+    url: &str,
+    method: PCWSTR,
+    headers: Option<&[u16]>,
+    body: Option<&[u8]>,
+    timeouts: (i32, i32, i32, i32),
+    handle_response: F,
+) -> Result<T, String>
+where
+    F: FnOnce(*mut c_void) -> Result<T, String>,
+{
     let wide_url: Vec<u16> = url.encode_utf16().collect();
     let mut host_buf = vec![0u16; 256];
     let mut path_buf = vec![0u16; 1024];
@@ -1463,113 +1358,6 @@ fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<(), String> {
             .map_err(|e| format!("WinHttpCrackUrl failed: {e}"))?;
     }
 
-    let host_cap = host_buf.len() - 1;
-    let host_len = (comps.dwHostNameLength as usize).min(host_cap);
-    host_buf[host_len] = 0;
-    let path_cap = path_buf.len() - 1;
-    let path_len = (comps.dwUrlPathLength as usize).min(path_cap);
-    let url_path = if path_len == 0 {
-        vec![b'/' as u16, 0]
-    } else {
-        path_buf[path_len] = 0;
-        path_buf[..=path_len].to_vec()
-    };
-
-    let session = unsafe {
-        WinHttpOpen(
-            w!("win-tripwire/0.1"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    if session.is_null() {
-        return Err("WinHttpOpen failed".to_string());
-    }
-    unsafe {
-        let _ = WinHttpSetTimeouts(session, 3000, 3000, 3000, 5000);
-    }
-
-    let res = (|| -> Result<(), String> {
-        let connect = unsafe {
-            WinHttpConnect(session, PCWSTR(host_buf.as_ptr()), comps.nPort, 0)
-        };
-        if connect.is_null() {
-            return Err("WinHttpConnect failed".to_string());
-        }
-
-        let flags = if comps.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
-            WINHTTP_FLAG_SECURE
-        } else {
-            Default::default()
-        };
-        let req = unsafe {
-            WinHttpOpenRequest(
-                connect,
-                w!("POST"),
-                PCWSTR(url_path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                std::ptr::null(),
-                flags,
-            )
-        };
-        if req.is_null() {
-            unsafe {
-                let _ = WinHttpCloseHandle(connect);
-            }
-            return Err("WinHttpOpenRequest failed".to_string());
-        }
-
-        let headers: Vec<u16> = "Content-Type: application/json\r\n"
-            .encode_utf16()
-            .collect();
-        let bytes = body_json.as_bytes();
-        let send_res = unsafe {
-            WinHttpSendRequest(
-                req,
-                Some(&headers),
-                Some(bytes.as_ptr().cast::<c_void>()),
-                bytes.len() as u32,
-                bytes.len() as u32,
-                0,
-            )
-            .and_then(|()| WinHttpReceiveResponse(req, std::ptr::null_mut()))
-            .map_err(|e| format!("WinHttpSendRequest/ReceiveResponse failed: {e}"))
-        };
-
-        unsafe {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(connect);
-        }
-        send_res
-    })();
-
-    unsafe {
-        let _ = WinHttpCloseHandle(session);
-    }
-    res
-}
-
-pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
-    let url = validate_webhook_url(raw)?;
-    let t0 = std::time::Instant::now();
-    let wide_url: Vec<u16> = url.encode_utf16().collect();
-    let mut host_buf = vec![0u16; 256];
-    let mut path_buf = vec![0u16; 1024];
-    let mut comps = URL_COMPONENTS {
-        dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
-        lpszHostName: PWSTR(host_buf.as_mut_ptr()),
-        dwHostNameLength: host_buf.len() as u32,
-        lpszUrlPath: PWSTR(path_buf.as_mut_ptr()),
-        dwUrlPathLength: path_buf.len() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        WinHttpCrackUrl(&wide_url, 0, &mut comps)
-            .map_err(|e| format!("WinHttpCrackUrl failed: {e}"))?;
-    }
     let host_len = (comps.dwHostNameLength as usize).min(host_buf.len() - 1);
     host_buf[host_len] = 0;
     let path_len = (comps.dwUrlPathLength as usize).min(path_buf.len() - 1);
@@ -1593,15 +1381,17 @@ pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
         return Err("WinHttpOpen failed".to_string());
     }
     unsafe {
-        let _ = WinHttpSetTimeouts(session, 2500, 2500, 2500, 3500);
+        let _ = WinHttpSetTimeouts(session, timeouts.0, timeouts.1, timeouts.2, timeouts.3);
     }
-    let res = (|| -> Result<u32, String> {
+
+    let res = (|| -> Result<T, String> {
         let connect = unsafe {
             WinHttpConnect(session, PCWSTR(host_buf.as_ptr()), comps.nPort, 0)
         };
         if connect.is_null() {
             return Err("WinHttpConnect failed".to_string());
         }
+
         let flags = if comps.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS {
             WINHTTP_FLAG_SECURE
         } else {
@@ -1610,7 +1400,7 @@ pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
         let req = unsafe {
             WinHttpOpenRequest(
                 connect,
-                w!("HEAD"),
+                method,
                 PCWSTR(url_path.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -1624,39 +1414,79 @@ pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
             }
             return Err("WinHttpOpenRequest failed".to_string());
         }
-        let status_res = unsafe {
-            WinHttpSendRequest(req, None, None, 0, 0, 0)
+
+        let opt_ptr = body.map(|b| b.as_ptr().cast::<c_void>());
+        let opt_len = body.map_or(0u32, |b| b.len() as u32);
+        let op_res = unsafe {
+            WinHttpSendRequest(req, headers, opt_ptr, opt_len, opt_len, 0)
                 .and_then(|()| WinHttpReceiveResponse(req, std::ptr::null_mut()))
-                .and_then(|()| {
-                    let mut code: u32 = 0;
-                    let mut size = std::mem::size_of::<u32>() as u32;
-                    WinHttpQueryHeaders(
-                        req,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        PCWSTR::null(),
-                        Some((&mut code as *mut u32).cast::<c_void>()),
-                        &mut size,
-                        std::ptr::null_mut(),
-                    )?;
-                    Ok(code)
-                })
-                .map_err(|e| format!("HTTP HEAD probe failed: {e}"))
-        };
+                .map_err(|e| format!("WinHttpSendRequest/ReceiveResponse failed: {e}"))
+        }
+        .and_then(|()| handle_response(req));
+
         unsafe {
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(connect);
         }
-        status_res
+        op_res
     })();
+
     unsafe {
         let _ = WinHttpCloseHandle(session);
     }
-    res.map(|code| (code, t0.elapsed().as_millis() as u64))
+    res
 }
 
-const PROTECTED_PROCESS_NAMES: &[&str] = &[
-    "system",
-    "registry",
+fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<(), String> {
+    let headers: Vec<u16> = "Content-Type: application/json\r\n"
+        .encode_utf16()
+        .collect();
+    with_winhttp_request(
+        url,
+        w!("POST"),
+        Some(&headers),
+        Some(body_json.as_bytes()),
+        (3000, 3000, 3000, 5000),
+        |_| Ok(()),
+    )
+}
+
+pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
+    let url = validate_webhook_url(raw)?;
+    let t0 = std::time::Instant::now();
+    let code = with_winhttp_request(
+        &url,
+        w!("HEAD"),
+        None,
+        None,
+        (2500, 2500, 2500, 3500),
+        |req| {
+            let mut code: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some((&mut code as *mut u32).cast::<c_void>()),
+                    &mut size,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|e| format!("HTTP HEAD probe failed: {e}"))?;
+            }
+            Ok(code)
+        },
+    )?;
+    Ok((code, t0.elapsed().as_millis() as u64))
+}
+
+const WIN_TRIPWIRE_WFP_PROVIDER: GUID = GUID::from_u128(0x9f7c4a12_3b8e_4d61_9e42_71c3a5002f10);
+const WIN_TRIPWIRE_WFP_SUBLAYER: GUID = GUID::from_u128(0x9f7c4a12_3b8e_4d61_9e42_71c3a5002f11);
+const FWP_E_ALREADY_EXISTS_CODE: u32 = 0x8032_0009;
+const WFP_STATE_VERSION: u32 = 1;
+const FREEZE_STATE_VERSION: u32 = 1;
+
+const SYSTEM32_PROTECTED_NAMES: &[&str] = &[
     "smss.exe",
     "csrss.exe",
     "wininit.exe",
@@ -1667,7 +1497,6 @@ const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "svchost.exe",
     "dwm.exe",
     "fontdrvhost.exe",
-    "explorer.exe",
     "sihost.exe",
     "ctfmon.exe",
     "taskmgr.exe",
@@ -1675,38 +1504,112 @@ const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "spoolsv.exe",
     "dashost.exe",
     "wmiprvse.exe",
-    "msmpeng.exe",
-    "mpcmdrun.exe",
-    "nissrv.exe",
     "searchindexer.exe",
     "searchprotocolhost.exe",
     "searchfilterhost.exe",
     "securityhealthservice.exe",
     "sgrmbroker.exe",
-    "tripwire-agent.exe",
-    "win-tripwire.exe",
 ];
 
-const WIN_TRIPWIRE_WFP_PROVIDER: GUID = GUID::from_u128(0x9f7c4a12_3b8e_4d61_9e42_71c3a5002f10);
-const WIN_TRIPWIRE_WFP_SUBLAYER: GUID = GUID::from_u128(0x9f7c4a12_3b8e_4d61_9e42_71c3a5002f11);
+const DEFENDER_PROTECTED_NAMES: &[&str] = &["msmpeng.exe", "mpcmdrun.exe", "nissrv.exe"];
 
-pub fn is_protected_process(pid: u32, exe_path: Option<&str>, current_pid: u32) -> bool {
+fn normalize_exe_for_protection(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .unwrap_or(trimmed);
+    let norm = stripped.replace('/', "\\").to_ascii_lowercase();
+    if norm.contains("..") || norm.contains('\0') {
+        return None;
+    }
+    Some(norm)
+}
+
+fn is_genuine_self_binary(norm_path: &str, sys: &SystemPrefixes) -> bool {
+    let Some(file) = norm_path.rsplit('\\').next() else {
+        return false;
+    };
+    if !matches!(file, "tripwire-agent.exe" | "win-tripwire.exe") {
+        return false;
+    }
+    // Trust only the installed Program Files directory or the exact directory of the running binary.
+    let pf_prefix = format!(r"{}\win-tripwire\", sys.program_files);
+    if let Some(rest) = norm_path.strip_prefix(&pf_prefix) {
+        if rest == file || rest == format!(r"bin\{file}") {
+            return true;
+        }
+    }
+    if let Ok(cur_exe) = env::current_exe() {
+        if let Some(cur_dir) = cur_exe.parent() {
+            if let Some(norm_dir) = normalize_exe_for_protection(&cur_dir.to_string_lossy()) {
+                let dir_prefix = format!(r"{}\", norm_dir.trim_end_matches('\\'));
+                if norm_path.strip_prefix(&dir_prefix) == Some(file) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a process is a genuine protected OS or Win-Tripwire binary using canonical
+/// full-path verification (never bare basename matching).
+pub fn is_protected_process_with_prefixes(
+    pid: u32,
+    exe_path: Option<&str>,
+    current_pid: u32,
+    sys: &SystemPrefixes,
+) -> bool {
     if pid <= 4 || pid == current_pid {
         return true;
     }
     let Some(raw) = exe_path else {
         return false;
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let Some(norm) = normalize_exe_for_protection(raw) else {
         return false;
+    };
+
+    // Windows Explorer at exact %SystemRoot%\explorer.exe
+    if norm == format!(r"{}\explorer.exe", sys.windows_dir) {
+        return true;
     }
-    let file_name = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase();
-    PROTECTED_PROCESS_NAMES.contains(&file_name.as_str())
+
+    // Core Windows system hosts under %SystemRoot%\System32\ or %SystemRoot%\SysWOW64\
+    for sub in ["system32", "syswow64"] {
+        let prefix = format!(r"{}\{sub}\", sys.windows_dir);
+        if let Some(file) = norm.strip_prefix(&prefix) {
+            if !file.contains('\\') && SYSTEM32_PROTECTED_NAMES.contains(&file) {
+                return true;
+            }
+        }
+    }
+
+    // Windows Defender platform or Program Files directory (single version folder depth only).
+    let def_platform = format!(r"{}\microsoft\windows defender\platform\", sys.program_data);
+    if let Some(rest) = norm.strip_prefix(&def_platform) {
+        if let Some((ver_dir, file)) = rest.split_once('\\') {
+            if !ver_dir.is_empty() && !file.contains('\\') && DEFENDER_PROTECTED_NAMES.contains(&file) {
+                return true;
+            }
+        }
+    }
+    let def_pf = format!(r"{}\windows defender\", sys.program_files);
+    if let Some(file) = norm.strip_prefix(&def_pf) {
+        if !file.contains('\\') && DEFENDER_PROTECTED_NAMES.contains(&file) {
+            return true;
+        }
+    }
+
+    is_genuine_self_binary(&norm, sys)
+}
+
+pub fn is_protected_process(pid: u32, exe_path: Option<&str>, current_pid: u32) -> bool {
+    is_protected_process_with_prefixes(pid, exe_path, current_pid, &SystemPrefixes::from_env())
 }
 
 pub fn should_freeze_for_config(
@@ -1719,6 +1622,9 @@ pub fn should_freeze_for_config(
 ) -> bool {
     if !pid_identity_confirmed || is_protected_process(pid, exe_path, current_pid) {
         return false;
+    }
+    if cfg.instant_freeze_enabled {
+        return true;
     }
     match cfg.protection_tier {
         ProtectionTier::AlertOnly => false,
@@ -1864,6 +1770,20 @@ pub fn suspend_verified_process_tree(
     root_pid: u32,
     expected_create_ticks: u64,
 ) -> Result<Vec<u32>, String> {
+    let detailed = suspend_verified_process_tree_detailed(root_pid, expected_create_ticks, None)?;
+    let mut pids = vec![detailed.root.pid];
+    for d in detailed.descendants {
+        pids.push(d.pid);
+    }
+    Ok(pids)
+}
+
+/// Detailed process-tree suspension returning per-process outcomes for durable freeze state.
+pub fn suspend_verified_process_tree_detailed(
+    root_pid: u32,
+    expected_create_ticks: u64,
+    root_exe_hint: Option<&str>,
+) -> Result<ProcessTreeSuspendResult, String> {
     if root_pid <= 4 || root_pid == std::process::id() {
         return Err(format!("Refusing to suspend protected PID {root_pid}"));
     }
@@ -1885,6 +1805,8 @@ pub fn suspend_verified_process_tree(
             "PID {root_pid} CreateTime mismatch before suspend (expected {expected_create_ticks}, got {actual_ct:?})"
         ));
     }
+    let root_exe = crate::attribution::query_handle_exe_path(handle)
+        .or_else(|| root_exe_hint.map(ToOwned::to_owned));
     let status = unsafe { NtSuspendProcess(handle) };
     unsafe {
         let _ = CloseHandle(handle);
@@ -1896,31 +1818,154 @@ pub fn suspend_verified_process_tree(
         ));
     }
 
-    let mut frozen = vec![root_pid];
+    let root_id = FrozenProcessIdentity {
+        pid: root_pid,
+        create_time_ticks: expected_create_ticks,
+        exe_path: root_exe.clone(),
+        is_root: true,
+    };
+    let mut outcomes = vec![FrozenProcessOutcome {
+        pid: root_pid,
+        create_time_ticks: expected_create_ticks,
+        exe_path: root_exe,
+        is_root: true,
+        state: "suspended".to_string(),
+        error: None,
+    }];
+    let mut descendants = Vec::new();
+    let mut partial = false;
     let current_pid = std::process::id();
     for child_pid in snapshot_process_tree_pids(root_pid).into_iter().skip(1) {
-        let Ok(ch) = (unsafe {
+        let ch = match unsafe {
             OpenProcess(
                 PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
                 false,
                 child_pid,
             )
-        }) else {
-            continue;
+        } {
+            Ok(h) => h,
+            Err(e) => {
+                partial = true;
+                outcomes.push(FrozenProcessOutcome {
+                    pid: child_pid,
+                    create_time_ticks: 0,
+                    exe_path: None,
+                    is_root: false,
+                    state: "failed".to_string(),
+                    error: Some(format!("OpenProcess failed: {e}")),
+                });
+                continue;
+            }
         };
         let child_exe = crate::attribution::query_handle_exe_path(ch);
         let child_ct = crate::attribution::query_handle_create_time(ch);
-        if !is_protected_process(child_pid, child_exe.as_deref(), current_pid)
-            && child_ct.is_some_and(|ct| ct >= expected_create_ticks)
-            && unsafe { NtSuspendProcess(ch) } >= 0
-        {
-            frozen.push(child_pid);
+        if is_protected_process(child_pid, child_exe.as_deref(), current_pid) {
+            outcomes.push(FrozenProcessOutcome {
+                pid: child_pid,
+                create_time_ticks: child_ct.unwrap_or(0),
+                exe_path: child_exe,
+                is_root: false,
+                state: "skipped_protected".to_string(),
+                error: None,
+            });
+        } else if let Some(ct) = child_ct.filter(|&c| c >= expected_create_ticks) {
+            let st = unsafe { NtSuspendProcess(ch) };
+            if st >= 0 {
+                descendants.push(FrozenProcessIdentity {
+                    pid: child_pid,
+                    create_time_ticks: ct,
+                    exe_path: child_exe.clone(),
+                    is_root: false,
+                });
+                outcomes.push(FrozenProcessOutcome {
+                    pid: child_pid,
+                    create_time_ticks: ct,
+                    exe_path: child_exe,
+                    is_root: false,
+                    state: "suspended".to_string(),
+                    error: None,
+                });
+            } else {
+                partial = true;
+                outcomes.push(FrozenProcessOutcome {
+                    pid: child_pid,
+                    create_time_ticks: ct,
+                    exe_path: child_exe,
+                    is_root: false,
+                    state: "failed".to_string(),
+                    error: Some(format!("NtSuspendProcess NTSTATUS 0x{:08X}", st as u32)),
+                });
+            }
+        } else {
+            outcomes.push(FrozenProcessOutcome {
+                pid: child_pid,
+                create_time_ticks: child_ct.unwrap_or(0),
+                exe_path: child_exe,
+                is_root: false,
+                state: "identity_mismatch".to_string(),
+                error: Some("descendant CreateTime missing or earlier than root".to_string()),
+            });
         }
         unsafe {
             let _ = CloseHandle(ch);
         }
     }
-    Ok(frozen)
+    Ok(ProcessTreeSuspendResult {
+        root: root_id,
+        descendants,
+        outcomes,
+        partial,
+    })
+}
+
+/// Resumes ONLY the single specified process after verifying exact (PID + CreateTime) identity.
+/// Does NOT walk or guess descendant processes by creation-time ordering.
+pub fn resume_single_verified_process(pid: u32, expected_create_ticks: u64) -> Result<bool, String> {
+    if pid <= 4 || pid == std::process::id() {
+        return Ok(false);
+    }
+    if expected_create_ticks == 0 {
+        return Err(format!(
+            "Refusing to resume PID {pid} without verified CreateTime identity"
+        ));
+    }
+    let handle = match unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    } {
+        Ok(h) => h,
+        Err(e) => {
+            if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                return Ok(false);
+            }
+            return Err(format!("OpenProcess(PID {pid}) for resume failed: {e}"));
+        }
+    };
+
+    let actual_ct = crate::attribution::query_handle_create_time(handle);
+    if actual_ct != Some(expected_create_ticks) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Err(format!(
+            "PID {pid} CreateTime mismatch before resume (expected {expected_create_ticks}, got {actual_ct:?})"
+        ));
+    }
+
+    let status = unsafe { NtResumeProcess(handle) };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if status < 0 {
+        return Err(format!(
+            "NtResumeProcess(PID {pid}) failed: NTSTATUS 0x{:08X}",
+            status as u32
+        ));
+    }
+    Ok(true)
 }
 
 pub fn resume_verified_process(pid: u32, expected_create_ticks: Option<u64>) -> Result<bool, String> {
@@ -1992,6 +2037,68 @@ pub fn resume_verified_process(pid: u32, expected_create_ticks: Option<u64>) -> 
     Ok(true)
 }
 
+const PROCESS_STILL_ACTIVE: u32 = 259;
+
+fn is_handle_terminated_or_exiting(handle: HANDLE, wait_ms: u32) -> bool {
+    let mut exit_code = PROCESS_STILL_ACTIVE;
+    if unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
+        && exit_code != PROCESS_STILL_ACTIVE
+    {
+        return true;
+    }
+    if wait_ms > 0 {
+        let wait = unsafe { WaitForSingleObject(handle, wait_ms) };
+        if wait == WAIT_OBJECT_0 {
+            return true;
+        }
+        let mut after_wait = PROCESS_STILL_ACTIVE;
+        if unsafe { GetExitCodeProcess(handle, &mut after_wait) }.is_ok()
+            && after_wait != PROCESS_STILL_ACTIVE
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_process_best_effort(pid: u32) -> Result<Option<(HANDLE, bool)>, String> {
+    let _ = crate::audit::enable_debug_privilege();
+    let full_mask = PROCESS_TERMINATE
+        | PROCESS_QUERY_LIMITED_INFORMATION
+        | PROCESS_SYNCHRONIZE
+        | PROCESS_SUSPEND_RESUME;
+    if let Ok(h) = unsafe { OpenProcess(full_mask, false, pid) } {
+        return Ok(Some((h, true)));
+    }
+    let term_mask = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    match unsafe { OpenProcess(term_mask, false, pid) } {
+        Ok(h) => Ok(Some((h, false))),
+        Err(e) => {
+            if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
+                return Ok(None);
+            }
+            if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                if let Ok(probe) = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        false,
+                        pid,
+                    )
+                } {
+                    let exiting = is_handle_terminated_or_exiting(probe, 500);
+                    unsafe {
+                        let _ = CloseHandle(probe);
+                    }
+                    if exiting {
+                        return Ok(None);
+                    }
+                }
+            }
+            Err(format!("OpenProcess(PID {pid}) for kill failed: {e}"))
+        }
+    }
+}
+
 pub fn terminate_verified_process(
     pid: u32,
     expected_create_ticks: Option<u64>,
@@ -2001,20 +2108,8 @@ pub fn terminate_verified_process(
         return Err(format!("Refusing to terminate protected PID {pid}"));
     }
     let tree = snapshot_process_tree_pids(pid);
-    let handle = match unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            false,
-            pid,
-        )
-    } {
-        Ok(h) => h,
-        Err(e) => {
-            if e.code() == ERROR_INVALID_PARAMETER.to_hresult() {
-                return Ok(false);
-            }
-            return Err(format!("OpenProcess(PID {pid}) for kill failed: {e}"));
-        }
+    let Some((handle, can_resume)) = open_process_best_effort(pid)? else {
+        return Ok(false);
     };
 
     let root_ct = crate::attribution::query_handle_create_time(handle);
@@ -2029,25 +2124,30 @@ pub fn terminate_verified_process(
         }
     }
 
+    if is_handle_terminated_or_exiting(handle, 0) {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(false);
+    }
+
     let min_ct = expected_create_ticks.or(root_ct);
     let current_pid = std::process::id();
     // Terminate children bottom-up before terminating root.
     for child_pid in tree.into_iter().skip(1).rev() {
-        if let Ok(ch) = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                child_pid,
-            )
-        } {
+        if let Ok(Some((ch, child_can_resume))) = open_process_best_effort(child_pid) {
             let child_exe = crate::attribution::query_handle_exe_path(ch);
             let child_ct = crate::attribution::query_handle_create_time(ch);
             let safe_ct = match min_ct {
                 Some(m) => child_ct.is_some_and(|ct| ct >= m),
                 None => child_ct.is_some(),
             };
-            if safe_ct && !is_protected_process(child_pid, child_exe.as_deref(), current_pid) {
-                let _ = unsafe { TerminateProcess(ch, 1) };
+            if safe_ct
+                && !is_protected_process(child_pid, child_exe.as_deref(), current_pid)
+                && unsafe { TerminateProcess(ch, 1) }.is_ok()
+                && child_can_resume
+            {
+                let _ = unsafe { NtResumeProcess(ch) };
             }
             unsafe {
                 let _ = CloseHandle(ch);
@@ -2056,27 +2156,544 @@ pub fn terminate_verified_process(
     }
 
     let res = unsafe { TerminateProcess(handle, 1) };
+    let outcome = match res {
+        Ok(()) => {
+            if can_resume {
+                // Resume any suspended threads so kernel process rundown finishes cleanly on Win11.
+                let _ = unsafe { NtResumeProcess(handle) };
+            }
+            let _ = unsafe { WaitForSingleObject(handle, 500) };
+            Ok(true)
+        }
+        Err(e) => {
+            if e.code() == ERROR_ACCESS_DENIED.to_hresult()
+                && is_handle_terminated_or_exiting(handle, 500)
+            {
+                Ok(false)
+            } else {
+                Err(format!("TerminateProcess(PID {pid}) failed: {e}"))
+            }
+        }
+    };
     unsafe {
         let _ = CloseHandle(handle);
     }
-    match res {
-        Ok(()) => Ok(true),
-        Err(e) => Err(format!("TerminateProcess(PID {pid}) failed: {e}")),
+    outcome
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WfpFilterLayer {
+    Ipv4,
+    Ipv6,
+}
+
+impl WfpFilterLayer {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+        }
     }
 }
 
-pub fn cut_app_network_wfp(exe_path: &str) -> Result<usize, String> {
-    if cfg!(test) {
-        return Ok(2);
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WfpOwnershipRecord {
+    pub target_exe_norm: String,
+    pub target_exe: String,
+    #[serde(default)]
+    pub incident_ids: Vec<String>,
+    #[serde(default)]
+    pub filter_keys: Vec<String>,
+    #[serde(default)]
+    pub filter_ids: Vec<u64>,
+    #[serde(default)]
+    pub created_at_unix: u64,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub failed_layers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct WfpOwnershipStore {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub records: Vec<WfpOwnershipRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WfpCutResult {
+    pub target_exe: String,
+    pub filter_keys: Vec<String>,
+    pub filter_ids: Vec<u64>,
+    pub reused_existing: bool,
+    pub layers_applied: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WfpCutFailure {
+    pub target_exe: String,
+    pub succeeded_layers: Vec<String>,
+    pub failed_layers: Vec<String>,
+    pub rolled_back_keys: Vec<String>,
+    pub rollback_errors: Vec<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for WfpCutFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WfpReleaseResult {
+    pub incident_id: String,
+    pub deleted_filter_keys: Vec<String>,
+    pub kept_shared_for_incidents: Vec<String>,
+    pub not_found: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WfpReconcileSummary {
+    pub merged_duplicates: usize,
+    pub pruned_empty_records: usize,
+    pub remaining_records: usize,
+}
+
+fn wfp_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("wfp_state.json")
+}
+
+fn freeze_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("frozen_state.json")
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating state dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(val)
+        .map_err(|e| format!("Failed serializing {}: {e}", path.display()))?;
+    fs::write(&tmp, body.as_bytes())
+        .map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("Failed replacing {}: {e}", path.display()))
+}
+
+pub fn load_wfp_state_checked(data_dir: &Path) -> Result<WfpOwnershipStore, String> {
+    let p = wfp_state_path(data_dir);
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WfpOwnershipStore {
+                version: WFP_STATE_VERSION,
+                records: Vec::new(),
+            });
+        }
+        Err(e) => return Err(format!("Failed reading {}: {e}", p.display())),
+    };
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt WFP state {}: {e}", p.display()))
+}
+
+pub fn load_wfp_state(data_dir: &Path) -> WfpOwnershipStore {
+    load_wfp_state_checked(data_dir).unwrap_or(WfpOwnershipStore {
+        version: WFP_STATE_VERSION,
+        records: Vec::new(),
+    })
+}
+
+pub fn save_wfp_state(data_dir: &Path, store: &WfpOwnershipStore) -> Result<(), String> {
+    write_json_atomic(&wfp_state_path(data_dir), store)
+}
+
+impl WfpOwnershipStore {
+    /// Reconciles duplicate target records and removes orphaned entries without incident owners.
+    pub fn reconcile(&mut self) -> WfpReconcileSummary {
+        let mut by_target: HashMap<String, usize> = HashMap::new();
+        let mut merged: Vec<WfpOwnershipRecord> = Vec::new();
+        let mut merged_duplicates = 0usize;
+        let mut pruned_empty_records = 0usize;
+
+        for mut rec in self.records.drain(..) {
+            rec.incident_ids.sort();
+            rec.incident_ids.dedup();
+            if rec.incident_ids.is_empty() && rec.filter_keys.is_empty() {
+                pruned_empty_records += 1;
+                continue;
+            }
+            let key = if rec.target_exe_norm.is_empty() {
+                crate::audit::normalize_win_path(&rec.target_exe)
+            } else {
+                rec.target_exe_norm.clone()
+            };
+            if let Some(&idx) = by_target.get(&key) {
+                merged_duplicates += 1;
+                let dst = &mut merged[idx];
+                for id in rec.incident_ids {
+                    if !dst.incident_ids.contains(&id) {
+                        dst.incident_ids.push(id);
+                    }
+                }
+                for fk in rec.filter_keys {
+                    if !dst.filter_keys.contains(&fk) {
+                        dst.filter_keys.push(fk);
+                    }
+                }
+                for fid in rec.filter_ids {
+                    if !dst.filter_ids.contains(&fid) {
+                        dst.filter_ids.push(fid);
+                    }
+                }
+                dst.partial |= rec.partial;
+                for fl in rec.failed_layers {
+                    if !dst.failed_layers.contains(&fl) {
+                        dst.failed_layers.push(fl);
+                    }
+                }
+            } else {
+                rec.target_exe_norm = key.clone();
+                by_target.insert(key, merged.len());
+                merged.push(rec);
+            }
+        }
+        self.version = WFP_STATE_VERSION;
+        let remaining_records = merged.len();
+        self.records = merged;
+        WfpReconcileSummary {
+            merged_duplicates,
+            pruned_empty_records,
+            remaining_records,
+        }
+    }
+
+    /// Applies WFP isolation for `(incident_id, exe_path)` using the provided filter add/delete callbacks.
+    /// Deduplicates shared targets, rejects partial IPv4/IPv6 success, and rolls back any layer added
+    /// when the companion layer fails.
+    #[allow(clippy::result_large_err)]
+    pub fn cut_incident<A, D>(
+        &mut self,
+        incident_id: &str,
+        exe_path: &str,
+        mut add_filter: A,
+        mut delete_filter_by_key: D,
+    ) -> Result<WfpCutResult, WfpCutFailure>
+    where
+        A: FnMut(WfpFilterLayer, &str, &str) -> Result<u64, String>,
+        D: FnMut(&str) -> Result<(), String>,
+    {
+        let norm = crate::audit::normalize_win_path(exe_path);
+        if let Some(existing) = self.records.iter_mut().find(|r| r.target_exe_norm == norm && !r.partial) {
+            if !existing.incident_ids.iter().any(|id| id == incident_id) {
+                existing.incident_ids.push(incident_id.to_string());
+            }
+            return Ok(WfpCutResult {
+                target_exe: existing.target_exe.clone(),
+                filter_keys: existing.filter_keys.clone(),
+                filter_ids: existing.filter_ids.clone(),
+                reused_existing: true,
+                layers_applied: existing.filter_keys.len(),
+            });
+        }
+
+        let mut succeeded_layers = Vec::new();
+        let mut failed_layers = Vec::new();
+        let mut added_keys = Vec::new();
+        let mut added_ids = Vec::new();
+        let mut errors = Vec::new();
+
+        for layer in [WfpFilterLayer::Ipv4, WfpFilterLayer::Ipv6] {
+            let key_str = next_alert_id_uuidv7();
+            match add_filter(layer, exe_path, &key_str) {
+                Ok(fid) => {
+                    succeeded_layers.push(layer.as_str().to_string());
+                    added_keys.push(key_str);
+                    added_ids.push(fid);
+                }
+                Err(err) => {
+                    failed_layers.push(layer.as_str().to_string());
+                    errors.push(format!("{}: {err}", layer.as_str()));
+                }
+            }
+        }
+
+        if !failed_layers.is_empty() {
+            let mut rolled_back_keys = Vec::new();
+            let mut rollback_errors = Vec::new();
+            for key in &added_keys {
+                match delete_filter_by_key(key) {
+                    Ok(()) => rolled_back_keys.push(key.clone()),
+                    Err(e) => rollback_errors.push(format!("{key}: {e}")),
+                }
+            }
+            let message = format!(
+                "Incomplete WFP isolation for {exe_path}: failed [{}], succeeded [{}], rolled_back={}/{} ({})",
+                failed_layers.join(","),
+                succeeded_layers.join(","),
+                rolled_back_keys.len(),
+                added_keys.len(),
+                errors.join("; ")
+            );
+            // Only persist if rollback failed to remove a live filter so admin cleanup can track it.
+            if !rollback_errors.is_empty() {
+                let unremoved: Vec<String> = added_keys
+                    .iter()
+                    .filter(|k| !rolled_back_keys.contains(k))
+                    .cloned()
+                    .collect();
+                self.records.push(WfpOwnershipRecord {
+                    target_exe_norm: norm,
+                    target_exe: exe_path.to_string(),
+                    incident_ids: vec![incident_id.to_string()],
+                    filter_keys: unremoved,
+                    filter_ids: Vec::new(),
+                    created_at_unix: now_unix_secs(),
+                    partial: true,
+                    failed_layers: failed_layers.clone(),
+                });
+            }
+            return Err(WfpCutFailure {
+                target_exe: exe_path.to_string(),
+                succeeded_layers,
+                failed_layers,
+                rolled_back_keys,
+                rollback_errors,
+                message,
+            });
+        }
+
+        self.version = WFP_STATE_VERSION;
+        self.records.push(WfpOwnershipRecord {
+            target_exe_norm: norm,
+            target_exe: exe_path.to_string(),
+            incident_ids: vec![incident_id.to_string()],
+            filter_keys: added_keys.clone(),
+            filter_ids: added_ids.clone(),
+            created_at_unix: now_unix_secs(),
+            partial: false,
+            failed_layers: Vec::new(),
+        });
+
+        Ok(WfpCutResult {
+            target_exe: exe_path.to_string(),
+            filter_keys: added_keys,
+            filter_ids: added_ids,
+            reused_existing: false,
+            layers_applied: 2,
+        })
+    }
+
+    /// Releases only the filters owned exclusively by `incident_id`.
+    /// Shared target filters stay active while any other incident still references them.
+    pub fn release_incident<D>(
+        &mut self,
+        incident_id: &str,
+        mut delete_filter_by_key: D,
+    ) -> Result<WfpReleaseResult, String>
+    where
+        D: FnMut(&str) -> Result<(), String>,
+    {
+        let mut deleted_filter_keys = Vec::new();
+        let mut kept_shared_for_incidents = Vec::new();
+        let mut delete_errors = Vec::new();
+        let mut matched = false;
+
+        let mut i = 0;
+        while i < self.records.len() {
+            if self.records[i].incident_ids.iter().any(|id| id == incident_id) {
+                matched = true;
+                self.records[i].incident_ids.retain(|id| id != incident_id);
+                if self.records[i].incident_ids.is_empty() {
+                    let rec = self.records.remove(i);
+                    let mut remaining_keys = Vec::new();
+                    for key in rec.filter_keys {
+                        match delete_filter_by_key(&key) {
+                            Ok(()) => deleted_filter_keys.push(key),
+                            Err(e) => {
+                                delete_errors.push(format!("{key}: {e}"));
+                                remaining_keys.push(key);
+                            }
+                        }
+                    }
+                    if !remaining_keys.is_empty() {
+                        self.records.insert(
+                            i,
+                            WfpOwnershipRecord {
+                                filter_keys: remaining_keys,
+                                ..rec
+                            },
+                        );
+                        i += 1;
+                    }
+                    continue;
+                } else {
+                    for other in &self.records[i].incident_ids {
+                        if !kept_shared_for_incidents.contains(other) {
+                            kept_shared_for_incidents.push(other.clone());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        if !delete_errors.is_empty() {
+            return Err(format!(
+                "Failed deleting WFP filter key(s) for incident {incident_id}: {}",
+                delete_errors.join("; ")
+            ));
+        }
+
+        Ok(WfpReleaseResult {
+            incident_id: incident_id.to_string(),
+            deleted_filter_keys,
+            kept_shared_for_incidents,
+            not_found: !matched,
+        })
+    }
+}
+
+fn parse_guid_key(key: &str) -> Result<GUID, String> {
+    let hex: String = key.chars().filter(|c| *c != '-' && *c != '{' && *c != '}').collect();
+    if hex.len() != 32 {
+        return Err(format!("Invalid WFP filter GUID key: {key}"));
+    }
+    let val = u128::from_str_radix(&hex, 16)
+        .map_err(|_| format!("Non-hex WFP filter GUID key: {key}"))?;
+    Ok(GUID::from_u128(val))
+}
+
+fn ensure_wfp_provider_and_sublayer(engine: HANDLE) -> Result<(), String> {
+    let mut prov_name: Vec<u16> = "Win-Tripwire Guard\0".encode_utf16().collect();
+    let provider = FWPM_PROVIDER0 {
+        providerKey: WIN_TRIPWIRE_WFP_PROVIDER,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(prov_name.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        ..Default::default()
+    };
+    let prov_res = unsafe { FwpmProviderAdd0(engine, &provider, None) };
+    if prov_res != 0 && prov_res != FWP_E_ALREADY_EXISTS_CODE {
+        return Err(format!("FwpmProviderAdd0 failed (0x{prov_res:08X})"));
+    }
+
+    let mut sub_name: Vec<u16> = "Win-Tripwire Isolation Sublayer\0".encode_utf16().collect();
+    let sublayer = FWPM_SUBLAYER0 {
+        subLayerKey: WIN_TRIPWIRE_WFP_SUBLAYER,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(sub_name.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        providerKey: &WIN_TRIPWIRE_WFP_PROVIDER as *const GUID as *mut GUID,
+        weight: 0xFFFF,
+        ..Default::default()
+    };
+    let sub_res = unsafe { FwpmSubLayerAdd0(engine, &sublayer, None) };
+    if sub_res != 0 && sub_res != FWP_E_ALREADY_EXISTS_CODE {
+        return Err(format!("FwpmSubLayerAdd0 failed (0x{sub_res:08X})"));
+    }
+    Ok(())
+}
+
+fn wfp_add_layer_filter(
+    engine: HANDLE,
+    app_id_ptr: *mut FWP_BYTE_BLOB,
+    layer: WfpFilterLayer,
+    key_str: &str,
+) -> Result<u64, String> {
+    let filter_key = parse_guid_key(key_str)?;
+    let layer_guid = match layer {
+        WfpFilterLayer::Ipv4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        WfpFilterLayer::Ipv6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    };
+    let mut filter_name: Vec<u16> = format!("Win-Tripwire Block Outbound ({})\0", layer.as_str())
+        .encode_utf16()
+        .collect();
+    let cond = FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_ALE_APP_ID,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_BYTE_BLOB_TYPE,
+            Anonymous: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0 {
+                byteBlob: app_id_ptr,
+            },
+        },
+    };
+    let mut filter = FWPM_FILTER0 {
+        filterKey: filter_key,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(filter_name.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        providerKey: &WIN_TRIPWIRE_WFP_PROVIDER as *const GUID as *mut GUID,
+        layerKey: layer_guid,
+        subLayerKey: WIN_TRIPWIRE_WFP_SUBLAYER,
+        numFilterConditions: 1,
+        filterCondition: &cond as *const FWPM_FILTER_CONDITION0 as *mut FWPM_FILTER_CONDITION0,
+        ..Default::default()
+    };
+    filter.action.r#type = FWP_ACTION_BLOCK;
+    let mut filter_id = 0u64;
+    let add_res = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
+    if add_res != 0 {
+        return Err(format!("FwpmFilterAdd0({}) failed (0x{add_res:08X})", layer.as_str()));
+    }
+    Ok(filter_id)
+}
+
+fn wfp_delete_filter_by_key_str(engine: HANDLE, key_str: &str) -> Result<(), String> {
+    let filter_key = parse_guid_key(key_str)?;
+    let del_res = unsafe { FwpmFilterDeleteByKey0(engine, &filter_key) };
+    // FWP_E_FILTER_NOT_FOUND (0x80320003) means the filter is already gone.
+    if del_res != 0 && del_res != 0x8032_0003 {
+        return Err(format!("FwpmFilterDeleteByKey0({key_str}) failed (0x{del_res:08X})"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+pub fn cut_app_network_wfp_for_incident(
+    data_dir: &Path,
+    incident_id: &str,
+    exe_path: &str,
+) -> Result<WfpCutResult, WfpCutFailure> {
     if !is_safe_wfp_target(Some(exe_path)) {
-        return Err(format!("Refusing WFP network cut on protected/invalid path: {exe_path}"));
+        return Err(WfpCutFailure {
+            target_exe: exe_path.to_string(),
+            succeeded_layers: Vec::new(),
+            failed_layers: vec!["ipv4".into(), "ipv6".into()],
+            rolled_back_keys: Vec::new(),
+            rollback_errors: Vec::new(),
+            message: format!("Refusing WFP network cut on protected/invalid path: {exe_path}"),
+        });
     }
+    let mut store = load_wfp_state(data_dir);
+    let _ = store.reconcile();
+
+    if cfg!(test) {
+        let res = store.cut_incident(incident_id, exe_path, |_layer, _exe, _key| Ok(1), |_key| Ok(()));
+        let _ = save_wfp_state(data_dir, &store);
+        return res;
+    }
+
     let mut wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut app_id_ptr: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
     let app_res = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(wide.as_mut_ptr()), &mut app_id_ptr) };
     if app_res != 0 || app_id_ptr.is_null() {
-        return Err(format!("FwpmGetAppIdFromFileName0 failed (0x{app_res:08X})"));
+        return Err(WfpCutFailure {
+            target_exe: exe_path.to_string(),
+            succeeded_layers: Vec::new(),
+            failed_layers: vec!["ipv4".into(), "ipv6".into()],
+            rolled_back_keys: Vec::new(),
+            rollback_errors: Vec::new(),
+            message: format!("FwpmGetAppIdFromFileName0 failed (0x{app_res:08X})"),
+        });
     }
 
     let mut engine = HANDLE::default();
@@ -2086,84 +2703,77 @@ pub fn cut_app_network_wfp(exe_path: &str) -> Result<usize, String> {
         unsafe {
             FwpmFreeMemory0(&mut p_void);
         }
-        return Err(format!("FwpmEngineOpen0 failed (0x{open_res:08X})"));
+        return Err(WfpCutFailure {
+            target_exe: exe_path.to_string(),
+            succeeded_layers: Vec::new(),
+            failed_layers: vec!["ipv4".into(), "ipv6".into()],
+            rolled_back_keys: Vec::new(),
+            rollback_errors: Vec::new(),
+            message: format!("FwpmEngineOpen0 failed (0x{open_res:08X})"),
+        });
     }
 
-    let res = (|| -> Result<usize, String> {
-        let mut prov_name: Vec<u16> = "Win-Tripwire Guard\0".encode_utf16().collect();
-        let provider = FWPM_PROVIDER0 {
-            providerKey: WIN_TRIPWIRE_WFP_PROVIDER,
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(prov_name.as_mut_ptr()),
-                description: PWSTR::null(),
-            },
-            ..Default::default()
-        };
-        let _ = unsafe { FwpmProviderAdd0(engine, &provider, None) };
-
-        let mut sub_name: Vec<u16> = "Win-Tripwire Isolation Sublayer\0".encode_utf16().collect();
-        let sublayer = FWPM_SUBLAYER0 {
-            subLayerKey: WIN_TRIPWIRE_WFP_SUBLAYER,
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(sub_name.as_mut_ptr()),
-                description: PWSTR::null(),
-            },
-            providerKey: &WIN_TRIPWIRE_WFP_PROVIDER as *const GUID as *mut GUID,
-            weight: 0xFFFF,
-            ..Default::default()
-        };
-        let _ = unsafe { FwpmSubLayerAdd0(engine, &sublayer, None) };
-
-        let mut added = 0usize;
-        for (idx, layer) in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6]
-            .iter()
-            .enumerate()
-        {
-            let mut filter_name: Vec<u16> =
-                format!("Win-Tripwire Block Outbound #{idx}\0").encode_utf16().collect();
-            let cond = FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_APP_ID,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_BYTE_BLOB_TYPE,
-                    Anonymous: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0_0 {
-                        byteBlob: app_id_ptr,
-                    },
-                },
-            };
-            let mut filter = FWPM_FILTER0 {
-                displayData: FWPM_DISPLAY_DATA0 {
-                    name: PWSTR(filter_name.as_mut_ptr()),
-                    description: PWSTR::null(),
-                },
-                providerKey: &WIN_TRIPWIRE_WFP_PROVIDER as *const GUID as *mut GUID,
-                layerKey: *layer,
-                subLayerKey: WIN_TRIPWIRE_WFP_SUBLAYER,
-                numFilterConditions: 1,
-                filterCondition: &cond as *const FWPM_FILTER_CONDITION0 as *mut FWPM_FILTER_CONDITION0,
-                ..Default::default()
-            };
-            filter.action.r#type = FWP_ACTION_BLOCK;
-            let mut filter_id = 0u64;
-            let add_res = unsafe { FwpmFilterAdd0(engine, &filter, None, Some(&mut filter_id)) };
-            if add_res == 0 {
-                added += 1;
-            }
-        }
-        if added == 0 {
-            return Err("FwpmFilterAdd0 failed for IPv4/IPv6 layers".to_string());
-        }
-        Ok(added)
-    })();
+    let outcome = match ensure_wfp_provider_and_sublayer(engine) {
+        Ok(()) => store.cut_incident(
+            incident_id,
+            exe_path,
+            |layer, _exe, key| wfp_add_layer_filter(engine, app_id_ptr, layer, key),
+            |key| wfp_delete_filter_by_key_str(engine, key),
+        ),
+        Err(msg) => Err(WfpCutFailure {
+            target_exe: exe_path.to_string(),
+            succeeded_layers: Vec::new(),
+            failed_layers: vec!["ipv4".into(), "ipv6".into()],
+            rolled_back_keys: Vec::new(),
+            rollback_errors: Vec::new(),
+            message: msg,
+        }),
+    };
 
     let mut p_void = app_id_ptr.cast::<c_void>();
     unsafe {
         FwpmFreeMemory0(&mut p_void);
         let _ = FwpmEngineClose0(engine);
     }
-    res
+    let _ = save_wfp_state(data_dir, &store);
+    outcome
 }
 
+pub fn release_wfp_for_incident(data_dir: &Path, incident_id: &str) -> Result<WfpReleaseResult, String> {
+    let mut store = load_wfp_state(data_dir);
+    let _ = store.reconcile();
+
+    if cfg!(test) {
+        let res = store.release_incident(incident_id, |_key| Ok(()))?;
+        save_wfp_state(data_dir, &store)?;
+        return Ok(res);
+    }
+
+    let mut engine = HANDLE::default();
+    let open_res = unsafe { FwpmEngineOpen0(PCWSTR::null(), 10, None, None, &mut engine) };
+    if open_res != 0 {
+        return Err(format!("FwpmEngineOpen0 failed (0x{open_res:08X})"));
+    }
+
+    let res = store.release_incident(incident_id, |key| wfp_delete_filter_by_key_str(engine, key));
+    unsafe {
+        let _ = FwpmEngineClose0(engine);
+    }
+    let release = res?;
+    save_wfp_state(data_dir, &store)?;
+    Ok(release)
+}
+
+pub fn cut_app_network_wfp(exe_path: &str) -> Result<usize, String> {
+    let data_dir = crate::decoys::system_data_dir();
+    let synthetic_id = format!("direct-{}", next_alert_id_uuidv7());
+    cut_app_network_wfp_for_incident(&data_dir, &synthetic_id, exe_path)
+        .map(|r| r.layers_applied)
+        .map_err(|e| e.message)
+}
+
+/// Administrative cleanup only: removes ALL filters under the Win-Tripwire WFP provider.
+/// Never call this for single-incident release/kill/resume actions.
 pub fn release_all_wfp_filters() -> Result<usize, String> {
     if cfg!(test) {
         return Ok(0);
@@ -2182,7 +2792,7 @@ pub fn release_all_wfp_filters() -> Result<usize, String> {
         let mut enum_handle = HANDLE::default();
         let enum_res = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&tpl), &mut enum_handle) };
         if enum_res != 0 {
-            return Ok(0);
+            return Err(format!("FwpmFilterCreateEnumHandle0 failed (0x{enum_res:08X})"));
         }
 
         let mut removed = 0usize;
@@ -2219,6 +2829,566 @@ pub fn release_all_wfp_filters() -> Result<usize, String> {
     res
 }
 
+// --- Frozen-process lifecycle & startup reconciliation ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FrozenProcessIdentity {
+    pub pid: u32,
+    pub create_time_ticks: u64,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub is_root: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FrozenProcessOutcome {
+    pub pid: u32,
+    pub create_time_ticks: u64,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub is_root: bool,
+    /// One of: "pending", "suspended", "failed", "skipped_protected", "exited", "identity_mismatch", "released", "killed".
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessTreeSuspendResult {
+    pub root: FrozenProcessIdentity,
+    pub descendants: Vec<FrozenProcessIdentity>,
+    pub outcomes: Vec<FrozenProcessOutcome>,
+    pub partial: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FrozenIncidentRecord {
+    #[serde(default)]
+    pub operation_id: String,
+    pub alert_id: String,
+    /// One of: "pre_ack_auto", "post_ack_auto", "manual_ipc".
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub provisional: bool,
+    pub root: FrozenProcessIdentity,
+    #[serde(default)]
+    pub descendants: Vec<FrozenProcessIdentity>,
+    #[serde(default)]
+    pub outcomes: Vec<FrozenProcessOutcome>,
+    #[serde(default)]
+    pub frozen_at_unix: u64,
+    /// One of: "provisional", "active", "partial", "exited", "identity_mismatch", "released", "killed", "failed".
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FreezeStateStore {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub records: Vec<FrozenIncidentRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FreezeReconciliationReport {
+    pub retained_frozen: usize,
+    pub promoted_provisionals: usize,
+    pub pruned_exited: usize,
+    pub identity_mismatches: Vec<String>,
+    pub corrupt_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ContainmentReleaseReport {
+    pub resumed_pids: Vec<u32>,
+    pub skipped_exited_pids: Vec<u32>,
+    pub refused_mismatch_pids: Vec<u32>,
+    pub resume_errors: Vec<String>,
+    pub deleted_wfp_filter_keys: Vec<String>,
+    pub wfp_errors: Vec<String>,
+    pub corrupt_state_errors: Vec<String>,
+}
+
+pub fn load_freeze_state_checked(data_dir: &Path) -> Result<FreezeStateStore, String> {
+    let p = freeze_state_path(data_dir);
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FreezeStateStore {
+                version: FREEZE_STATE_VERSION,
+                records: Vec::new(),
+            });
+        }
+        Err(e) => return Err(format!("Failed reading {}: {e}", p.display())),
+    };
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("Corrupt freeze state {}: {e}", p.display()))
+}
+
+pub fn load_freeze_state(data_dir: &Path) -> FreezeStateStore {
+    load_freeze_state_checked(data_dir).unwrap_or(FreezeStateStore {
+        version: FREEZE_STATE_VERSION,
+        records: Vec::new(),
+    })
+}
+
+pub fn check_persisted_state_health(data_dir: &Path) -> Vec<String> {
+    let mut errs = Vec::new();
+    if let Err(e) = load_freeze_state_checked(data_dir) {
+        errs.push(e);
+    }
+    if let Err(e) = load_wfp_state_checked(data_dir) {
+        errs.push(e);
+    }
+    errs
+}
+
+pub fn save_freeze_state(data_dir: &Path, store: &FreezeStateStore) -> Result<(), String> {
+    write_json_atomic(&freeze_state_path(data_dir), store)
+}
+
+impl FreezeStateStore {
+    pub fn record_frozen(&mut self, mut record: FrozenIncidentRecord) {
+        self.version = FREEZE_STATE_VERSION;
+        if record.operation_id.is_empty() {
+            record.operation_id = next_alert_id_uuidv7();
+        }
+        // Prevent duplicate records for the same live (pid, create_time_ticks) identity.
+        if let Some(existing) = self.records.iter_mut().find(|r| {
+            (!record.alert_id.is_empty() && r.alert_id == record.alert_id)
+                || (r.root.pid == record.root.pid
+                    && r.root.create_time_ticks == record.root.create_time_ticks
+                    && matches!(r.state.as_str(), "provisional" | "active" | "partial"))
+        }) {
+            if !record.alert_id.is_empty() {
+                existing.alert_id = record.alert_id;
+            }
+            existing.provisional = record.provisional;
+            if !record.source.is_empty() {
+                existing.source = record.source;
+            }
+            if record.root.exe_path.is_some() {
+                existing.root.exe_path = record.root.exe_path;
+            }
+            if !record.descendants.is_empty() {
+                existing.descendants = record.descendants;
+            }
+            if !record.outcomes.is_empty() {
+                existing.outcomes = record.outcomes;
+            }
+            existing.state = record.state;
+            return;
+        }
+        self.records.push(record);
+    }
+
+    /// Creates a durable provisional freeze operation BEFORE NtSuspendProcess runs.
+    /// Returns the operation_id (reusing an existing active/provisional record for the same PID+CreateTime).
+    pub fn begin_provisional(
+        &mut self,
+        source: &str,
+        alert_id: Option<&str>,
+        pid: u32,
+        create_time_ticks: u64,
+        exe_path: Option<&str>,
+    ) -> String {
+        self.version = FREEZE_STATE_VERSION;
+        if let Some(existing) = self.records.iter_mut().find(|r| {
+            r.root.pid == pid
+                && r.root.create_time_ticks == create_time_ticks
+                && matches!(r.state.as_str(), "provisional" | "active" | "partial")
+        }) {
+            if existing.operation_id.is_empty() {
+                existing.operation_id = next_alert_id_uuidv7();
+            }
+            if let Some(aid) = alert_id.filter(|s| !s.is_empty()) {
+                existing.alert_id = aid.to_string();
+                existing.provisional = false;
+            }
+            return existing.operation_id.clone();
+        }
+        let op_id = next_alert_id_uuidv7();
+        self.records.push(FrozenIncidentRecord {
+            operation_id: op_id.clone(),
+            alert_id: alert_id.unwrap_or("").to_string(),
+            source: source.to_string(),
+            provisional: alert_id.is_none_or(|s| s.is_empty()),
+            root: FrozenProcessIdentity {
+                pid,
+                create_time_ticks,
+                exe_path: exe_path.map(ToOwned::to_owned),
+                is_root: true,
+            },
+            descendants: Vec::new(),
+            outcomes: vec![FrozenProcessOutcome {
+                pid,
+                create_time_ticks,
+                exe_path: exe_path.map(ToOwned::to_owned),
+                is_root: true,
+                state: "pending".to_string(),
+                error: None,
+            }],
+            frozen_at_unix: now_unix_secs(),
+            state: "provisional".to_string(),
+        });
+        op_id
+    }
+
+    pub fn finalize_operation(
+        &mut self,
+        operation_id: &str,
+        alert_id: Option<&str>,
+        descendants: Vec<FrozenProcessIdentity>,
+        outcomes: Vec<FrozenProcessOutcome>,
+        final_state: &str,
+    ) -> bool {
+        if let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.operation_id == operation_id)
+        {
+            if let Some(aid) = alert_id.filter(|s| !s.is_empty()) {
+                rec.alert_id = aid.to_string();
+                rec.provisional = false;
+            }
+            rec.descendants = descendants;
+            rec.outcomes = outcomes;
+            rec.state = final_state.to_string();
+            return true;
+        }
+        false
+    }
+
+    /// Correlates a pre-ACK provisional record with a later AlertRecord strictly by (PID + CreateTime).
+    pub fn correlate_alert(&mut self, pid: u32, create_time_ticks: u64, alert_id: &str) -> bool {
+        if let Some(rec) = self.records.iter_mut().find(|r| {
+            r.root.pid == pid
+                && r.root.create_time_ticks == create_time_ticks
+                && matches!(r.state.as_str(), "provisional" | "active" | "partial")
+        }) {
+            rec.alert_id = alert_id.to_string();
+            rec.provisional = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_state(&mut self, alert_id: &str, new_state: &str) {
+        if let Some(rec) = self.records.iter_mut().find(|r| r.alert_id == alert_id) {
+            rec.state = new_state.to_string();
+        }
+    }
+
+    /// Safe crash-recovery policy: NEVER blindly auto-resume suspected malware or reused PIDs.
+    /// - Matching (PID + CreateTime): keep frozen and report as `retained_frozen`.
+    /// - Provisional orphan matching live (PID + CreateTime): promote to `"active"` and retain.
+    /// - Exited process: mark `"exited"` and count in `pruned_exited`.
+    /// - CreateTime mismatch (PID reused): mark `"identity_mismatch"`, never touch it, report it.
+    pub fn reconcile_with<F>(&mut self, mut query_create_time: F) -> FreezeReconciliationReport
+    where
+        F: FnMut(u32) -> Option<u64>,
+    {
+        let mut report = FreezeReconciliationReport::default();
+        for rec in &mut self.records {
+            let was_provisional = rec.state == "provisional" || rec.provisional;
+            if !matches!(rec.state.as_str(), "active" | "partial" | "provisional" | "") {
+                continue;
+            }
+            match query_create_time(rec.root.pid) {
+                Some(ct) if ct == rec.root.create_time_ticks => {
+                    if was_provisional {
+                        rec.state = if rec.outcomes.iter().any(|o| o.state == "failed") {
+                            "partial".to_string()
+                        } else {
+                            "active".to_string()
+                        };
+                        report.promoted_provisionals += 1;
+                    }
+                    report.retained_frozen += 1;
+                }
+                Some(ct) => {
+                    rec.state = "identity_mismatch".to_string();
+                    report.identity_mismatches.push(format!(
+                        "op={} alert={} pid={} expected_ct={} actual_ct={}",
+                        rec.operation_id, rec.alert_id, rec.root.pid, rec.root.create_time_ticks, ct
+                    ));
+                }
+                None => {
+                    rec.state = "exited".to_string();
+                    report.pruned_exited += 1;
+                }
+            }
+        }
+        self.version = FREEZE_STATE_VERSION;
+        report
+    }
+}
+
+pub fn begin_provisional_freeze(
+    data_dir: &Path,
+    source: &str,
+    alert_id: Option<&str>,
+    pid: u32,
+    create_time_ticks: u64,
+    exe_path: Option<&str>,
+) -> Result<String, String> {
+    let mut store = load_freeze_state_checked(data_dir)?;
+    let op_id = store.begin_provisional(source, alert_id, pid, create_time_ticks, exe_path);
+    save_freeze_state(data_dir, &store)?;
+    Ok(op_id)
+}
+
+pub fn finalize_freeze_operation(
+    data_dir: &Path,
+    operation_id: &str,
+    alert_id: Option<&str>,
+    descendants: Vec<FrozenProcessIdentity>,
+    outcomes: Vec<FrozenProcessOutcome>,
+    final_state: &str,
+) -> Result<(), String> {
+    let mut store = load_freeze_state_checked(data_dir)?;
+    store.finalize_operation(operation_id, alert_id, descendants, outcomes, final_state);
+    save_freeze_state(data_dir, &store)
+}
+
+pub fn correlate_provisional_freeze_with_alert(
+    data_dir: &Path,
+    pid: u32,
+    create_time_ticks: u64,
+    alert_id: &str,
+) -> bool {
+    let Ok(mut store) = load_freeze_state_checked(data_dir) else {
+        return false;
+    };
+    if store.correlate_alert(pid, create_time_ticks, alert_id) {
+        let _ = save_freeze_state(data_dir, &store);
+        return true;
+    }
+    false
+}
+
+pub fn reconcile_frozen_state_on_startup(data_dir: &Path) -> FreezeReconciliationReport {
+    let mut store = match load_freeze_state_checked(data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            return FreezeReconciliationReport {
+                corrupt_error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+    let report = store.reconcile_with(|pid| {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let ct = crate::attribution::query_handle_create_time(h);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        ct
+    });
+    let _ = save_freeze_state(data_dir, &store);
+    report
+}
+
+/// Releases ONLY Win-Tripwire-owned containment (identity-verified frozen processes + owned WFP filter keys).
+/// Used on clean administrator stop and by elevated `wtw recovery --release`.
+/// Never calls unrestricted `release_all_wfp_filters()` and never touches mismatched/reused PIDs.
+pub fn release_owned_containment_with<R, D>(
+    data_dir: &Path,
+    mut resume_fn: R,
+    mut delete_wfp_key_fn: D,
+) -> ContainmentReleaseReport
+where
+    R: FnMut(u32, u64) -> Result<bool, String>,
+    D: FnMut(&str) -> Result<(), String>,
+{
+    let mut report = ContainmentReleaseReport::default();
+
+    match load_freeze_state_checked(data_dir) {
+        Ok(mut fstore) => {
+            for rec in &mut fstore.records {
+                if !matches!(rec.state.as_str(), "active" | "partial" | "provisional" | "") {
+                    continue;
+                }
+                if rec.root.pid <= 4 || rec.root.create_time_ticks == 0 {
+                    report.resume_errors.push(format!(
+                        "Ambiguous freeze record op={} alert={} pid={}: missing verified root CreateTime; preserving containment",
+                        rec.operation_id, rec.alert_id, rec.root.pid
+                    ));
+                    continue;
+                }
+
+                let mut rec_had_error = false;
+                let mut rec_had_mismatch = false;
+
+                match resume_fn(rec.root.pid, rec.root.create_time_ticks) {
+                    Ok(true) => {
+                        report.resumed_pids.push(rec.root.pid);
+                        for o in &mut rec.outcomes {
+                            if o.is_root && o.pid == rec.root.pid {
+                                o.state = "released".to_string();
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        report.skipped_exited_pids.push(rec.root.pid);
+                        for o in &mut rec.outcomes {
+                            if o.is_root && o.pid == rec.root.pid {
+                                o.state = "exited".to_string();
+                            }
+                        }
+                    }
+                    Err(e) if e.contains("CreateTime mismatch") => {
+                        rec_had_mismatch = true;
+                        rec_had_error = true;
+                        report.refused_mismatch_pids.push(rec.root.pid);
+                        report.resume_errors.push(e);
+                    }
+                    Err(e) => {
+                        rec_had_error = true;
+                        report.resume_errors.push(e);
+                    }
+                }
+
+                // Collect ONLY explicitly persisted, suspended descendant identities.
+                // Never guess or enumerate children by creation-time ordering.
+                let mut owned_desc: Vec<(u32, u64)> = Vec::new();
+                for d in &rec.descendants {
+                    let pair = (d.pid, d.create_time_ticks);
+                    if !owned_desc.contains(&pair) {
+                        owned_desc.push(pair);
+                    }
+                }
+                for o in &rec.outcomes {
+                    if !o.is_root && o.state == "suspended" {
+                        let pair = (o.pid, o.create_time_ticks);
+                        if !owned_desc.contains(&pair) {
+                            owned_desc.push(pair);
+                        }
+                    }
+                }
+
+                for (dpid, dct) in owned_desc {
+                    if dpid <= 4 || dct == 0 {
+                        rec_had_error = true;
+                        report.resume_errors.push(format!(
+                            "Ambiguous descendant identity op={} alert={} pid={dpid}: missing CreateTime; preserving containment",
+                            rec.operation_id, rec.alert_id
+                        ));
+                        continue;
+                    }
+                    match resume_fn(dpid, dct) {
+                        Ok(true) => {
+                            report.resumed_pids.push(dpid);
+                            for o in &mut rec.outcomes {
+                                if !o.is_root && o.pid == dpid && o.create_time_ticks == dct {
+                                    o.state = "released".to_string();
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            report.skipped_exited_pids.push(dpid);
+                            for o in &mut rec.outcomes {
+                                if !o.is_root && o.pid == dpid && o.create_time_ticks == dct {
+                                    o.state = "exited".to_string();
+                                }
+                            }
+                        }
+                        Err(e) if e.contains("CreateTime mismatch") => {
+                            rec_had_mismatch = true;
+                            rec_had_error = true;
+                            report.refused_mismatch_pids.push(dpid);
+                            report.resume_errors.push(e);
+                            for o in &mut rec.outcomes {
+                                if !o.is_root && o.pid == dpid && o.create_time_ticks == dct {
+                                    o.state = "identity_mismatch".to_string();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            rec_had_error = true;
+                            report.resume_errors.push(e);
+                        }
+                    }
+                }
+
+                if rec_had_mismatch {
+                    rec.state = "identity_mismatch".to_string();
+                } else if rec_had_error {
+                    rec.state = "partial".to_string();
+                } else if report.resumed_pids.contains(&rec.root.pid) {
+                    rec.state = "released".to_string();
+                } else {
+                    rec.state = "exited".to_string();
+                }
+            }
+            if let Err(e) = save_freeze_state(data_dir, &fstore) {
+                report.resume_errors.push(e);
+            }
+        }
+        Err(e) => report.corrupt_state_errors.push(e),
+    }
+
+    match load_wfp_state_checked(data_dir) {
+        Ok(mut wstore) => {
+            let mut remaining = Vec::new();
+            for rec in wstore.records.drain(..) {
+                let mut kept_keys = Vec::new();
+                for key in rec.filter_keys {
+                    match delete_wfp_key_fn(&key) {
+                        Ok(()) => report.deleted_wfp_filter_keys.push(key),
+                        Err(e) => {
+                            report.wfp_errors.push(format!("{key}: {e}"));
+                            kept_keys.push(key);
+                        }
+                    }
+                }
+                if !kept_keys.is_empty() {
+                    remaining.push(WfpOwnershipRecord {
+                        filter_keys: kept_keys,
+                        ..rec
+                    });
+                }
+            }
+            wstore.records = remaining;
+            if let Err(e) = save_wfp_state(data_dir, &wstore) {
+                report.wfp_errors.push(e);
+            }
+        }
+        Err(e) => report.corrupt_state_errors.push(e),
+    }
+
+    report
+}
+
+pub fn release_owned_containment(data_dir: &Path) -> ContainmentReleaseReport {
+    if cfg!(test) {
+        return release_owned_containment_with(data_dir, |_pid, _ct| Ok(false), |_key| Ok(()));
+    }
+    let mut engine = HANDLE::default();
+    let engine_opened = unsafe { FwpmEngineOpen0(PCWSTR::null(), 10, None, None, &mut engine) } == 0;
+    let report = release_owned_containment_with(
+        data_dir,
+        resume_single_verified_process,
+        |key| {
+            if !engine_opened {
+                return Err("FwpmEngineOpen0 failed during owned WFP release".to_string());
+            }
+            wfp_delete_filter_by_key_str(engine, key)
+        },
+    );
+    if engine_opened {
+        unsafe {
+            let _ = FwpmEngineClose0(engine);
+        }
+    }
+    report
+}
+
 pub fn apply_active_response(
     alert: &mut AlertRecord,
     cfg: &AgentConfig,
@@ -2249,6 +3419,35 @@ pub fn apply_active_response_with_state(
     );
 }
 
+fn record_freeze_outcome(
+    alert: &mut AlertRecord,
+    offset_ms: u64,
+    step_label: String,
+    debug_dir: Option<&Path>,
+    log_prefix: &str,
+    flight_recorder: &Arc<Mutex<FlightRecorder>>,
+) {
+    alert.verdict = "frozen".to_string();
+    alert.timeline.push(TimelineStep { offset_ms, label: step_label });
+    if !alert.summary.contains("Frozen") {
+        alert.summary = format!("{} Action: Frozen.", alert.summary.trim_end_matches('.'));
+    }
+    let exe_label = alert
+        .process
+        .verified_exe_path
+        .as_deref()
+        .unwrap_or(&alert.process.event_process_name);
+    if let Some(dd) = debug_dir {
+        append_debug_log(
+            dd,
+            &format!("{log_prefix} pid={} exe={exe_label} decoy={}", alert.process.pid, alert.decoy_path),
+        );
+    }
+    if let Ok(mut fr) = flight_recorder.lock() {
+        fr.record("process_frozen", alert.process.pid, exe_label, &alert.decoy_path);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_active_response_with<F, N>(
     alert: &mut AlertRecord,
@@ -2271,102 +3470,155 @@ fn apply_active_response_with<F, N>(
     }
 
     let risk = alert.threat.as_ref().map(|t| t.risk_score).unwrap_or(20);
-    let exe = alert.process.verified_exe_path.as_deref();
-    if should_freeze_for_config(
-        cfg,
-        alert.pid_identity_confirmed,
-        alert.process.pid,
-        exe,
-        std::process::id(),
-        risk,
-    ) {
+    let should_freeze = {
+        let exe = alert.process.verified_exe_path.as_deref();
+        should_freeze_for_config(
+            cfg,
+            alert.pid_identity_confirmed,
+            alert.process.pid,
+            exe,
+            std::process::id(),
+            risk,
+        )
+    };
+    if should_freeze {
         if already_frozen {
-            alert.verdict = "frozen".to_string();
-            alert.timeline.push(TimelineStep {
-                offset_ms: 8,
-                label: format!(
+            if let (Some(dd), Some(ct)) = (debug_dir, alert.process.create_time_ticks) {
+                let _ = correlate_provisional_freeze_with_alert(
+                    dd,
+                    alert.process.pid,
+                    ct,
+                    &alert.alert_id,
+                );
+            }
+            record_freeze_outcome(
+                alert,
+                8,
+                format!(
                     "Process tree PID {} frozen pre-ACK on Oplock break (before first read)",
                     alert.process.pid
                 ),
-            });
-            if !alert.summary.contains("Frozen") {
-                alert.summary = format!("{} Action: Frozen.", alert.summary.trim_end_matches('.'));
-            }
-            if let Some(dd) = debug_dir {
-                append_debug_log(
-                    dd,
-                    &format!(
-                        "freeze_ok pre_ack=true pid={} exe={} decoy={}",
-                        alert.process.pid,
-                        exe.unwrap_or(&alert.process.event_process_name),
-                        alert.decoy_path
-                    ),
-                );
-            }
-            if let Ok(mut fr) = flight_recorder.lock() {
-                fr.record(
-                    "process_frozen",
-                    alert.process.pid,
-                    exe.unwrap_or(&alert.process.event_process_name),
-                    &alert.decoy_path,
-                );
-            }
+                debug_dir,
+                "freeze_ok pre_ack=true",
+                flight_recorder,
+            );
         } else if let Some(ct) = alert.process.create_time_ticks {
-            match suspend_fn(alert.process.pid, ct) {
-                Ok(()) => {
-                    alert.verdict = "frozen".to_string();
-                    alert.timeline.push(TimelineStep {
-                        offset_ms: 60,
-                        label: format!(
-                            "Process PID {} suspended via NtSuspendProcess (PID+CreateTime verified)",
-                            alert.process.pid
-                        ),
-                    });
-                    if !alert.summary.contains("Frozen") {
-                        alert.summary = format!("{} Action: Frozen.", alert.summary.trim_end_matches('.'));
-                    }
-                    if let Some(dd) = debug_dir {
+            let op_id = if let Some(dd) = debug_dir {
+                match begin_provisional_freeze(
+                    dd,
+                    "post_ack_auto",
+                    Some(&alert.alert_id),
+                    alert.process.pid,
+                    ct,
+                    alert.process.verified_exe_path.as_deref(),
+                ) {
+                    Ok(id) => Some(id),
+                    Err(err) => {
+                        let msg = format!(
+                            "Freeze aborted: durable ownership state could not be persisted ({err})"
+                        );
+                        alert.timeline.push(TimelineStep {
+                            offset_ms: 60,
+                            label: msg.clone(),
+                        });
+                        let exe_label = alert
+                            .process
+                            .verified_exe_path
+                            .as_deref()
+                            .unwrap_or(&alert.process.event_process_name);
                         append_debug_log(
                             dd,
                             &format!(
-                                "freeze_ok pid={} exe={} decoy={}",
+                                "freeze_aborted_no_durable_state pid={} exe={exe_label} err={err}",
                                 alert.process.pid,
-                                exe.unwrap_or(&alert.process.event_process_name),
-                                alert.decoy_path
                             ),
                         );
-                    }
-                    if let Ok(mut fr) = flight_recorder.lock() {
-                        fr.record(
-                            "process_frozen",
-                            alert.process.pid,
-                            exe.unwrap_or(&alert.process.event_process_name),
-                            &alert.decoy_path,
-                        );
+                        if let Ok(mut fr) = flight_recorder.lock() {
+                            fr.record("freeze_failed", alert.process.pid, exe_label, msg);
+                        }
+                        return;
                     }
                 }
+            } else {
+                None
+            };
+            match suspend_fn(alert.process.pid, ct) {
+                Ok(()) => {
+                    if let (Some(dd), Some(oid)) = (debug_dir, op_id.as_deref()) {
+                        if let Err(fe) = finalize_freeze_operation(
+                            dd,
+                            oid,
+                            Some(&alert.alert_id),
+                            Vec::new(),
+                            vec![FrozenProcessOutcome {
+                                pid: alert.process.pid,
+                                create_time_ticks: ct,
+                                exe_path: alert.process.verified_exe_path.clone(),
+                                is_root: true,
+                                state: "suspended".to_string(),
+                                error: None,
+                            }],
+                            "active",
+                        ) {
+                            append_debug_log(
+                                dd,
+                                &format!(
+                                    "freeze_finalize_failed_provisional_retained pid={} op={oid} err={fe}",
+                                    alert.process.pid
+                                ),
+                            );
+                        }
+                    }
+                    record_freeze_outcome(
+                        alert,
+                        60,
+                        format!(
+                            "Process PID {} suspended via NtSuspendProcess (PID+CreateTime verified)",
+                            alert.process.pid
+                        ),
+                        debug_dir,
+                        "freeze_ok",
+                        flight_recorder,
+                    );
+                }
                 Err(err) => {
+                    if let (Some(dd), Some(oid)) = (debug_dir, op_id.as_deref()) {
+                        let _ = finalize_freeze_operation(
+                            dd,
+                            oid,
+                            Some(&alert.alert_id),
+                            Vec::new(),
+                            vec![FrozenProcessOutcome {
+                                pid: alert.process.pid,
+                                create_time_ticks: ct,
+                                exe_path: alert.process.verified_exe_path.clone(),
+                                is_root: true,
+                                state: "failed".to_string(),
+                                error: Some(err.clone()),
+                            }],
+                            "failed",
+                        );
+                    }
                     alert.timeline.push(TimelineStep {
                         offset_ms: 60,
                         label: format!("Freeze skipped: {err}"),
                     });
+                    let exe_label = alert
+                        .process
+                        .verified_exe_path
+                        .as_deref()
+                        .unwrap_or(&alert.process.event_process_name);
                     if let Some(dd) = debug_dir {
                         append_debug_log(
                             dd,
                             &format!(
-                                "freeze_failed pid={} exe={} err={err}",
+                                "freeze_failed pid={} exe={exe_label} err={err}",
                                 alert.process.pid,
-                                exe.unwrap_or(&alert.process.event_process_name),
                             ),
                         );
                     }
                     if let Ok(mut fr) = flight_recorder.lock() {
-                        fr.record(
-                            "freeze_failed",
-                            alert.process.pid,
-                            exe.unwrap_or(&alert.process.event_process_name),
-                            err,
-                        );
+                        fr.record("freeze_failed", alert.process.pid, exe_label, err);
                     }
                 }
             }
@@ -2377,6 +3629,8 @@ fn apply_active_response_with<F, N>(
             );
         }
     }
+
+    let exe = alert.process.verified_exe_path.as_deref();
 
     if should_cut_network_for_config(cfg, alert.pid_identity_confirmed, exe, risk) {
         if let Some(exe_str) = exe {
@@ -2692,6 +3946,18 @@ mod tests {
         };
 
         let mut alert_only = alert.clone();
+        let cfg_instant = AgentConfig {
+            instant_freeze_enabled: true,
+            ..Default::default()
+        };
+        assert!(should_freeze_for_config(
+            &cfg_instant,
+            true,
+            2222,
+            Some(r"C:\Users\demo\AppData\Local\Temp\stealer.exe"),
+            9000,
+            20
+        ));
         let cfg_alert_only = AgentConfig::default();
         apply_active_response_with(
             &mut alert_only,
@@ -2845,16 +4111,777 @@ mod tests {
     }
 
     #[test]
-    fn escapes_xml_and_encodes_toast_script_safely() {
-        assert_eq!(
-            escape_xml("<img src=x & 'quoted'>"),
-            "&lt;img src=x &amp; &apos;quoted&apos;&gt;"
+    fn terminates_suspended_and_already_exited_child_cleanly_without_access_denied() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn temporary cmd child");
+        let pid = child.id();
+        let attr = crate::attribution::attribute_process(pid, "cmd.exe", None);
+        let ctime = attr.create_time_ticks.expect("spawned child has CreateTime");
+
+        // Freeze child first via NtSuspendProcess, then terminate via terminate_verified_process.
+        let frozen = suspend_verified_process_tree(pid, ctime).expect("suspend child tree");
+        assert!(!frozen.is_empty());
+
+        let killed = terminate_verified_process(pid, Some(ctime), attr.verified_exe_path.as_deref())
+            .expect("terminating suspended child must not return Access is denied");
+        assert!(killed);
+        let _ = child.wait();
+
+        // Re-terminating an already-exited PID must return Ok(false), never an Access denied error.
+        let after_exit = terminate_verified_process(pid, Some(ctime), None)
+            .expect("already-exited PID must return Ok(false)");
+        assert!(!after_exit);
+    }
+
+    #[test]
+    fn fresh_install_defaults_and_legacy_migration_preserve_trap_preferences() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wtw_cfg_defaults_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create isolated temp dir");
+
+        // 1. Fresh install (missing config file) enables clipboard + miner without enabling instant freeze.
+        let fresh = load_config(&tmp);
+        assert!(fresh.clipboard_bait_enabled);
+        assert!(fresh.miner_trap_enabled);
+        assert!(!fresh.instant_freeze_enabled);
+        assert!(!fresh.canary_tokens_enabled);
+
+        // 2. Explicit false values survive save & reload.
+        let mut disabled = fresh.clone();
+        disabled.clipboard_bait_enabled = false;
+        disabled.miner_trap_enabled = false;
+        save_config(&tmp, &disabled).expect("save disabled config");
+        let reloaded_off = load_config(&tmp);
+        assert!(!reloaded_off.clipboard_bait_enabled);
+        assert!(!reloaded_off.miner_trap_enabled);
+
+        // 3. Explicit true values survive save & reload.
+        let mut enabled = reloaded_off.clone();
+        enabled.clipboard_bait_enabled = true;
+        enabled.miner_trap_enabled = true;
+        save_config(&tmp, &enabled).expect("save enabled config");
+        let reloaded_on = load_config(&tmp);
+        assert!(reloaded_on.clipboard_bait_enabled);
+        assert!(reloaded_on.miner_trap_enabled);
+
+        // 4. Legacy config missing both fields keeps them false (never silently flips ON).
+        let legacy_json = r#"{"protection_tier":"alert_only","instant_freeze_enabled":false}"#;
+        fs::write(config_file_path(&tmp), legacy_json).expect("write legacy config");
+        let legacy_loaded = load_config(&tmp);
+        assert!(!legacy_loaded.clipboard_bait_enabled);
+        assert!(!legacy_loaded.miner_trap_enabled);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wfp_two_incidents_isolated_release_a_leaves_b_active() {
+        use std::cell::RefCell;
+        let mut store = WfpOwnershipStore::default();
+        let active_keys: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+
+        let cut_a = store
+            .cut_incident(
+                "inc-a",
+                r"C:\Temp\evil_a.exe",
+                |_layer, _exe, key| {
+                    active_keys.borrow_mut().insert(key.to_string());
+                    Ok(1)
+                },
+                |key| {
+                    active_keys.borrow_mut().remove(key);
+                    Ok(())
+                },
+            )
+            .expect("cut A");
+        let cut_b = store
+            .cut_incident(
+                "inc-b",
+                r"C:\Temp\evil_b.exe",
+                |_layer, _exe, key| {
+                    active_keys.borrow_mut().insert(key.to_string());
+                    Ok(2)
+                },
+                |key| {
+                    active_keys.borrow_mut().remove(key);
+                    Ok(())
+                },
+            )
+            .expect("cut B");
+
+        assert_eq!(cut_a.filter_keys.len(), 2);
+        assert_eq!(cut_b.filter_keys.len(), 2);
+        assert_eq!(active_keys.borrow().len(), 4);
+
+        let rel_a = store
+            .release_incident("inc-a", |key| {
+                active_keys.borrow_mut().remove(key);
+                Ok(())
+            })
+            .expect("release A");
+        assert_eq!(rel_a.deleted_filter_keys.len(), 2);
+        assert!(rel_a.kept_shared_for_incidents.is_empty());
+        // B's filters MUST still be active.
+        for key in &cut_b.filter_keys {
+            assert!(active_keys.borrow().contains(key));
+        }
+        assert_eq!(store.records.len(), 1);
+        assert_eq!(store.records[0].incident_ids, vec!["inc-b"]);
+    }
+
+    #[test]
+    fn wfp_same_target_deduplication_prevents_premature_release() {
+        use std::cell::RefCell;
+        let mut store = WfpOwnershipStore::default();
+        let active_keys: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+
+        let cut_a = store
+            .cut_incident(
+                "inc-a",
+                r"C:\Temp\shared.exe",
+                |_layer, _exe, key| {
+                    active_keys.borrow_mut().insert(key.to_string());
+                    Ok(10)
+                },
+                |key| {
+                    active_keys.borrow_mut().remove(key);
+                    Ok(())
+                },
+            )
+            .expect("cut A");
+        let cut_b = store
+            .cut_incident(
+                "inc-b",
+                r"c:\temp\shared.exe",
+                |_layer, _exe, _key| panic!("should reuse existing target filters"),
+                |_key| Ok(()),
+            )
+            .expect("cut B");
+
+        assert!(cut_b.reused_existing);
+        assert_eq!(cut_a.filter_keys, cut_b.filter_keys);
+        assert_eq!(active_keys.borrow().len(), 2);
+
+        let rel_a = store
+            .release_incident("inc-a", |key| {
+                active_keys.borrow_mut().remove(key);
+                Ok(())
+            })
+            .expect("release A");
+        assert!(rel_a.deleted_filter_keys.is_empty());
+        assert_eq!(rel_a.kept_shared_for_incidents, vec!["inc-b"]);
+        assert_eq!(active_keys.borrow().len(), 2);
+
+        let rel_b = store
+            .release_incident("inc-b", |key| {
+                active_keys.borrow_mut().remove(key);
+                Ok(())
+            })
+            .expect("release B");
+        assert_eq!(rel_b.deleted_filter_keys.len(), 2);
+        assert!(active_keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn wfp_partial_layer_failure_rolls_back_and_errors() {
+        use std::cell::RefCell;
+        for fail_layer in [WfpFilterLayer::Ipv4, WfpFilterLayer::Ipv6] {
+            let mut store = WfpOwnershipStore::default();
+            let active_keys: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+            let res = store.cut_incident(
+                "inc-partial",
+                r"C:\Temp\partial.exe",
+                |layer, _exe, key| {
+                    if layer == fail_layer {
+                        Err("simulated layer error".to_string())
+                    } else {
+                        active_keys.borrow_mut().insert(key.to_string());
+                        Ok(99)
+                    }
+                },
+                |key| {
+                    active_keys.borrow_mut().remove(key);
+                    Ok(())
+                },
+            );
+            assert!(res.is_err(), "partial failure must not report full success");
+            let err = res.unwrap_err();
+            assert_eq!(err.failed_layers, vec![fail_layer.as_str()]);
+            assert_eq!(err.rolled_back_keys.len(), 1);
+            assert!(active_keys.borrow().is_empty(), "companion layer must be rolled back");
+            assert!(store.records.is_empty());
+        }
+    }
+
+    #[test]
+    fn wfp_restart_reconciliation_merges_duplicates_without_orphans() {
+        let mut store = WfpOwnershipStore {
+            version: 0,
+            records: vec![
+                WfpOwnershipRecord {
+                    target_exe_norm: r"c:\temp\dup.exe".into(),
+                    target_exe: r"C:\Temp\dup.exe".into(),
+                    incident_ids: vec!["inc-1".into()],
+                    filter_keys: vec!["k1".into(), "k2".into()],
+                    filter_ids: vec![1, 2],
+                    created_at_unix: 1,
+                    partial: false,
+                    failed_layers: vec![],
+                },
+                WfpOwnershipRecord {
+                    target_exe_norm: r"c:\temp\dup.exe".into(),
+                    target_exe: r"C:\Temp\dup.exe".into(),
+                    incident_ids: vec!["inc-1".into(), "inc-2".into()],
+                    filter_keys: vec!["k2".into(), "k3".into()],
+                    filter_ids: vec![2, 3],
+                    created_at_unix: 2,
+                    partial: false,
+                    failed_layers: vec![],
+                },
+                WfpOwnershipRecord {
+                    target_exe_norm: r"c:\temp\empty.exe".into(),
+                    target_exe: r"C:\Temp\empty.exe".into(),
+                    incident_ids: vec![],
+                    filter_keys: vec![],
+                    filter_ids: vec![],
+                    created_at_unix: 3,
+                    partial: false,
+                    failed_layers: vec![],
+                },
+            ],
+        };
+        let summary = store.reconcile();
+        assert_eq!(summary.merged_duplicates, 1);
+        assert_eq!(summary.pruned_empty_records, 1);
+        assert_eq!(summary.remaining_records, 1);
+        assert_eq!(store.records[0].incident_ids, vec!["inc-1", "inc-2"]);
+        assert_eq!(store.records[0].filter_keys, vec!["k1", "k2", "k3"]);
+    }
+
+    #[test]
+    fn protected_process_verifies_canonical_full_path_not_basename() {
+        let sys = SystemPrefixes {
+            windows_dir: r"c:\windows".to_string(),
+            program_files: r"c:\program files".to_string(),
+            program_data: r"c:\programdata".to_string(),
+        };
+        // Genuine protected OS binaries remain protected.
+        assert!(is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Windows\System32\svchost.exe"),
+            9999,
+            &sys
+        ));
+        assert!(is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Windows\explorer.exe"),
+            9999,
+            &sys
+        ));
+        assert!(is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.24090.11-0\MsMpEng.exe"),
+            9999,
+            &sys
+        ));
+        // PID <= 4 and self-PID safeguards remain active.
+        assert!(is_protected_process_with_prefixes(4, None, 9999, &sys));
+        assert!(is_protected_process_with_prefixes(9999, Some(r"C:\Temp\evil.exe"), 9999, &sys));
+        // Spoofed same-named binaries in user-writable folders MUST NOT inherit protection.
+        assert!(!is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Users\alice\AppData\Local\Temp\explorer.exe"),
+            9999,
+            &sys
+        ));
+        assert!(!is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Users\alice\Downloads\svchost.exe"),
+            9999,
+            &sys
+        ));
+        assert!(!is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Temp\msmpeng.exe"),
+            9999,
+            &sys
+        ));
+        assert!(!is_protected_process_with_prefixes(
+            1234,
+            Some(r"C:\Users\alice\Temp\tripwire-agent.exe"),
+            9999,
+            &sys
+        ));
+    }
+
+    #[test]
+    fn freeze_state_reconciliation_never_blindly_resumes_reused_pids() {
+        let mut store = FreezeStateStore::default();
+        store.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-1001".into(),
+            alert_id: "still-frozen".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 1001,
+                create_time_ticks: 500,
+                exe_path: Some(r"C:\Temp\a.exe".into()),
+                is_root: true,
+            },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 10,
+            state: "active".into(),
+        });
+        store.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-1002".into(),
+            alert_id: "exited".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 1002,
+                create_time_ticks: 600,
+                exe_path: None,
+                is_root: true,
+            },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 10,
+            state: "active".into(),
+        });
+        store.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-1003".into(),
+            alert_id: "reused-pid".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 1003,
+                create_time_ticks: 700,
+                exe_path: None,
+                is_root: true,
+            },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 10,
+            state: "active".into(),
+        });
+
+        let report = store.reconcile_with(|pid| match pid {
+            1001 => Some(500),
+            1002 => None,
+            1003 => Some(999),
+            _ => None,
+        });
+        assert_eq!(report.retained_frozen, 1);
+        assert_eq!(report.pruned_exited, 1);
+        assert_eq!(report.identity_mismatches.len(), 1);
+        assert_eq!(store.records[0].state, "active");
+        assert_eq!(store.records[1].state, "exited");
+        assert_eq!(store.records[2].state, "identity_mismatch");
+    }
+
+    #[test]
+    fn freeze_pre_ack_orphan_provisional_reconciles_conservatively() {
+        let mut store = FreezeStateStore::default();
+        let op_id = store.begin_provisional("pre_ack_auto", None, 2001, 777, Some(r"C:\Temp\x.exe"));
+        assert!(!op_id.is_empty());
+        assert_eq!(store.records[0].state, "provisional");
+        assert!(store.records[0].provisional);
+
+        let report = store.reconcile_with(|pid| if pid == 2001 { Some(777) } else { None });
+        assert_eq!(report.promoted_provisionals, 1);
+        assert_eq!(report.retained_frozen, 1);
+        assert_eq!(store.records[0].state, "active");
+    }
+
+    #[test]
+    fn freeze_correlates_provisional_with_later_alert_by_pid_and_createtime() {
+        let mut store = FreezeStateStore::default();
+        store.begin_provisional("pre_ack_auto", None, 3001, 888, Some(r"C:\Temp\y.exe"));
+        // Wrong CreateTime MUST NOT correlate even if PID matches.
+        assert!(!store.correlate_alert(3001, 999, "alert-wrong"));
+        assert!(store.records[0].alert_id.is_empty());
+        // Matching (PID + CreateTime) correlates cleanly without duplicating records.
+        assert!(store.correlate_alert(3001, 888, "alert-exact"));
+        assert_eq!(store.records.len(), 1);
+        assert_eq!(store.records[0].alert_id, "alert-exact");
+        assert!(!store.records[0].provisional);
+    }
+
+    #[test]
+    fn freeze_ordinary_auto_response_persists_once_without_duplicating_pre_ack() {
+        let tmp = env::temp_dir().join(format!("wtw_fix2_auto_freeze_{}", next_alert_id_uuidv7()));
+        fs::create_dir_all(&tmp).unwrap();
+        let fr = Arc::new(Mutex::new(FlightRecorder::default()));
+        let cfg = AgentConfig {
+            protection_tier: ProtectionTier::Balanced,
+            ..Default::default()
+        };
+
+        let mut alert = AlertRecord {
+            alert_id: "alert-auto-1".into(),
+            decoy_path: r"C:\Users\a\bait.txt".into(),
+            pid_identity_confirmed: true,
+            process: ProcessAttribution {
+                pid: 4001,
+                create_time_ticks: Some(1234),
+                verified_exe_path: Some(r"C:\Temp\stealer.exe".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Ordinary post-ACK auto freeze persists one durable record.
+        apply_active_response_with(
+            &mut alert,
+            &cfg,
+            &fr,
+            None,
+            Some(&tmp),
+            false,
+            |_p, _ct| Ok(()),
+            |_exe| Ok(2),
         );
-        let ps = build_toast_ps_script("Win-Tripwire <Alert>", "C:\\tmp\\a'b&c", true);
-        assert!(ps.contains("scenario=\"urgent\""));
-        assert!(ps.contains("&lt;Alert&gt;"));
-        assert!(ps.contains("a&apos;b&amp;c"));
-        let b64 = encode_base64_utf16le("OK");
-        assert_eq!(b64, "TwBLAA==");
+        let store1 = load_freeze_state_checked(&tmp).expect("valid freeze state");
+        assert_eq!(store1.records.len(), 1);
+        assert_eq!(store1.records[0].alert_id, "alert-auto-1");
+        assert_eq!(store1.records[0].state, "active");
+
+        // 2. If pre-ACK already froze the same PID+CreateTime, post-ACK correlates without duplicating.
+        let mut alert2 = alert.clone();
+        alert2.alert_id = "alert-auto-2".into();
+        apply_active_response_with(
+            &mut alert2,
+            &cfg,
+            &fr,
+            None,
+            Some(&tmp),
+            true,
+            |_p, _ct| panic!("must not re-suspend when already_frozen=true"),
+            |_exe| Ok(2),
+        );
+        let store2 = load_freeze_state_checked(&tmp).expect("valid freeze state");
+        assert_eq!(store2.records.len(), 1);
+        assert_eq!(store2.records[0].alert_id, "alert-auto-2");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clean_stop_releases_only_owned_matching_containment() {
+        let tmp = env::temp_dir().join(format!("wtw_fix2_clean_stop_{}", next_alert_id_uuidv7()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut fstore = FreezeStateStore::default();
+        fstore.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-1".into(),
+            alert_id: "a1".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity { pid: 5001, create_time_ticks: 100, exe_path: None, is_root: true },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 1,
+            state: "active".into(),
+        });
+        fstore.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-2".into(),
+            alert_id: "a2".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity { pid: 5002, create_time_ticks: 200, exe_path: None, is_root: true },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 1,
+            state: "active".into(),
+        });
+        save_freeze_state(&tmp, &fstore).unwrap();
+
+        let mut wstore = WfpOwnershipStore::default();
+        wstore.records.push(WfpOwnershipRecord {
+            target_exe_norm: r"c:\temp\evil.exe".into(),
+            target_exe: r"C:\Temp\evil.exe".into(),
+            incident_ids: vec!["a1".into()],
+            filter_keys: vec!["k1".into(), "k2".into()],
+            filter_ids: vec![1, 2],
+            created_at_unix: 1,
+            partial: false,
+            failed_layers: vec![],
+        });
+        save_wfp_state(&tmp, &wstore).unwrap();
+
+        let report = release_owned_containment_with(
+            &tmp,
+            |pid, ct| match (pid, ct) {
+                (5001, 100) => Ok(true),
+                (5002, 200) => Err("PID 5002 CreateTime mismatch before resume".into()),
+                _ => Ok(false),
+            },
+            |_key| Ok(()),
+        );
+        assert_eq!(report.resumed_pids, vec![5001]);
+        assert_eq!(report.refused_mismatch_pids, vec![5002]);
+        assert_eq!(report.deleted_wfp_filter_keys, vec!["k1", "k2"]);
+
+        let after_f = load_freeze_state_checked(&tmp).unwrap();
+        assert_eq!(after_f.records[0].state, "released");
+        assert_eq!(after_f.records[1].state, "identity_mismatch");
+        let after_w = load_wfp_state_checked(&tmp).unwrap();
+        assert!(after_w.records.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn corrupt_persisted_state_surfaces_health_errors() {
+        let tmp = env::temp_dir().join(format!("wtw_fix2_corrupt_{}", next_alert_id_uuidv7()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("frozen_state.json"), b"{not valid json").unwrap();
+        fs::write(tmp.join("wfp_state.json"), b"[broken").unwrap();
+
+        let errs = check_persisted_state_health(&tmp);
+        assert_eq!(errs.len(), 2);
+        assert!(errs.iter().any(|e| e.contains("Corrupt freeze state")));
+        assert!(errs.iter().any(|e| e.contains("Corrupt WFP state")));
+
+        let rec = reconcile_frozen_state_on_startup(&tmp);
+        assert!(rec.corrupt_error.is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn post_ack_auto_freeze_fails_closed_when_provisional_persistence_fails() {
+        let tmp = env::temp_dir().join(format!("wtw_fix2b_failclosed_{}", next_alert_id_uuidv7()));
+        fs::create_dir_all(&tmp).unwrap();
+        // Inject corrupt freeze state so begin_provisional_freeze MUST fail.
+        fs::write(tmp.join("frozen_state.json"), b"{corrupt json").unwrap();
+
+        let fr = Arc::new(Mutex::new(FlightRecorder::default()));
+        let cfg = AgentConfig {
+            protection_tier: ProtectionTier::Balanced,
+            ..Default::default()
+        };
+        let mut alert = AlertRecord {
+            alert_id: "alert-fail-closed".into(),
+            decoy_path: r"C:\Users\a\bait.txt".into(),
+            pid_identity_confirmed: true,
+            process: ProcessAttribution {
+                pid: 6001,
+                create_time_ticks: Some(4321),
+                verified_exe_path: Some(r"C:\Temp\suspect.exe".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut suspend_invoked = false;
+        apply_active_response_with(
+            &mut alert,
+            &cfg,
+            &fr,
+            None,
+            Some(&tmp),
+            false,
+            |_p, _ct| {
+                suspend_invoked = true;
+                Ok(())
+            },
+            |_exe| Ok(1),
+        );
+        assert!(!suspend_invoked, "suspend_fn MUST NOT run when provisional persistence fails");
+        assert!(alert.timeline.iter().any(|t| t.label.contains("Freeze aborted")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn release_owned_containment_descendant_ownership_and_idempotency() {
+        let tmp = env::temp_dir().join(format!("wtw_fix2b_desc_own_{}", next_alert_id_uuidv7()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut fstore = FreezeStateStore::default();
+        // Incident 1: root + matching suspended descendant + never-suspended child outcome + reused descendant PID.
+        fstore.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-inc1".into(),
+            alert_id: "inc-1".into(),
+            source: "pre_ack_auto".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 7001,
+                create_time_ticks: 100,
+                exe_path: None,
+                is_root: true,
+            },
+            descendants: vec![
+                FrozenProcessIdentity {
+                    pid: 7002,
+                    create_time_ticks: 110,
+                    exe_path: None,
+                    is_root: false,
+                },
+                FrozenProcessIdentity {
+                    pid: 7004,
+                    create_time_ticks: 120,
+                    exe_path: None,
+                    is_root: false,
+                },
+            ],
+            outcomes: vec![
+                FrozenProcessOutcome {
+                    pid: 7001,
+                    create_time_ticks: 100,
+                    exe_path: None,
+                    is_root: true,
+                    state: "suspended".into(),
+                    error: None,
+                },
+                FrozenProcessOutcome {
+                    pid: 7002,
+                    create_time_ticks: 110,
+                    exe_path: None,
+                    is_root: false,
+                    state: "suspended".into(),
+                    error: None,
+                },
+                FrozenProcessOutcome {
+                    pid: 7003,
+                    create_time_ticks: 115,
+                    exe_path: None,
+                    is_root: false,
+                    state: "skipped_protected".into(),
+                    error: None,
+                },
+                FrozenProcessOutcome {
+                    pid: 7004,
+                    create_time_ticks: 120,
+                    exe_path: None,
+                    is_root: false,
+                    state: "suspended".into(),
+                    error: None,
+                },
+            ],
+            frozen_at_unix: 10,
+            state: "active".into(),
+        });
+        // Incident 2: ambiguous legacy record with missing root CreateTime (0).
+        fstore.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-ambig".into(),
+            alert_id: "inc-ambig".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 8001,
+                create_time_ticks: 0,
+                exe_path: None,
+                is_root: true,
+            },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 10,
+            state: "active".into(),
+        });
+        // Incident 3: already-released record (must remain untouched / idempotent).
+        fstore.record_frozen(FrozenIncidentRecord {
+            operation_id: "op-other-done".into(),
+            alert_id: "inc-other-done".into(),
+            source: "manual_ipc".into(),
+            provisional: false,
+            root: FrozenProcessIdentity {
+                pid: 9001,
+                create_time_ticks: 900,
+                exe_path: None,
+                is_root: true,
+            },
+            descendants: vec![],
+            outcomes: vec![],
+            frozen_at_unix: 10,
+            state: "released".into(),
+        });
+        save_freeze_state(&tmp, &fstore).unwrap();
+
+        let mut wstore = WfpOwnershipStore::default();
+        wstore.records.push(WfpOwnershipRecord {
+            target_exe_norm: r"c:\temp\a.exe".into(),
+            target_exe: r"C:\Temp\a.exe".into(),
+            incident_ids: vec!["inc-1".into()],
+            filter_keys: vec!["k-inc1".into()],
+            filter_ids: vec![10],
+            created_at_unix: 10,
+            partial: false,
+            failed_layers: vec![],
+        });
+        wstore.records.push(WfpOwnershipRecord {
+            target_exe_norm: r"c:\temp\b.exe".into(),
+            target_exe: r"C:\Temp\b.exe".into(),
+            incident_ids: vec!["inc-2".into()],
+            filter_keys: vec!["k-inc2".into()],
+            filter_ids: vec![20],
+            created_at_unix: 10,
+            partial: false,
+            failed_layers: vec![],
+        });
+        save_wfp_state(&tmp, &wstore).unwrap();
+
+        let mut touched_pids = Vec::new();
+        let report1 = release_owned_containment_with(
+            &tmp,
+            |pid, ct| {
+                touched_pids.push((pid, ct));
+                match (pid, ct) {
+                    (7001, 100) => Ok(true),
+                    (7002, 110) => Ok(true),
+                    (7004, 120) => Err("PID 7004 CreateTime mismatch before resume".into()),
+                    _ => Ok(false),
+                }
+            },
+            |key| {
+                if key == "k-inc2" {
+                    Err("owned by active inc-2".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        // Recorded matching root & descendant resumed.
+        assert_eq!(report1.resumed_pids, vec![7001, 7002]);
+        // Reused descendant PID refused.
+        assert_eq!(report1.refused_mismatch_pids, vec![7004]);
+        // Non-owned/skipped child 7003 and already-released 9001 and ambiguous 8001 were NEVER passed to resume_fn.
+        assert!(!touched_pids.iter().any(|(p, _)| *p == 7003 || *p == 8001 || *p == 9001));
+        // Ambiguous record reported.
+        assert!(report1.resume_errors.iter().any(|e| e.contains("Ambiguous freeze record")));
+        // Inc-1 WFP key deleted; inc-2 WFP key preserved.
+        assert_eq!(report1.deleted_wfp_filter_keys, vec!["k-inc1"]);
+        assert_eq!(report1.wfp_errors.len(), 1);
+
+        let after1 = load_freeze_state_checked(&tmp).unwrap();
+        assert_eq!(after1.records[0].state, "identity_mismatch");
+        assert_eq!(after1.records[1].state, "active"); // ambiguous preserved
+        assert_eq!(after1.records[2].state, "released");
+        let after_w1 = load_wfp_state_checked(&tmp).unwrap();
+        assert_eq!(after_w1.records.len(), 1);
+        assert_eq!(after_w1.records[0].filter_keys, vec!["k-inc2"]);
+
+        // Repeated recovery is idempotent: inc-1 (identity_mismatch) is not retried.
+        let mut touched2 = Vec::new();
+        let report2 = release_owned_containment_with(
+            &tmp,
+            |pid, ct| {
+                touched2.push((pid, ct));
+                Ok(true)
+            },
+            |_key| Err("still active".into()),
+        );
+        assert!(touched2.is_empty());
+        assert!(report2.resumed_pids.is_empty());
+        assert!(report2.resume_errors.iter().any(|e| e.contains("Ambiguous freeze record")));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

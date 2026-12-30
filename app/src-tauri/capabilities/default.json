@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Win-Tripwire desktop main window permissions",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "updater:default", "process:default"]
 }

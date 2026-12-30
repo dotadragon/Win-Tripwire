@@ -1,5 +1,11 @@
 $ErrorActionPreference = "Stop"
 
+$isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Error "Run this script from an Administrator PowerShell (required to read C:\ProgramData\win-tripwire and Security audit SACLs)."
+    exit 1
+}
+
 $repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $relExe = Join-Path $repoRoot "agent\target\release\tripwire-agent.exe"
 $binExe = Join-Path $repoRoot "bin\tripwire-agent.exe"
@@ -16,12 +22,6 @@ if (Test-Path $manifestPath) {
 }
 if (-not $envDecoy) {
     $envDecoy = Join-Path $env:USERPROFILE "Documents\.env.backup"
-}
-
-$isAdmin = ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Write-Error "Run this script from an Administrator PowerShell (required to read C:\ProgramData\win-tripwire and Security audit SACLs)."
-    exit 1
 }
 
 $svc = Get-CimInstance Win32_Service -Filter "Name='WinTripwire'" -ErrorAction SilentlyContinue

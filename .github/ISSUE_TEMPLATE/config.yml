@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/dotadragon/Win-Tripwire/security/advisories/new
+    about: Privately report security vulnerabilities under our Security Policy (do not open public issues).
+  - name: Documentation & Threat Model
+    url: https://github.com/dotadragon/Win-Tripwire#threat-model--limitations-what-it-cannot-catch
+    about: Review architecture boundaries and what user-mode deception cannot catch before filing an issue.

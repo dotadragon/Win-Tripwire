@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in Win-Tripwire (agent, Tauri desktop UI, installer, or WTW CLI)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected security vulnerabilities (privilege escalation, IPC bypass, or RCE), **do not open a public issue** — report privately via [Security Advisories](https://github.com/dotadragon/Win-Tripwire/security/advisories/new).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Windows Service / Agent (`tripwire-agent.exe`)
+        - Desktop GUI (`Win-Tripwire.exe`)
+        - Terminal CLI (`wtw.exe`)
+        - Installer / Uninstaller (`Win-Tripwire-Setup.exe`)
+        - Documentation / Accessibility
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Win-Tripwire Version & Windows Build
+      placeholder: "e.g., v0.1.0 on Windows 11 24H2 (x64, 125% scaling)"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Diagnostics (`wtw doctor`)
+      description: Paste output from `wtw doctor --no-color` (redact any personal username if desired).
+      render: shell
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+    validations:
+      required: true

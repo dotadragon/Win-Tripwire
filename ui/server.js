@@ -160,13 +160,13 @@ function buildDefaultTargetDecoys(userProfile, appdata, localAppdata) {
     [path.join(localAppdata, "Microsoft", "Edge", "User Data", "Profile 0", "Login Data"), "browser-edge", "Edge profile"],
     [path.join(localAppdata, "BraveSoftware", "Brave-Browser", "User Data", "Profile 0", "Login Data"), "browser-brave", "Brave profile"],
     [path.join(appdata, "discord", "Local Storage", "leveldb", "000001.ldb"), "discord-token", "Discord token"],
-    [path.join(localAppdata, "WinTripwireBaits", "Steam", "loginusers.vdf"), "steam-session", "Steam session"],
+    [path.join(appdata, "Opera Software", "Opera Stable", "Default", "Login Data"), "browser-opera", "Opera profile"],
     [path.join(localAppdata, "EpicGamesLauncher", "Saved", "Config", "Windows", "GameUserSettings.ini"), "epic-session", "Epic Games"],
     [path.join(userProfile, "Documents", "Passwords.txt"), "social-passwords", "Social logins"],
     [path.join(appdata, "Telegram Desktop", "tdata", "key_datas"), "telegram-session", "Telegram tdata"],
     [path.join(localAppdata, "Roblox", "LocalStorage", "robloxcookies.dat"), "roblox-cookie", "Roblox session"],
     [path.join(userProfile, ".ssh", "id_ed25519"), "ssh-key", "SSH private key"],
-    [path.join(userProfile, ".aws", "credentials"), "cloud-creds", "AWS credentials"],
+    [path.join(userProfile, "Documents", "aws-backup-credentials.txt"), "cloud-creds", "AWS credentials"],
     [path.join(userProfile, "Documents", ".env.backup"), "env-secrets", "Production .env"],
     [path.join(userProfile, "Documents", "wallet-recovery-backup.txt"), "wallet-notes", "Wallet recovery"],
     [path.join(appdata, "Exodus", "exodus.wallet", "seed.seco"), "wallet-exodus", "Exodus wallet"],
@@ -194,7 +194,7 @@ function programDataDir() {
 }
 
 function readProtectedIpcToken() {
-  for (const name of ["user-ipc.token", "ipc.token"]) {
+  for (const name of ["ipc.token", "user-ipc.token"]) {
     try {
       const tokPath = path.join(programDataDir(), name);
       if (fs.existsSync(tokPath)) {
@@ -341,7 +341,7 @@ function queryOfflineStatus() {
     sacl_missing_paths: [],
     evt_subscribe_active: false,
     monitor_pid: null,
-    detail: "WinTripwire service is not running (run `tripwire init` as Administrator).",
+    detail: "WinTripwire service is not running (run `wtw install` as Administrator).",
   };
 }
 
@@ -357,8 +357,8 @@ function loadLocalConfigFallback() {
     canary_tokens_enabled: false,
     canary_token_url: null,
     instant_freeze_enabled: false,
-    clipboard_bait_enabled: false,
-    miner_trap_enabled: false,
+    clipboard_bait_enabled: true,
+    miner_trap_enabled: true,
     response_matrix: {
       suspicious: { freeze: false, cut_internet: false, offline: false, off_network: false },
       likely_stealer: { freeze: false, cut_internet: false, offline: false, off_network: false },
@@ -501,7 +501,12 @@ function normalizeSnapshot(raw, offline) {
 
 async function fetchSnapshot() {
   try {
-    const snap = await sendPipeRequest(IPC_PIPE, { op: "snapshot" });
+    const payload = { op: "snapshot" };
+    const tok = readProtectedIpcToken();
+    if (tok) {
+      payload.auth_token = tok;
+    }
+    const snap = await sendPipeRequest(IPC_PIPE, payload);
     return normalizeSnapshot(snap, false);
   } catch {
     let status;
@@ -628,6 +633,8 @@ function startUiServer({ openBrowser = true } = {}) {
 
   const sessionToken = crypto.randomBytes(24).toString("hex");
   const wsClients = new Set();
+  const MAX_WS_CLIENTS = 16;
+  let listeningPort = 0;
   let lastBroadcastAlertId = null;
 
   async function broadcastSnapshot() {
@@ -685,22 +692,7 @@ function startUiServer({ openBrowser = true } = {}) {
             sendJson(res, 400, { ok: false, error: "Missing IPC op" });
             return;
           }
-          const writeOps = new Set([
-            "set_config",
-            "add_bait",
-            "replant_bait",
-            "remove_bait",
-            "rotate_names",
-            "trust_process",
-            "untrust_process",
-            "let_go_once",
-            "kill_process",
-            "release_network",
-            "freeze_process",
-            "cut_network",
-            "ack_incident",
-          ]);
-          if (writeOps.has(payload.op) && !payload.auth_token) {
+          if (!payload.auth_token) {
             const diskTok = readProtectedIpcToken();
             if (diskTok) {
               payload.auth_token = diskTok;
@@ -816,6 +808,21 @@ function startUiServer({ openBrowser = true } = {}) {
       socket.destroy();
       return;
     }
+    const origin = String(req.headers.origin || "");
+    const allowedOrigins = new Set([
+      `http://127.0.0.1:${listeningPort}`,
+      `http://localhost:${listeningPort}`,
+    ]);
+    if (!allowedOrigins.has(origin)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (wsClients.size >= MAX_WS_CLIENTS) {
+      socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const key = req.headers["sec-websocket-key"];
     if (typeof key !== "string" || !key) {
       socket.destroy();
@@ -906,7 +913,8 @@ function startUiServer({ openBrowser = true } = {}) {
 
   server.listen(0, "127.0.0.1", () => {
     const addr = server.address();
-    const url = `http://127.0.0.1:${addr.port}/?token=${sessionToken}`;
+    listeningPort = addr.port;
+    const url = `http://127.0.0.1:${addr.port}/`;
     console.log(`Win-Tripwire UI listening at ${url}`);
     if (openBrowser) {
       const cmdExe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");

@@ -14,16 +14,17 @@ use windows::Win32::Security::Authentication::Identity::{
     AuditFree, AuditQuerySystemPolicy, AUDIT_POLICY_INFORMATION,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-    SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     AclSizeInformation, AdjustTokenPrivileges, CreateWellKnownSid, EqualSid, GetAce,
     GetAclInformation, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl, IsValidSid,
     LookupPrivilegeValueW, WinWorldSid, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SACL_SECURITY_INFORMATION,
-    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SECURITY_NAME, SYSTEM_AUDIT_ACE,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SACL_SECURITY_INFORMATION, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+    SE_SECURITY_NAME,
+    SYSTEM_AUDIT_ACE, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::EventLog::{
     EvtClose, EvtCreateRenderContext, EvtRender, EvtRenderContextValues, EvtRenderEventValues,
@@ -33,8 +34,10 @@ use windows::Win32::System::EventLog::{
     EVT_SUBSCRIBE_NOTIFY_ACTION, EVT_VARIANT,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
@@ -55,11 +58,24 @@ use windows::Win32::System::Threading::{
 const FILE_SYSTEM_SUBCATEGORY_GUID: GUID = GUID::from_u128(0x0cce921d_69ae_11d9_bed3_505054503030);
 const FILE_SYSTEM_SUBCATEGORY_STR: &str = "{0CCE921D-69AE-11D9-BED3-505054503030}";
 const POLICY_AUDIT_EVENT_SUCCESS: u32 = 0x0000_0001;
+const POLICY_AUDIT_EVENT_FAILURE: u32 = 0x0000_0002;
+const AUDIT_SNAPSHOT_VERSION: u32 = 1;
+const AUDIT_SNAPSHOT_FILE: &str = "audit_policy_snapshot.json";
 const SYSTEM_AUDIT_ACE_TYPE: u8 = 2;
 const SUCCESSFUL_ACCESS_ACE_FLAG_U8: u8 = 0x40;
 const FILE_READ_DATA_MASK: u32 = 0x0000_0001;
 const DECOY_SACL_SDDL: PCWSTR = w!("S:(AU;SA;0x1;;;WD)");
-const MAX_QUEUED_EVENTS: usize = 256;
+const MAX_QUEUED_EVENTS: usize = 1024;
+const RECENT_BREAKS_MAX: usize = 256;
+const READ_CONTROL_MASK: u32 = 0x0002_0000;
+const WRITE_DAC_MASK: u32 = 0x0004_0000;
+const WRITE_OWNER_MASK: u32 = 0x0008_0000;
+const ACCESS_SYSTEM_SECURITY_MASK: u32 = 0x0100_0000;
+static DROPPED_EVENTS_TOTAL: AtomicUsize = AtomicUsize::new(0);
+
+pub fn total_dropped_events() -> usize {
+    DROPPED_EVENTS_TOTAL.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone)]
 pub struct Event4663Record {
@@ -91,6 +107,224 @@ fn system_auditpol_path() -> PathBuf {
     root.join("System32").join("auditpol.exe")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditPolicyState {
+    pub success: bool,
+    pub failure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditPolicySnapshot {
+    #[serde(default)]
+    pub version: u32,
+    pub subcategory_guid: String,
+    pub prior_success: bool,
+    pub prior_failure: bool,
+    pub applied_success: bool,
+    pub applied_failure: bool,
+    #[serde(default)]
+    pub captured_at_unix: u64,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditRestoreOutcome {
+    Restored {
+        success: bool,
+        failure: bool,
+    },
+    SkippedNoSnapshot,
+    SkippedExternalChange {
+        current_success: bool,
+        current_failure: bool,
+        applied_success: bool,
+        applied_failure: bool,
+    },
+    NoChangeNeeded,
+}
+
+pub fn query_file_system_audit_state() -> Result<AuditPolicyState, String> {
+    let _ = enable_security_privilege();
+    let guids = [FILE_SYSTEM_SUBCATEGORY_GUID];
+    let mut policy_ptr: *mut AUDIT_POLICY_INFORMATION = std::ptr::null_mut();
+    let ok = unsafe { AuditQuerySystemPolicy(&guids, &mut policy_ptr) };
+    if !ok.as_bool() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "AuditQuerySystemPolicy failed (win32 error {})",
+            err.0
+        ));
+    }
+    if policy_ptr.is_null() {
+        return Err("AuditQuerySystemPolicy returned null policy pointer".to_string());
+    }
+    let info = unsafe { *policy_ptr };
+    unsafe { AuditFree(policy_ptr.cast()) };
+    Ok(AuditPolicyState {
+        success: (info.AuditingInformation & POLICY_AUDIT_EVENT_SUCCESS) != 0,
+        failure: (info.AuditingInformation & POLICY_AUDIT_EVENT_FAILURE) != 0,
+    })
+}
+
+pub fn set_file_system_audit_state(success: bool, failure: bool) -> Result<(), String> {
+    let auditpol = system_auditpol_path();
+    let success_arg = if success { "/success:enable" } else { "/success:disable" };
+    let failure_arg = if failure { "/failure:enable" } else { "/failure:disable" };
+    let output = Command::new(&auditpol)
+        .args([
+            "/set",
+            &format!("/subcategory:{FILE_SYSTEM_SUBCATEGORY_STR}"),
+            success_arg,
+            failure_arg,
+        ])
+        .output()
+        .map_err(|e| format!("Failed executing {}: {e}", auditpol.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "auditpol /set failed (exit {:?}): {} {}",
+            output.status.code(),
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+pub fn audit_snapshot_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(AUDIT_SNAPSHOT_FILE)
+}
+
+/// Captures prior File System Success/Failure audit state (preserving any existing snapshot on upgrade)
+/// before enabling Success auditing. Preserves existing Failure setting.
+pub fn snapshot_and_enable_file_system_audit_with<Q, S>(
+    data_dir: &Path,
+    mut query_fn: Q,
+    mut set_fn: S,
+) -> Result<AuditPolicySnapshot, String>
+where
+    Q: FnMut() -> Result<AuditPolicyState, String>,
+    S: FnMut(bool, bool) -> Result<(), String>,
+{
+    let snap_path = audit_snapshot_path(data_dir);
+    let current = query_fn()?;
+    let snapshot = if let Ok(raw) = std::fs::read_to_string(&snap_path) {
+        if let Ok(mut existing) = serde_json::from_str::<AuditPolicySnapshot>(&raw) {
+            existing.source = "preserved_on_upgrade".to_string();
+            existing.applied_success = true;
+            existing.applied_failure = current.failure;
+            existing
+        } else {
+            AuditPolicySnapshot {
+                version: AUDIT_SNAPSHOT_VERSION,
+                subcategory_guid: FILE_SYSTEM_SUBCATEGORY_STR.to_string(),
+                prior_success: current.success,
+                prior_failure: current.failure,
+                applied_success: true,
+                applied_failure: current.failure,
+                captured_at_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                source: "captured_on_install".to_string(),
+            }
+        }
+    } else {
+        AuditPolicySnapshot {
+            version: AUDIT_SNAPSHOT_VERSION,
+            subcategory_guid: FILE_SYSTEM_SUBCATEGORY_STR.to_string(),
+            prior_success: current.success,
+            prior_failure: current.failure,
+            applied_success: true,
+            applied_failure: current.failure,
+            captured_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            source: "captured_on_install".to_string(),
+        }
+    };
+
+    if let Some(parent) = snap_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    let tmp = snap_path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| format!("Failed serializing audit snapshot: {e}"))?;
+    std::fs::write(&tmp, body.as_bytes())
+        .map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &snap_path)
+        .map_err(|e| format!("Failed replacing {}: {e}", snap_path.display()))?;
+
+    if !current.success {
+        set_fn(true, current.failure)?;
+    }
+    Ok(snapshot)
+}
+
+pub fn snapshot_and_enable_file_system_audit(data_dir: &Path) -> Result<AuditPolicySnapshot, String> {
+    snapshot_and_enable_file_system_audit_with(
+        data_dir,
+        query_file_system_audit_state,
+        set_file_system_audit_state,
+    )
+}
+
+/// Restores prior File System audit policy on uninstall ONLY when a valid snapshot exists
+/// AND the current system policy still matches what Win-Tripwire applied (never overwriting
+/// an external administrator or GPO change).
+pub fn restore_file_system_audit_policy_with<Q, S>(
+    data_dir: &Path,
+    mut query_fn: Q,
+    mut set_fn: S,
+) -> Result<AuditRestoreOutcome, String>
+where
+    Q: FnMut() -> Result<AuditPolicyState, String>,
+    S: FnMut(bool, bool) -> Result<(), String>,
+{
+    let snap_path = audit_snapshot_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&snap_path) else {
+        return Ok(AuditRestoreOutcome::SkippedNoSnapshot);
+    };
+    let snap: AuditPolicySnapshot = serde_json::from_str(&raw)
+        .map_err(|e| format!("Failed parsing {}: {e}", snap_path.display()))?;
+
+    if snap.prior_success == snap.applied_success && snap.prior_failure == snap.applied_failure {
+        let _ = std::fs::remove_file(&snap_path);
+        return Ok(AuditRestoreOutcome::NoChangeNeeded);
+    }
+
+    let current = query_fn()?;
+    if current.success != snap.applied_success || current.failure != snap.applied_failure {
+        let _ = std::fs::remove_file(&snap_path);
+        return Ok(AuditRestoreOutcome::SkippedExternalChange {
+            current_success: current.success,
+            current_failure: current.failure,
+            applied_success: snap.applied_success,
+            applied_failure: snap.applied_failure,
+        });
+    }
+
+    set_fn(snap.prior_success, snap.prior_failure)?;
+    let _ = std::fs::remove_file(&snap_path);
+    Ok(AuditRestoreOutcome::Restored {
+        success: snap.prior_success,
+        failure: snap.prior_failure,
+    })
+}
+
+pub fn restore_file_system_audit_policy(data_dir: &Path) -> Result<AuditRestoreOutcome, String> {
+    restore_file_system_audit_policy_with(
+        data_dir,
+        query_file_system_audit_state,
+        set_file_system_audit_state,
+    )
+}
+
 pub fn enable_file_system_audit_policy() -> Result<(), String> {
     let auditpol = system_auditpol_path();
     let output = Command::new(&auditpol)
@@ -116,22 +350,7 @@ pub fn enable_file_system_audit_policy() -> Result<(), String> {
 }
 
 pub fn is_file_system_audit_enabled() -> Result<bool, String> {
-    let guids = [FILE_SYSTEM_SUBCATEGORY_GUID];
-    let mut policy_ptr: *mut AUDIT_POLICY_INFORMATION = std::ptr::null_mut();
-    let ok = unsafe { AuditQuerySystemPolicy(&guids, &mut policy_ptr) };
-    if !ok.as_bool() {
-        let err = unsafe { GetLastError() };
-        return Err(format!(
-            "AuditQuerySystemPolicy failed (win32 error {})",
-            err.0
-        ));
-    }
-    if policy_ptr.is_null() {
-        return Err("AuditQuerySystemPolicy returned null policy pointer".to_string());
-    }
-    let info = unsafe { *policy_ptr };
-    unsafe { AuditFree(policy_ptr.cast()) };
-    Ok((info.AuditingInformation & POLICY_AUDIT_EVENT_SUCCESS) != 0)
+    query_file_system_audit_state().map(|s| s.success)
 }
 
 static SE_SECURITY_PRIV_OK: AtomicBool = AtomicBool::new(false);
@@ -147,6 +366,17 @@ pub fn enable_security_privilege() -> Result<(), String> {
 
 pub fn enable_restore_privilege() -> Result<(), String> {
     enable_privilege(SE_RESTORE_NAME, "SeRestorePrivilege")
+}
+
+static SE_DEBUG_PRIV_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_debug_privilege() -> Result<(), String> {
+    if SE_DEBUG_PRIV_OK.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    enable_privilege(SE_DEBUG_NAME, "SeDebugPrivilege")?;
+    SE_DEBUG_PRIV_OK.store(true, Ordering::Release);
+    Ok(())
 }
 
 fn enable_privilege(priv_name: PCWSTR, label: &str) -> Result<(), String> {
@@ -190,6 +420,116 @@ fn enable_privilege(priv_name: PCWSTR, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens an existing file or directory without traversing NTFS reparse points/symlinks.
+/// Verifies every ancestor component is reparse-free, checks handle attributes, and confirms
+/// `GetFinalPathNameByHandleW` matches the canonicalized path before returning the pinned handle.
+pub fn open_pinned_no_reparse_handle(path: &Path, desired_access: u32) -> Result<HANDLE, String> {
+    crate::decoys::verify_no_reparse_in_chain(path, None)?;
+    let wide = to_wide_nul(path);
+    let fh = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateFileW(no-reparse) failed for {}: {e}", path.display()))?;
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let info_ok = unsafe { GetFileInformationByHandle(fh, &mut info).is_ok() };
+    if !info_ok || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
+        return Err(format!(
+            "Refusing NTFS reparse point / symlink handle at {}",
+            path.display()
+        ));
+    }
+
+    let mut path_buf = vec![0u16; 1024];
+    let len = unsafe { GetFinalPathNameByHandleW(fh, &mut path_buf, VOLUME_NAME_DOS) } as usize;
+    if len == 0 || len >= path_buf.len() {
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
+        return Err(format!(
+            "GetFinalPathNameByHandleW failed verifying {}",
+            path.display()
+        ));
+    }
+    let final_str = String::from_utf16_lossy(&path_buf[..len]);
+    let final_norm = normalize_win_path(&final_str);
+    let expected_norm = canonicalize_win_path(path);
+    let expected_fallback = normalize_win_path(&path.to_string_lossy());
+    if final_norm != expected_norm && final_norm != expected_fallback {
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
+        return Err(format!(
+            "Handle final path mismatch ({final_norm} != {expected_norm}) for {}",
+            path.display()
+        ));
+    }
+    Ok(fh)
+}
+
+pub fn open_pinned_no_reparse_file(path: &Path, desired_access: u32) -> Result<std::fs::File, String> {
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    let h = open_pinned_no_reparse_handle(path, desired_access)?;
+    Ok(unsafe { std::fs::File::from_raw_handle(h.0 as RawHandle) })
+}
+
+fn set_security_info_on_pinned_handle(
+    path: &Path,
+    desired_access: u32,
+    security_info: windows::Win32::Security::OBJECT_SECURITY_INFORMATION,
+    owner: Option<PSID>,
+    dacl: Option<*const ACL>,
+    sacl: Option<*const ACL>,
+    label: &str,
+) -> Result<(), String> {
+    let fh = open_pinned_no_reparse_handle(path, desired_access)?;
+    let set_err = unsafe {
+        SetSecurityInfo(
+            fh,
+            SE_FILE_OBJECT,
+            security_info,
+            owner.unwrap_or_default(),
+            None,
+            dacl,
+            sacl,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(fh);
+    }
+    if set_err.0 != 0 {
+        return Err(format!(
+            "SetSecurityInfo {label} failed for {} (win32 error {})",
+            path.display(),
+            set_err.0
+        ));
+    }
+    Ok(())
+}
+
+pub fn set_owner_to_sid_pinned(path: &Path, sid: PSID) -> Result<(), String> {
+    set_security_info_on_pinned_handle(
+        path,
+        READ_CONTROL_MASK | WRITE_OWNER_MASK,
+        OWNER_SECURITY_INFORMATION,
+        Some(sid),
+        None,
+        None,
+        "owner",
+    )
+}
+
 pub fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
     let sddl_wide = to_wide_nul(Path::new(sddl));
     let mut sd = PSECURITY_DESCRIPTOR::default();
@@ -216,29 +556,20 @@ pub fn apply_sddl_dacl(path: &Path, sddl: &str) -> Result<(), String> {
         return Err(format!("GetSecurityDescriptorDacl failed: {e}"));
     }
 
-    let mut wide_path = to_wide_nul(path);
-    let set_err = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide_path.as_mut_ptr()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            PSID::default(),
-            PSID::default(),
-            Some(pdacl),
-            None,
-        )
-    };
+    // SetSecurityInfo with PROTECTED_DACL_SECURITY_INFORMATION requires READ_CONTROL + WRITE_DAC.
+    let res = set_security_info_on_pinned_handle(
+        path,
+        READ_CONTROL_MASK | WRITE_DAC_MASK,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        None,
+        Some(pdacl.cast_const()),
+        None,
+        "DACL",
+    );
     unsafe {
         let _ = LocalFree(HLOCAL(sd.0));
     }
-    if set_err.0 != 0 {
-        return Err(format!(
-            "SetNamedSecurityInfoW DACL failed for {} (win32 error {})",
-            path.display(),
-            set_err.0
-        ));
-    }
-    Ok(())
+    res
 }
 
 pub fn set_protected_dir_dacl(dir: &Path) -> Result<(), String> {
@@ -283,53 +614,46 @@ pub fn attach_read_sacl(path: &Path) -> Result<(), String> {
         return Err(format!("GetSecurityDescriptorSacl failed: {e}"));
     }
 
-    let mut wide_path = to_wide_nul(path);
-    let set_err = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide_path.as_mut_ptr()),
-            SE_FILE_OBJECT,
-            SACL_SECURITY_INFORMATION,
-            PSID::default(),
-            PSID::default(),
-            None,
-            Some(psacl),
-        )
-    };
+    let res = set_security_info_on_pinned_handle(
+        path,
+        READ_CONTROL_MASK | ACCESS_SYSTEM_SECURITY_MASK,
+        SACL_SECURITY_INFORMATION,
+        None,
+        None,
+        Some(psacl.cast_const()),
+        "SACL",
+    );
     unsafe {
         let _ = LocalFree(HLOCAL(sd.0));
     }
-    if set_err.0 != 0 {
-        return Err(format!(
-            "SetNamedSecurityInfoW SACL failed for {} (win32 error {})",
-            path.display(),
-            set_err.0
-        ));
-    }
-    Ok(())
+    res
 }
 
 pub fn verify_read_sacl(path: &Path) -> Result<bool, String> {
     enable_security_privilege()?;
 
-    let mut wide_path = to_wide_nul(path);
+    let fh = open_pinned_no_reparse_handle(path, READ_CONTROL_MASK | ACCESS_SYSTEM_SECURITY_MASK)?;
     let mut psacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
 
     let err = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide_path.as_mut_ptr()),
+        GetSecurityInfo(
+            fh,
             SE_FILE_OBJECT,
             SACL_SECURITY_INFORMATION,
             None,
             None,
             None,
             Some(&mut psacl),
-            &mut psd,
+            Some(&mut psd),
         )
     };
+    unsafe {
+        let _ = CloseHandle(fh);
+    }
     if err.0 != 0 {
         return Err(format!(
-            "GetNamedSecurityInfoW SACL failed for {} (win32 error {})",
+            "GetSecurityInfo SACL failed for {} (win32 error {})",
             path.display(),
             err.0
         ));
@@ -616,6 +940,7 @@ unsafe extern "system" fn evt_subscribe_callback(
                 if let Ok(mut q) = ctx.queue.lock() {
                     if q.len() >= MAX_QUEUED_EVENTS {
                         q.pop_front();
+                        DROPPED_EVENTS_TOTAL.fetch_add(1, Ordering::Relaxed);
                     }
                     q.push_back(rec);
                 }
@@ -962,6 +1287,7 @@ struct OplockSlot {
 pub struct OplockMonitor {
     active_count: Arc<AtomicUsize>,
     watched_paths: Arc<RwLock<HashSet<String>>>,
+    failed_paths: Arc<RwLock<Vec<String>>>,
     recent_breaks: Arc<Mutex<HashMap<String, OplockBreakInfo>>>,
     iocp_raw: isize,
     stopping: Arc<AtomicBool>,
@@ -982,6 +1308,7 @@ impl OplockMonitor {
     ) -> Self {
         let active_count = Arc::new(AtomicUsize::new(0));
         let watched_paths = Arc::new(RwLock::new(HashSet::new()));
+        let failed_paths = Arc::new(RwLock::new(Vec::new()));
         let recent_breaks = Arc::new(Mutex::new(HashMap::new()));
         let stopping = Arc::new(AtomicBool::new(false));
 
@@ -989,6 +1316,7 @@ impl OplockMonitor {
             return Self {
                 active_count,
                 watched_paths,
+                failed_paths,
                 recent_breaks,
                 iocp_raw: 0,
                 stopping,
@@ -999,9 +1327,15 @@ impl OplockMonitor {
         let iocp = match unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, HANDLE::default(), 0, 1) } {
             Ok(h) if !h.is_invalid() => h,
             _ => {
+                if let Ok(mut fp) = failed_paths.write() {
+                    for raw in paths {
+                        fp.push(format!("{raw} (CreateIoCompletionPort failed)"));
+                    }
+                }
                 return Self {
                     active_count,
                     watched_paths,
+                    failed_paths,
                     recent_breaks,
                     iocp_raw: 0,
                     stopping,
@@ -1015,17 +1349,20 @@ impl OplockMonitor {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<usize>(1);
         let ac = active_count.clone();
         let wp = watched_paths.clone();
+        let fp = failed_paths.clone();
         let rb = recent_breaks.clone();
         let stop_flag = stopping.clone();
 
         let worker = std::thread::spawn(move || {
             let mut slots: Vec<Option<OplockSlot>> = Vec::with_capacity(owned_paths.len());
             let mut watched = HashSet::new();
+            let mut failed = Vec::new();
             let iocp_h = HANDLE(iocp_raw as *mut core::ffi::c_void);
 
             for raw in owned_paths {
                 let p = Path::new(&raw);
-                if crate::decoys::verify_no_reparse_in_chain(p, None).is_err() {
+                if let Err(err) = crate::decoys::verify_no_reparse_in_chain(p, None) {
+                    failed.push(format!("{raw} (reparse check failed: {err})"));
                     continue;
                 }
                 let wide = to_wide_nul(p);
@@ -1041,11 +1378,13 @@ impl OplockMonitor {
                     )
                 };
                 let Ok(file_handle) = fh else {
+                    failed.push(format!("{raw} (CreateFileW failed)"));
                     continue;
                 };
                 let slot_idx = slots.len();
                 let bound = unsafe { CreateIoCompletionPort(file_handle, iocp_h, slot_idx, 1) };
                 if bound.is_err() {
+                    failed.push(format!("{raw} (IOCP bind failed)"));
                     unsafe {
                         let _ = CloseHandle(file_handle);
                     }
@@ -1070,6 +1409,7 @@ impl OplockMonitor {
                     watched.insert(slot.norm_path.clone());
                     slots.push(Some(slot));
                 } else {
+                    failed.push(format!("{} (FSCTL_REQUEST_OPLOCK failed)", slot.raw_path));
                     unsafe {
                         let _ = CloseHandle(file_handle);
                     }
@@ -1079,6 +1419,9 @@ impl OplockMonitor {
             let armed_len = watched.len();
             if let Ok(mut guard) = wp.write() {
                 *guard = watched;
+            }
+            if let Ok(mut guard) = fp.write() {
+                *guard = failed;
             }
             ac.store(armed_len, Ordering::Release);
             let _ = ready_tx.send(armed_len);
@@ -1106,6 +1449,7 @@ impl OplockMonitor {
             return Self {
                 active_count,
                 watched_paths,
+                failed_paths,
                 recent_breaks,
                 iocp_raw: 0,
                 stopping,
@@ -1116,11 +1460,19 @@ impl OplockMonitor {
         Self {
             active_count,
             watched_paths,
+            failed_paths,
             recent_breaks,
             iocp_raw,
             stopping,
             worker: Some(worker),
         }
+    }
+
+    pub fn failed_paths(&self) -> Vec<String> {
+        self.failed_paths
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default()
     }
 
     pub fn active_count(&self) -> usize {
@@ -1198,6 +1550,7 @@ fn arm_oplock_slot(slot: &mut OplockSlot) -> bool {
 }
 
 fn ack_oplock_break_handle(fh: HANDLE) {
+    let ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok();
     let mut ack_in = REQUEST_OPLOCK_INPUT_BUFFER {
         StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
         StructureLength: std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
@@ -1205,8 +1558,13 @@ fn ack_oplock_break_handle(fh: HANDLE) {
         Flags: REQUEST_OPLOCK_INPUT_FLAG_ACK,
     };
     let mut ack_out = REQUEST_OPLOCK_OUTPUT_BUFFER::default();
+    let mut ov = OVERLAPPED::default();
+    if let Some(ev_h) = ev {
+        // Set bit 0 on hEvent so Windows does not post a spurious completion packet to the IOCP port.
+        ov.hEvent = HANDLE(((ev_h.0 as usize) | 1) as *mut core::ffi::c_void);
+    }
     let mut bytes = 0u32;
-    let _ = unsafe {
+    let res = unsafe {
         DeviceIoControl(
             fh,
             FSCTL_REQUEST_OPLOCK,
@@ -1215,9 +1573,105 @@ fn ack_oplock_break_handle(fh: HANDLE) {
             Some((&mut ack_out as *mut REQUEST_OPLOCK_OUTPUT_BUFFER).cast()),
             std::mem::size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>() as u32,
             Some(&mut bytes),
-            None,
+            Some(&mut ov),
         )
     };
+    if res.is_err() && unsafe { GetLastError() } == ERROR_IO_PENDING {
+        let mut transferred = 0u32;
+        let _ = unsafe { GetOverlappedResult(fh, &ov, &mut transferred, true) };
+    }
+    if let Some(ev_h) = ev {
+        unsafe {
+            let _ = CloseHandle(ev_h);
+        }
+    }
+}
+
+fn ack_oplock_break_and_probe_pids(fh: HANDLE, ack_ev: HANDLE) -> Vec<u32> {
+    let mut ack_in = REQUEST_OPLOCK_INPUT_BUFFER {
+        StructureVersion: REQUEST_OPLOCK_CURRENT_VERSION as u16,
+        StructureLength: std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u16,
+        RequestedOplockLevel: 0,
+        Flags: REQUEST_OPLOCK_INPUT_FLAG_ACK,
+    };
+    let mut ack_out = REQUEST_OPLOCK_OUTPUT_BUFFER::default();
+    let _ = unsafe { windows::Win32::System::Threading::ResetEvent(ack_ev) };
+    let mut ov = OVERLAPPED {
+        // Set bit 0 on hEvent so IOCP does not receive a completion packet for the ACK itself.
+        hEvent: HANDLE(((ack_ev.0 as usize) | 1) as *mut core::ffi::c_void),
+        ..Default::default()
+    };
+    let mut bytes = 0u32;
+    let res = unsafe {
+        DeviceIoControl(
+            fh,
+            FSCTL_REQUEST_OPLOCK,
+            Some((&mut ack_in as *mut REQUEST_OPLOCK_INPUT_BUFFER).cast()),
+            std::mem::size_of::<REQUEST_OPLOCK_INPUT_BUFFER>() as u32,
+            Some((&mut ack_out as *mut REQUEST_OPLOCK_OUTPUT_BUFFER).cast()),
+            std::mem::size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>() as u32,
+            Some(&mut bytes),
+            Some(&mut ov),
+        )
+    };
+    let pending = res.is_err() && unsafe { GetLastError() } == ERROR_IO_PENDING;
+
+    // Poll FileProcessIdsUsingFileInformation in a tight microsecond loop right after releasing the oplock
+    // so short-lived ReadAllBytes/CreateFile+CloseHandle readers are captured before they close the handle.
+    let mut pids = Vec::new();
+    let spin_deadline = Instant::now() + std::time::Duration::from_millis(2);
+    while Instant::now() < spin_deadline {
+        pids = query_pids_using_file(fh);
+        if !pids.is_empty() {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+
+    if pending {
+        let mut transferred = 0u32;
+        let _ = unsafe { GetOverlappedResult(fh, &ov, &mut transferred, true) };
+    }
+    if pids.is_empty() {
+        pids = query_pids_using_file(fh);
+    }
+    pids
+}
+
+fn record_recent_break_locked(
+    rb: &mut HashMap<String, OplockBreakInfo>,
+    norm_path: &str,
+    broke_at_ms: u64,
+    ack_required: bool,
+    new_level: u32,
+) {
+    let coalesced_ack = rb
+        .get(norm_path)
+        .filter(|prev| broke_at_ms.saturating_sub(prev.broke_at_ms) <= 1500)
+        .is_some_and(|prev| prev.ack_required)
+        || ack_required;
+
+    if !rb.contains_key(norm_path) && rb.len() >= RECENT_BREAKS_MAX {
+        rb.retain(|_, v| broke_at_ms.saturating_sub(v.broke_at_ms) < 15_000);
+        if rb.len() >= RECENT_BREAKS_MAX {
+            if let Some(oldest_key) = rb
+                .iter()
+                .min_by_key(|(_, v)| v.broke_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                rb.remove(&oldest_key);
+            }
+        }
+    }
+
+    rb.insert(
+        norm_path.to_string(),
+        OplockBreakInfo {
+            broke_at_ms,
+            ack_required: coalesced_ack,
+            new_level,
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,6 +1687,7 @@ fn run_oplock_iocp_loop(
     stopping: Arc<AtomicBool>,
 ) {
     let iocp_h = HANDLE(iocp_raw as *mut core::ffi::c_void);
+    let ack_ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok();
     let mut remaining = slots.iter().filter(|s| s.is_some()).count();
     let mut pending_rearm: Vec<(usize, Instant, u8)> = Vec::new();
 
@@ -1305,21 +1760,26 @@ fn run_oplock_iocp_loop(
                         pre_frozen_pids = cb(&slot.raw_path, &opener_pids, deadline);
                     }
                 }
-                ack_oplock_break_handle(fh);
+                let post_ack_pids = match ack_ev {
+                    Some(ev) => ack_oplock_break_and_probe_pids(fh, ev),
+                    None => {
+                        ack_oplock_break_handle(fh);
+                        query_pids_using_file(fh)
+                    }
+                };
                 if opener_pids.is_empty() {
-                    opener_pids = query_pids_using_file(fh);
+                    opener_pids = post_ack_pids;
+                    if let Some(ref cb) = pre_ack_cb {
+                        if !opener_pids.is_empty() {
+                            let deadline = Instant::now() + std::time::Duration::from_millis(150);
+                            pre_frozen_pids = cb(&slot.raw_path, &opener_pids, deadline);
+                        }
+                    }
                 }
             }
 
             if let Ok(mut rb) = recent_breaks.lock() {
-                rb.insert(
-                    slot.norm_path.clone(),
-                    OplockBreakInfo {
-                        broke_at_ms,
-                        ack_required: ack_req,
-                        new_level,
-                    },
-                );
+                record_recent_break_locked(&mut rb, &slot.norm_path, broke_at_ms, ack_req, new_level);
             }
 
             if !opener_pids.is_empty() {
@@ -1327,6 +1787,7 @@ fn run_oplock_iocp_loop(
                     if let Ok(mut guard) = q.lock() {
                         if guard.len() >= MAX_QUEUED_EVENTS {
                             guard.pop_front();
+                            DROPPED_EVENTS_TOTAL.fetch_add(1, Ordering::Relaxed);
                         }
                         guard.push_back(OplockBreakEvent {
                             raw_path: slot.raw_path.clone(),
@@ -1354,6 +1815,11 @@ fn run_oplock_iocp_loop(
         unsafe {
             let _ = CancelIoEx(HANDLE(slot.file_raw as *mut core::ffi::c_void), None);
             let _ = CloseHandle(HANDLE(slot.file_raw as *mut core::ffi::c_void));
+        }
+    }
+    if let Some(ev) = ack_ev {
+        unsafe {
+            let _ = CloseHandle(ev);
         }
     }
     active_count.store(0, Ordering::Release);
@@ -1504,5 +1970,188 @@ mod tests {
         drop(_reader);
         drop(mon);
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn oplock_monitor_arms_multiple_files_and_rearms_cleanly_after_drop() {
+        let dir = std::env::temp_dir().join(format!("wtw_multi_oplock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let p = dir.join(format!("decoy_{i}.dat"));
+            fs::write(&p, format!("inert-{i}")).unwrap();
+            paths.push(p.to_string_lossy().into_owned());
+        }
+
+        let mon1 = OplockMonitor::start(&paths);
+        assert_eq!(mon1.active_count(), 12);
+        drop(mon1);
+
+        let mon2 = OplockMonitor::start(&paths);
+        assert_eq!(mon2.active_count(), 12);
+        drop(mon2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_breaks_preserves_ack_required_and_enforces_hard_cap() {
+        let mut rb = HashMap::new();
+        record_recent_break_locked(&mut rb, r"c:\decoy\a.txt", 10_000, true, 0);
+        record_recent_break_locked(&mut rb, r"c:\decoy\a.txt", 10_200, false, 0);
+        assert!(rb[r"c:\decoy\a.txt"].ack_required);
+
+        for i in 0..320u64 {
+            let key = format!(r"c:\decoy\flood_{i}.txt");
+            record_recent_break_locked(&mut rb, &key, 10_500 + i, false, 0);
+        }
+        assert!(rb.len() <= RECENT_BREAKS_MAX);
+        assert!(!rb.contains_key(r"c:\decoy\a.txt"));
+        assert!(rb.contains_key(r"c:\decoy\flood_319.txt"));
+    }
+
+    #[test]
+    fn reparse_point_check_rejects_junction_before_acl_or_times() {
+        let root = std::env::temp_dir().join(format!("wtw_junction_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let target_dir = root.join("real_target");
+        let junction_dir = root.join("junction_trap");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_file = target_dir.join("victim.txt");
+        fs::write(&target_file, b"keep-safe").unwrap();
+
+        let status = Command::new(r"C:\Windows\System32\cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed in temp dir");
+
+        let through_junction = junction_dir.join("victim.txt");
+        assert!(open_pinned_no_reparse_handle(&junction_dir, READ_CONTROL_MASK).is_err());
+        assert!(open_pinned_no_reparse_handle(&through_junction, READ_CONTROL_MASK).is_err());
+        assert!(apply_sddl_dacl(&through_junction, "D:P(A;;GA;;;SY)").is_err());
+        assert!(open_pinned_no_reparse_file(&junction_dir, 0x0100).is_err());
+
+        let _ = fs::remove_dir(&junction_dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_sddl_dacl_succeeds_with_read_control_and_accepts_verbatim_path() {
+        let root = std::env::temp_dir().join(format!("wtw_dacl_verbatim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("DataDir");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("decoy.txt");
+        fs::write(&file, b"bait").unwrap();
+
+        // Grant Builtin Users / Authenticated Users read+full to current user cleanly without locking temp removal.
+        apply_sddl_dacl(&sub, "D:P(A;OICI;GA;;;AU)").expect("apply_sddl_dacl must succeed with READ_CONTROL | WRITE_DAC");
+        set_owner_read_file_dacl(&file, None).ok();
+
+        let verbatim = PathBuf::from(format!(r"\\?\{}", sub.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\")));
+        let fh = open_pinned_no_reparse_handle(&verbatim, READ_CONTROL_MASK)
+            .expect("open_pinned_no_reparse_handle must accept \\\\?\\ verbatim path");
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
+
+        // Restore inherited permissive DACL so standard cleanup works cleanly.
+        let _ = apply_sddl_dacl(&file, "D:(A;;GA;;;AU)");
+        let _ = apply_sddl_dacl(&sub, "D:(A;OICI;GA;;;AU)");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn audit_policy_snapshot_restore_handles_fresh_upgrade_legacy_and_external_change() {
+        let root = std::env::temp_dir().join(format!("wtw_audit_snap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Fresh install: prior=(false, false) -> enables (true, false), saves snapshot.
+        let mut applied: Option<(bool, bool)> = None;
+        let snap = snapshot_and_enable_file_system_audit_with(
+            &root,
+            || Ok(AuditPolicyState { success: false, failure: false }),
+            |s, f| {
+                applied = Some((s, f));
+                Ok(())
+            },
+        )
+        .expect("fresh snapshot");
+        assert_eq!(applied, Some((true, false)));
+        assert!(!snap.prior_success);
+        assert_eq!(snap.source, "captured_on_install");
+
+        // 2. Upgrade: existing snapshot MUST be preserved (prior_success stays false).
+        let snap_upg = snapshot_and_enable_file_system_audit_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: false }),
+            |_s, _f| panic!("already enabled on upgrade"),
+        )
+        .expect("upgrade snapshot");
+        assert!(!snap_upg.prior_success);
+        assert_eq!(snap_upg.source, "preserved_on_upgrade");
+
+        // 3. Uninstall when policy matches applied -> restores (false, false).
+        let mut restored: Option<(bool, bool)> = None;
+        let outcome = restore_file_system_audit_policy_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: false }),
+            |s, f| {
+                restored = Some((s, f));
+                Ok(())
+            },
+        )
+        .expect("restore");
+        assert_eq!(outcome, AuditRestoreOutcome::Restored { success: false, failure: false });
+        assert_eq!(restored, Some((false, false)));
+
+        // 4. Legacy install with no snapshot -> SkippedNoSnapshot (never blindly disables).
+        let legacy = restore_file_system_audit_policy_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: false }),
+            |_s, _f| panic!("must not modify policy without snapshot"),
+        )
+        .expect("legacy restore");
+        assert_eq!(legacy, AuditRestoreOutcome::SkippedNoSnapshot);
+
+        // 5. External admin change after install -> SkippedExternalChange (never overwrites).
+        snapshot_and_enable_file_system_audit_with(
+            &root,
+            || Ok(AuditPolicyState { success: false, failure: false }),
+            |_s, _f| Ok(()),
+        )
+        .expect("re-snapshot");
+        let ext = restore_file_system_audit_policy_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: true }),
+            |_s, _f| panic!("must not overwrite external GPO/admin change"),
+        )
+        .expect("external change restore");
+        assert!(matches!(ext, AuditRestoreOutcome::SkippedExternalChange { .. }));
+
+        // 6. Prior already enabled -> NoChangeNeeded.
+        snapshot_and_enable_file_system_audit_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: true }),
+            |_s, _f| Ok(()),
+        )
+        .expect("already-enabled snapshot");
+        let noop = restore_file_system_audit_policy_with(
+            &root,
+            || Ok(AuditPolicyState { success: true, failure: true }),
+            |_s, _f| panic!("must not disable pre-existing auditing"),
+        )
+        .expect("noop restore");
+        assert_eq!(noop, AuditRestoreOutcome::NoChangeNeeded);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

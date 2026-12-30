@@ -4,18 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Windows-native anti-infostealer decoy tripwire agent"
 license = "MIT"
+autobins = false
 
 [lib]
 name = "tripwire_core"
 path = "src/lib.rs"
-
-[[bin]]
-name = "tripwire-agent"
-path = "src/main.rs"
-
-[[bin]]
-name = "wtw"
-path = "src/bin/wtw.rs"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

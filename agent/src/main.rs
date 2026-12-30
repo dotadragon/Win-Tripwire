@@ -58,51 +58,6 @@ fn parse_data_dir_arg(args: &[String]) -> Result<PathBuf, String> {
     }
 }
 
-fn system32_schtasks() -> PathBuf {
-    let sys_root = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    sys_root.join("System32").join("schtasks.exe")
-}
-
-fn register_tray_autostart_task() -> Option<String> {
-    let app_exe = response::locate_tray_app_exe()?;
-    let schtasks = system32_schtasks();
-    if !schtasks.is_file() {
-        return None;
-    }
-    let tr_cmd = format!("\"{}\"", app_exe.display());
-    let output = process::Command::new(schtasks)
-        .args([
-            "/Create",
-            "/TN",
-            "Win-Tripwire Tray",
-            "/TR",
-            &tr_cmd,
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "LIMITED",
-            "/F",
-        ])
-        .output()
-        .ok()?;
-    if output.status.success() {
-        Some(format!("Registered ONLOGON tray task -> {}", app_exe.display()))
-    } else {
-        None
-    }
-}
-
-fn unregister_tray_autostart_task() {
-    let schtasks = system32_schtasks();
-    if schtasks.is_file() {
-        let _ = process::Command::new(schtasks)
-            .args(["/Delete", "/TN", "Win-Tripwire Tray", "/F"])
-            .output();
-    }
-}
-
 fn run_init(args: &[String]) -> Result<(), String> {
     let paths = decoys::UserPaths::from_args_or_env(args)?;
     let data_dir = parse_data_dir_arg(args)?;
@@ -116,7 +71,7 @@ fn run_init(args: &[String]) -> Result<(), String> {
     }
 
     let report = decoys::init_decoys_in_dir(&paths, &data_dir)?;
-    audit::enable_file_system_audit_policy()?;
+    let _audit_snap = audit::snapshot_and_enable_file_system_audit(&data_dir)?;
 
     let mut sacl_count = 0usize;
     if let Some(manifest) = decoys::load_manifest_from_dir(&data_dir)? {
@@ -127,17 +82,13 @@ fn run_init(args: &[String]) -> Result<(), String> {
     }
 
     monitor::install_and_start_service(&data_dir)?;
-    let tray_note = register_tray_autostart_task()
-        .map(|s| format!("\n{s}"))
-        .unwrap_or_default();
 
     println!(
-        "Planted {} decoy file(s) ({} existing registered & audited), attached {} read-audit SACL(s), enabled Audit File System (Success), and started WinTripwire service.\nManifest: {}{}",
+        "Planted {} decoy file(s) ({} existing registered & audited), attached {} read-audit SACL(s), enabled Audit File System (Success), and started WinTripwire service.\nManifest: {}",
         report.planted,
         report.skipped_existing,
         sacl_count,
         report.manifest_path.display(),
-        tray_note
     );
     Ok(())
 }
@@ -145,11 +96,28 @@ fn run_init(args: &[String]) -> Result<(), String> {
 fn run_uninstall(args: &[String]) -> Result<(), String> {
     let _ = response::release_all_wfp_filters();
     monitor::stop_and_delete_service()?;
-    unregister_tray_autostart_task();
     let data_dir = parse_data_dir_arg(args)?;
+    let mut wfp_store = response::load_wfp_state(&data_dir);
+    wfp_store.records.clear();
+    let _ = response::save_wfp_state(&data_dir, &wfp_store);
+    let audit_note = match audit::restore_file_system_audit_policy(&data_dir) {
+        Ok(audit::AuditRestoreOutcome::Restored { success, failure }) => {
+            format!("restored auditpol (success={success}, failure={failure})")
+        }
+        Ok(audit::AuditRestoreOutcome::SkippedNoSnapshot) => {
+            "auditpol left unchanged (no prior snapshot)".to_string()
+        }
+        Ok(audit::AuditRestoreOutcome::SkippedExternalChange { .. }) => {
+            "auditpol left unchanged (external policy change detected)".to_string()
+        }
+        Ok(audit::AuditRestoreOutcome::NoChangeNeeded) => {
+            "auditpol unchanged (already matched prior state)".to_string()
+        }
+        Err(e) => format!("auditpol restore warning: {e}"),
+    };
     let report = decoys::uninstall_decoys_in_dir(&data_dir)?;
     println!(
-        "Stopped WinTripwire service, removed {} decoy file(s) and {} newly created directory(ies) ({} already missing).",
+        "Stopped WinTripwire service, removed {} decoy file(s) and {} newly created directory(ies) ({} already missing); {audit_note}.",
         report.removed_files, report.removed_dirs, report.skipped_missing
     );
     Ok(())

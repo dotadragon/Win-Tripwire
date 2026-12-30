@@ -1,4 +1,5 @@
 {
+  "private": true,
   "name": "win-tripwire",
   "version": "0.1.0",
   "description": "Lightweight Windows-native anti-infostealer decoy tripwire using NTFS SACLs and Security Event 4663",
@@ -18,9 +19,14 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:ui": "esbuild ui/src/app.js --bundle --minify --format=iife --outfile=ui/dist/app.js && node -e \"const fs=require('fs');fs.mkdirSync('ui/dist',{recursive:true});fs.copyFileSync('ui/src/index.html','ui/dist/index.html');fs.copyFileSync('ui/src/app.css','ui/dist/app.css');\"",
+    "build:ui": "esbuild ui/src/app.js --bundle --minify --tree-shaking=true --format=iife --outfile=ui/dist/app.js && node -e \"const fs=require('fs');fs.mkdirSync('ui/dist',{recursive:true});fs.copyFileSync('ui/src/index.html','ui/dist/index.html');fs.copyFileSync('ui/src/app.css','ui/dist/app.css');\"",
     "build:app": "node app/build-tauri.js",
-    "build:release": "node app/build-tauri.js --release"
+    "build:release": "node app/build-tauri.js --release",
+    "build:npm": "node dev/build_npm_pkg.js",
+    "verify:npm": "node dev/test_npm_pkg.js",
+    "pack:npm": "npm run build:npm && npm pack ./packages/win-tripwire --dry-run",
+    "ship": "powershell -ExecutionPolicy Bypass -File dev/ship_local.ps1",
+    "verify:all": "powershell -NoProfile -ExecutionPolicy Bypass -File dev/verify_all.ps1"
   },
   "engines": {
     "node": ">=18.0.0"

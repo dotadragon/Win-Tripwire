@@ -64,7 +64,8 @@
       </nav>
 
       <div class="rail-footer">
-        <span class="rail-ipc-badge mono" id="sidebarWsState" title="Native IPC connecting">● IPC</span>
+        <span class="rail-ipc-badge mono" id="sidebarWsState" title="Monitoring service status">Checking</span>
+        <span class="rail-version mono" aria-label="Application version">v0.1.0</span>
       </div>
     </aside>
 
@@ -109,13 +110,13 @@
                 <svg class="status-glyph" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5l5.5 2.4v4c0 3.3-2.3 5.9-5.5 6.6C4.8 13.8 2.5 11.2 2.5 7.9v-4L8 1.5z"/><path d="M5.5 8l1.8 1.8 3.2-3.4"/></svg>
                 <strong id="homeStatusLabel">Checking…</strong>
               </p>
-              <h1 id="homeTitle">Protected</h1>
+              <h1 id="homeTitle">Checking protection</h1>
               <p class="subtitle" id="homeSubtitle">Checking baits, audit policy, oplocks, and Event 4663 telemetry…</p>
-              <p class="muted learning-line" id="homeLearningLine">Learning mode is off</p>
               <dl class="hero-kpi-strip" aria-label="Live perimeter metrics">
-                <div class="kpi-stat"><dt>Caught</dt><dd class="mono" id="homeCaughtChip">0</dd></div>
-                <div class="kpi-stat"><dt>Trusted</dt><dd class="mono" id="homeTrustedChip">0</dd></div>
-                <div class="kpi-stat"><dt>Service RAM</dt><dd class="mono" id="homeRamChip">—</dd></div>
+                <div class="kpi-stat"><dd class="mono" id="homeCaughtChip">0</dd><dt>Caught</dt></div>
+                <div class="kpi-stat"><dd class="mono" id="homeTrustedChip">0</dd><dt>Trusted</dt></div>
+                <div class="kpi-stat"><dd class="mono" id="homeRamChip">—</dd><dt>Service RAM</dt></div>
+                <div class="kpi-stat"><dd class="kpi-learning-val" id="homeLearningLine">Off</dd><dt>Learning mode</dt></div>
               </dl>
             </div>
             <div class="radar-spacer" aria-hidden="true"></div>
@@ -146,33 +147,43 @@
               <div class="baits-linear-track" aria-hidden="true">
                 <div class="baits-linear-fill" id="homeBaitsBar"></div>
               </div>
-              <div class="traps-mini-toggles">
-                <button type="button" class="mini-trap-btn sb-switch" id="homeClipToggle">
-                  <span>Clipboard</span>
-                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="homeClipState">Off</strong></span>
+              <div class="traps-tile-grid">
+                <div class="trap-mini-tile trap-tile-baits">
+                  <span class="icon-well icon-well-teal" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/></svg>
+                  </span>
+                  <span class="trap-tile-label">Baits</span>
+                  <strong class="mono trap-tile-val" id="homeBaitsTileCount">Checking</strong>
+                </div>
+                <button type="button" class="mini-trap-btn sb-switch trap-mini-tile" id="homeClipToggle">
+                  <span class="icon-well icon-well-gold" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/></svg>
+                  </span>
+                  <span class="trap-tile-label">Clipboard</span>
+                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono sr-only" id="homeClipState">Off</strong></span>
                 </button>
-                <button type="button" class="mini-trap-btn sb-switch" id="homeMinerToggle">
-                  <span>Miner trap</span>
-                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="homeMinerState">Off</strong></span>
+                <button type="button" class="mini-trap-btn sb-switch trap-mini-tile" id="homeMinerToggle">
+                  <span class="icon-well icon-well-gold" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>
+                  </span>
+                  <span class="trap-tile-label">Miner trap</span>
+                  <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono sr-only" id="homeMinerState">Off</strong></span>
                 </button>
               </div>
             </article>
 
             <article class="glass-card beam-card safe-test-card">
               <div class="safe-test-copy">
-                <h2><span class="hud-index mono" aria-hidden="true">03 // </span><span class="hud-normal-only">Run the </span>safe test</h2>
-                <p class="muted">Verifies isolated Event 4663 read auditing.</p>
-                <div class="safe-test-row">
-                  <button type="button" class="btn-primary" id="homeSafeTestBtn">Run safe test</button>
-                  <span class="mono muted safe-test-inline" id="homeSafeTestResult">Ready</span>
+                <h2><span class="hud-index mono" aria-hidden="true">03 // </span>Protection test</h2>
+                <p class="muted">Check protection with a safe simulation.</p>
+                <div class="safe-test-status-row">
+                  <span class="safe-status-dot" aria-hidden="true"></span>
+                  <span class="safe-test-inline" id="homeSafeTestResult">Ready</span>
                 </div>
               </div>
-              <svg class="ih-icon ih-radar" viewBox="0 0 64 64" width="44" height="44" fill="none" stroke="var(--accent-secondary)" stroke-width="1.5" shape-rendering="geometricPrecision" aria-hidden="true">
-                <circle cx="32" cy="32" r="24" opacity="0.32"/>
-                <circle cx="32" cy="32" r="14" opacity="0.58" stroke="var(--accent-secondary)"/>
-                <circle cx="32" cy="32" r="3.5" fill="var(--accent)" stroke="none"/>
-                <path class="ih-radar-sweep" d="M32 32L50 18" stroke="var(--accent)"/>
-              </svg>
+              <button type="button" class="safe-play-btn" id="homeSafeTestBtn" aria-label="Run protection test" title="Run protection test">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5z"/></svg>
+              </button>
             </article>
           </aside>
         </div>
@@ -180,21 +191,29 @@
         <section class="glass-card sparkline-card" id="homeTelemetryCard">
           <div id="homeSparklinePanel" class="home-sparkline-panel">
             <div class="card-head">
-              <h2><span class="hud-index mono" aria-hidden="true">04 // </span><span class="hud-normal-only">Bait touches, last 30 days</span><span class="hud-cyber-only">Telemetry · 30 days</span></h2>
+              <div class="sparkline-head-left">
+                <h2><span class="hud-index mono" aria-hidden="true">04 // </span><span class="hud-normal-only">Bait touches, last 30 days</span><span class="hud-cyber-only">Telemetry · 30 days</span></h2>
+                <span class="sparkline-summary mono" id="sparklineSummary">0 touches · Peak 0</span>
+              </div>
               <button type="button" class="link-btn" id="seeAllHistoryBtn">
                 <span>View full history</span>
                 <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.5 3.5L13 8l-4.5 4.5"/></svg>
               </button>
             </div>
-            <div class="sparkline-wrap">
-              <svg id="sparklineSvg" class="sparkline-svg" viewBox="0 0 900 120" preserveAspectRatio="none" aria-label="30-day bait touches chart"></svg>
+            <div class="sparkline-wrap" id="sparklineWrap">
+              <svg id="sparklineSvg" class="sparkline-svg" viewBox="0 0 960 72" aria-label="30-day bait touches chart"></svg>
               <div id="sparklineTooltip" class="chart-tooltip" aria-hidden="true"></div>
+            </div>
+            <div class="sparkline-axis mono" aria-hidden="true">
+              <span>30d ago</span>
+              <span>15d ago</span>
+              <span>Today</span>
             </div>
           </div>
 
           <div id="safeTestProgressPanel" class="safe-test-progress hidden" aria-live="polite">
             <div class="card-head">
-              <h2><span class="hud-index mono" aria-hidden="true">04 // </span>Running the safe test</h2>
+              <h2><span class="hud-index mono" aria-hidden="true">04 // </span>Running the protection test</h2>
               <span class="mono muted" id="safeTestLiveTimer">0 ms</span>
             </div>
             <div class="safe-test-steps">
@@ -216,7 +235,7 @@
               <p class="subtitle" id="incidentSummary">Inspecting forensic attribution and heuristic TTPs.</p>
             </div>
             <div class="drawer-actions">
-              <span class="mono muted" id="incidentLatencyBadge">+0.05s</span>
+              <span class="mono muted" id="incidentLatencyBadge">Not recorded</span>
               <button type="button" class="btn-secondary" id="incidentBackBtn">Back to Home</button>
             </div>
           </header>
@@ -246,7 +265,7 @@
             <article class="glass-card panel incident-details-panel" id="incidentDetailsPanel">
               <div class="card-head">
                 <h2 id="incidentProcName">—</h2>
-                <span class="mono muted" id="incidentRiskBadge">Risk 0/100</span>
+                <span class="mono muted" id="incidentRiskBadge">Not recorded</span>
               </div>
               <dl class="kv-list">
                 <div><dt>Executable Path</dt><dd class="mono break-all" id="incidentProcPath">—</dd></div>
@@ -321,60 +340,109 @@
         <header class="view-header">
           <div>
             <h1 id="historyTitle">History</h1>
-            <p class="subtitle">12-week calendar activity and Event 4663 / Oplock forensic log.</p>
+            <p class="subtitle">Review detected activity and investigate security events.</p>
           </div>
-          <div class="kpi-row">
-            <div class="glass-card kpi-chip"><span>Caught</span><strong class="mono" id="histCaught">0</strong></div>
-            <div class="glass-card kpi-chip"><span>Trusted</span><strong class="mono" id="histTrusted">0</strong></div>
-            <div class="glass-card kpi-chip"><span>Noted quietly</span><strong class="mono" id="histNoted">0</strong></div>
+          <div class="hist-inline-kpis">
+            <div class="hist-inline-kpi"><strong class="mono hist-kpi-frost" id="histCaught">0</strong><span>Caught</span></div>
+            <span class="hist-kpi-sep" aria-hidden="true"></span>
+            <div class="hist-inline-kpi"><strong class="mono hist-kpi-gold" id="histTrusted">0</strong><span>Trusted</span></div>
+            <span class="hist-kpi-sep" aria-hidden="true"></span>
+            <div class="hist-inline-kpi"><strong class="mono muted" id="histNoted">0</strong><span>Noted quietly</span></div>
           </div>
         </header>
 
-        <div class="history-layout">
-          <section class="glass-card panel heatmap-card">
+        <div class="history-toolbar" role="search" aria-label="Filter history events">
+          <div class="hist-search-wrap">
+            <svg class="hist-search-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5" stroke-linecap="round"/></svg>
+            <label for="histSearchInput" class="sr-only">Search events, files, or applications</label>
+            <input id="histSearchInput" type="text" placeholder="Search events, files or applications…" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="hist-toolbar-right">
+            <div class="hist-filter-chips" id="histFilterChips" role="group" aria-label="Filter by outcome">
+              <button type="button" class="hist-chip active" data-hist-filter="all">All events</button>
+              <button type="button" class="hist-chip" data-hist-filter="caught">Caught</button>
+              <button type="button" class="hist-chip" data-hist-filter="trusted">Trusted</button>
+              <button type="button" class="hist-chip" data-hist-filter="let_go">Let go</button>
+            </div>
+            <button type="button" class="btn-secondary btn-compact hidden" id="histClearFiltersBtn">Clear</button>
+          </div>
+        </div>
+
+        <div class="history-layout" id="historyLayout">
+          <section class="glass-card panel heatmap-card" id="historyHeatmapCard">
             <div class="card-head">
               <h2>12-week activity</h2>
-              <span class="mono muted">Mon–Sun</span>
+              <div class="heatmap-legend" aria-hidden="true">
+                <span class="muted">Quiet</span>
+                <span class="heat-cell" title="Quiet"></span>
+                <span class="heat-cell harmless" title="Trusted"></span>
+                <span class="heat-cell caught ice-tile" title="Caught"><svg class="heat-ice-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8v12.4M2.6 5l10.8 6M13.4 5L2.6 11M6.4 3.2L8 4.8l1.6-1.6M6.4 12.8L8 11.2l1.6 1.6"/></svg></span>
+                <span class="muted">Caught</span>
+              </div>
             </div>
             <div class="heatmap-wrapper">
               <div class="heatmap-grid" id="heatmapGrid" aria-label="12 week calendar heatmap"></div>
               <div id="heatmapTooltip" class="chart-tooltip" aria-hidden="true"></div>
             </div>
-            <div class="heatmap-legend" aria-hidden="true">
-              <span class="muted">Quiet</span>
-              <span class="heat-cell" title="Quiet"></span>
-              <span class="heat-cell harmless" title="Trusted"></span>
-              <span class="heat-cell notice" title="Notice"></span>
-              <span class="heat-cell caught ice-tile" title="Caught"><svg class="heat-ice-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8v12.4M2.6 5l10.8 6M13.4 5L2.6 11M6.4 3.2L8 4.8l1.6-1.6M6.4 12.8L8 11.2l1.6 1.6"/></svg></span>
-              <span class="muted">Caught</span>
-            </div>
-            <div class="history-breakdown" id="historyBreakdown">
-              <div class="breakdown-stat">
-                <span class="muted">Active days (12w)</span>
-                <strong class="mono" id="histActiveDays">0 / 84</strong>
+            <dl class="history-breakdown" id="historyBreakdown">
+              <div class="breakdown-row">
+                <dt>Active days (12w)</dt>
+                <dd class="mono" id="histActiveDays">0 / 84</dd>
               </div>
-              <div class="breakdown-stat">
-                <span class="muted">Peak activity day</span>
-                <strong class="mono" id="histPeakDay">—</strong>
+              <div class="breakdown-row">
+                <dt>Peak activity</dt>
+                <dd class="mono" id="histPeakDay">—</dd>
               </div>
-              <div class="breakdown-stat">
-                <span class="muted">Most targeted</span>
-                <strong class="mono path-wrap" id="histTopTarget">—</strong>
+              <div class="breakdown-row">
+                <dt>Most targeted</dt>
+                <dd class="mono path-wrap" id="histTopTarget">—</dd>
               </div>
-              <div class="breakdown-stat">
-                <span class="muted">Latest verdict</span>
-                <strong class="mono" id="histLatestVerdict">—</strong>
+              <div class="breakdown-row">
+                <dt>Latest outcome</dt>
+                <dd class="mono" id="histLatestVerdict">—</dd>
               </div>
-            </div>
+            </dl>
           </section>
 
           <section class="glass-card panel history-feed-card">
-            <div class="card-head">
-              <h2>Event feed</h2>
+            <div class="card-head hist-feed-head">
+              <h2>Detected events</h2>
               <span class="mono muted" id="histFeedCount">0 items</span>
             </div>
             <div class="feed-list" id="historyFeed"></div>
           </section>
+
+          <aside class="glass-card panel history-inspector hidden" id="historyInspector" aria-label="Selected historical event inspector">
+            <div class="hist-insp-header">
+              <div class="hist-insp-meta-wrap">
+                <span class="mono muted hist-insp-id" id="histInspEventId">Event</span>
+                <h2 id="histInspTitle">Select an event</h2>
+              </div>
+              <div class="hist-insp-top-actions">
+                <span class="status-tag" id="histInspOutcome">Recorded</span>
+                <button type="button" class="btn-secondary btn-compact inspector-close-btn" id="histInspectorCloseBtn" aria-label="Close event inspector" title="Close (Esc)">✕</button>
+              </div>
+            </div>
+            <p class="muted hist-insp-desc" id="histInspSummary">Select any event from the feed to inspect its recorded details.</p>
+            <dl class="hist-insp-kv">
+              <div class="hist-kv-row"><dt>Application</dt><dd class="mono" id="histInspApp">—</dd></div>
+              <div class="hist-kv-row"><dt>Process ID</dt><dd class="mono" id="histInspPid">Not recorded</dd></div>
+              <div class="hist-kv-row"><dt>Signature</dt><dd class="mono" id="histInspSig">Not recorded</dd></div>
+              <div class="hist-kv-row"><dt>Timestamp</dt><dd class="mono" id="histInspTime">—</dd></div>
+              <div class="hist-kv-block">
+                <div class="hist-kv-block-head"><dt>Executable path</dt><button type="button" class="link-action-btn" id="histCopyExeBtn">Copy</button></div>
+                <dd class="mono path-wrap" id="histInspExePath">Not recorded</dd>
+              </div>
+              <div class="hist-kv-block">
+                <div class="hist-kv-block-head"><dt>Target bait path</dt><button type="button" class="link-action-btn" id="histCopyPathBtn">Copy</button></div>
+                <dd class="mono path-wrap" id="histInspBaitPath">—</dd>
+              </div>
+            </dl>
+            <div class="drawer-actions hist-insp-actions">
+              <button type="button" class="btn-primary hist-open-btn" id="histOpenFullBtn">Open full incident</button>
+              <button type="button" class="btn-secondary btn-compact hidden" id="histCopyShaBtn">Copy SHA-256</button>
+            </div>
+          </aside>
         </div>
       </section>
 
@@ -382,12 +450,12 @@
         <header class="view-header">
           <div>
             <h1 id="baitsTitle">Baits</h1>
-            <p class="subtitle">Inspect planted decoy folder locations, live SACL/Oplock checks, and realistic inert honeypot templates.</p>
+            <p class="subtitle">Inspect the decoys protecting your system.</p>
           </div>
           <form class="add-bait-form" id="addBaitForm">
             <div class="field-inline">
-              <label for="newBaitInput" class="field-label">New bait filename</label>
-              <input id="newBaitInput" name="filename" type="text" placeholder="seed-backup-2026.txt…" autocomplete="off" spellcheck="false" />
+              <label for="newBaitInput" class="sr-only">New bait filename</label>
+              <input id="newBaitInput" name="filename" type="text" placeholder="e.g. api_keys_backup.env…" autocomplete="off" spellcheck="false" />
             </div>
             <button type="submit" class="btn-primary">+ Add a bait</button>
           </form>
@@ -395,11 +463,11 @@
 
         <div class="baits-layout" id="baitsLayout" data-baits-mode="map">
           <section class="baits-map-col">
-            <div class="baits-map-bar glass-card">
-              <div class="baits-map-bar-copy">
-                <h2>Planted decoy perimeter</h2>
-                <span class="mono muted" id="baitsCountLabel">0 armed</span>
-                <span class="muted baits-map-hint">Click any 3D node to inspect</span>
+            <div class="baits-map-bar">
+              <div class="baits-armed-pill">
+                <span class="safe-status-dot" aria-hidden="true"></span>
+                <span>Planted decoy perimeter</span>
+                <strong class="mono accent-text" id="baitsCountLabel">0 armed</strong>
               </div>
               <div class="baits-mode-switch" role="group" aria-label="Baits display mode">
                 <button type="button" class="baits-mode-btn active" id="baitsModeMapBtn">3D Map</button>
@@ -421,7 +489,7 @@
                 <button type="button" class="btn-secondary btn-compact inspector-close-btn" id="inspectorCloseBtn" aria-label="Close inspector" title="Close (Esc)">✕</button>
               </div>
             </div>
-            <p class="muted" id="inspectorBanner">Only thieves open it.</p>
+            <p class="muted" id="inspectorBanner">Monitors unexpected access to this decoy file.</p>
             <dl class="kv-list">
               <div><dt>Folder Path</dt><dd class="mono path-wrap" id="inspectorDir">—</dd></div>
               <div><dt>Full File Path</dt><dd class="mono path-wrap" id="inspectorPath">—</dd></div>
@@ -438,11 +506,11 @@
 
         <footer class="glass-card health-strip">
           <div class="health-ring-wrap">
-            <svg viewBox="0 0 44 44" width="44" height="44" aria-hidden="true">
-              <circle cx="22" cy="22" r="18" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="4"/>
-              <circle id="healthRingCircle" cx="22" cy="22" r="18" fill="none" stroke="var(--accent)" stroke-width="4" stroke-dasharray="113.1" stroke-dashoffset="0" transform="rotate(-90 22 22)"/>
+            <svg class="health-ring" viewBox="0 0 44 44" width="44" height="44" aria-hidden="true">
+              <circle class="health-ring-track" cx="22" cy="22" r="18" fill="none" stroke-width="3.5"/>
+              <circle id="healthRingCircle" class="health-ring-arc" cx="22" cy="22" r="18" fill="none" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="113.1" stroke-dashoffset="0" transform="rotate(-90 22 22)"/>
             </svg>
-            <strong id="healthSummaryText">All 0 in place</strong>
+            <strong id="healthSummaryText">Checking bait health</strong>
           </div>
           <div class="health-items">
             <div class="health-item"><span>File auditing</span><strong id="healthAudit">—</strong></div>
@@ -590,9 +658,9 @@
                 </article>
 
                 <article class="glass-card panel">
-                  <h2>Run the safe test</h2>
+                  <h2>Protection test</h2>
                   <p class="muted" id="safeTestResultText">Tests an isolated Event 4663 read audit roundtrip.</p>
-                  <button type="button" class="btn-primary" id="settingsSafeTestBtn">Run safe test</button>
+                  <button type="button" class="btn-primary" id="settingsSafeTestBtn">Run protection test</button>
                 </article>
               </div>
             </div>
@@ -659,6 +727,67 @@
           </section>
 
           <section id="sub-updates" class="settings-section" data-section="updates">
+            <div class="updates-two-col">
+              <div class="glass-card panel app-updates-card" id="appUpdatesCard">
+                <div class="card-head">
+                  <div>
+                    <h2>App Updates</h2>
+                    <div class="update-version-hero mono" id="appCurrentVersion">v0.1.0</div>
+                    <p class="muted update-meta-line">Last checked <span class="mono" id="appLastChecked">Never</span></p>
+                  </div>
+                  <span class="status-tag update-status-pill" id="appUpdateStatusPill">Not checked</span>
+                </div>
+                <ol class="update-stepper" aria-label="Update pipeline">
+                  <li class="update-step">Check</li>
+                  <li class="update-step">Download</li>
+                  <li class="update-step">Verify</li>
+                  <li class="update-step">Install</li>
+                  <li class="update-step">Restart</li>
+                </ol>
+                <p class="muted" id="appUpdateMessage">Check GitHub Releases for signed Win-Tripwire updates.</p>
+                <div class="update-progress-wrap hidden" id="appUpdateProgressWrap" aria-live="polite">
+                  <div class="update-progress-track">
+                    <div class="update-progress-fill" id="appUpdateProgressFill"></div>
+                  </div>
+                  <div class="update-progress-meta mono">
+                    <span id="appUpdatePercent">0%</span>
+                    <span id="appUpdateSpeed">0.0 MB/s</span>
+                  </div>
+                </div>
+                <div class="update-actions-row">
+                  <button type="button" class="btn-primary" id="appUpdateActionBtn">Check for updates</button>
+                  <button type="button" class="mini-trap-btn sb-switch" id="appAutoCheckToggle" aria-pressed="true">
+                    <span>Check automatically on startup</span>
+                    <span class="sb-switch-meta"><span class="sb-pill"><span class="sb-knob"></span></span><strong class="mono" id="appAutoCheckState">On</strong></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="glass-card panel updates-info-card">
+                <h2>How updates work</h2>
+                <ul class="updates-info-list">
+                  <li>
+                    <span class="icon-well icon-well-teal" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>
+                    </span>
+                    <div><strong>Signed verification</strong><span class="muted">Every release is verified against the bundled minisign public key before install.</span></div>
+                  </li>
+                  <li>
+                    <span class="icon-well icon-well-gold" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg>
+                    </span>
+                    <div><strong>Baits preserved</strong><span class="muted">Planted decoys, SACLs, allowlists, and event history remain untouched.</span></div>
+                  </li>
+                  <li>
+                    <span class="icon-well icon-well-frost" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/></svg>
+                    </span>
+                    <div><strong>Brief restart</strong><span class="muted">Win-Tripwire swaps the binary cleanly and relaunches in a few seconds.</span></div>
+                  </li>
+                </ul>
+              </div>
+            </div>
+
             <div class="glass-card panel">
               <h2>Agent Build &amp; Integrity</h2>
               <dl class="kv-list">

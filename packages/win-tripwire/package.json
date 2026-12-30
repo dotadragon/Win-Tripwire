@@ -1,0 +1,34 @@
+{
+  "name": "win-tripwire",
+  "version": "0.1.0",
+  "description": "Explicit Windows installer launcher for Win-Tripwire desktop security application.",
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "win-tripwire": "bin/win-tripwire.cjs"
+  },
+  "files": [
+    "bin/win-tripwire.cjs",
+    "artifacts/Win-Tripwire-Setup.exe",
+    "artifacts/SHA256SUMS.txt",
+    "artifacts/Win-Tripwire-Setup.exe.sig",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {},
+  "keywords": [
+    "windows",
+    "security",
+    "tripwire",
+    "installer",
+    "desktop"
+  ]
+}

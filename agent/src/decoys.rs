@@ -4,22 +4,20 @@ use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SetNamedSecurityInfoW,
-    SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    SetFileTime, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    SetFileTime, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
 };
 use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
@@ -151,19 +149,22 @@ fn is_non_system_profile_dir(path: &Path) -> bool {
         .is_some_and(is_usable_interactive_user)
 }
 
-fn active_user_profile_fallback() -> Option<PathBuf> {
+fn users_root_dir() -> PathBuf {
     let sys_drive = env::var_os("SystemDrive")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:"));
-    let users_root = sys_drive.join("Users");
-    if let Some(user) = query_active_console_username() {
-        let cand = users_root.join(&user);
-        if cand.is_dir() {
-            return Some(cand);
-        }
-    }
-    if let Ok(rd) = fs::read_dir(&users_root) {
+    sys_drive.join("Users")
+}
+
+fn query_active_console_profile_dir() -> Option<PathBuf> {
+    let user = query_active_console_username()?;
+    let cand = users_root_dir().join(&user);
+    cand.is_dir().then_some(cand)
+}
+
+fn scan_users_dir_fallback() -> Option<PathBuf> {
+    if let Ok(rd) = fs::read_dir(users_root_dir()) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_dir() && is_non_system_profile_dir(&p) && p.join("AppData").is_dir() {
@@ -174,6 +175,20 @@ fn active_user_profile_fallback() -> Option<PathBuf> {
     None
 }
 
+fn resolve_user_profile_dir_with(
+    explicit_profile: Option<PathBuf>,
+    console_profile: Option<PathBuf>,
+    env_profile: Option<PathBuf>,
+    scan_fallback: Option<PathBuf>,
+) -> Option<PathBuf> {
+    // Prefer explicit CLI flag, then the active Session 1 console user (prevents UAC cross-account admin mismatch),
+    // then process USERPROFILE, then directory scan.
+    explicit_profile
+        .or(console_profile)
+        .or(env_profile)
+        .or(scan_fallback)
+}
+
 impl UserPaths {
     pub fn from_env() -> Result<Self, String> {
         Self::from_args_or_env(&[])
@@ -181,35 +196,22 @@ impl UserPaths {
 
     pub fn from_args_or_env(args: &[String]) -> Result<Self, String> {
         let explicit_profile = arg_value(args, "--user-profile").filter(|p| is_non_system_profile_dir(p));
+        let console_profile = query_active_console_profile_dir().filter(|p| is_non_system_profile_dir(p));
         let env_profile = env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| is_non_system_profile_dir(p));
 
-        let user_profile = explicit_profile
-            .or(env_profile)
-            .or_else(active_user_profile_fallback)
-            .ok_or_else(|| "Active interactive user profile directory could not be resolved".to_string())?;
+        let user_profile = resolve_user_profile_dir_with(
+            explicit_profile,
+            console_profile,
+            env_profile,
+            scan_users_dir_fallback(),
+        )
+        .ok_or_else(|| "Active interactive user profile directory could not be resolved".to_string())?;
 
-        let appdata = arg_value(args, "--appdata")
-            .filter(|p| is_non_system_profile_dir(p) || p.starts_with(&user_profile))
-            .or_else(|| {
-                env::var_os("APPDATA")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.starts_with(&user_profile))
-            })
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-
-        let local_appdata = arg_value(args, "--local-appdata")
-            .filter(|p| is_non_system_profile_dir(p) || p.starts_with(&user_profile))
-            .or_else(|| {
-                env::var_os("LOCALAPPDATA")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.starts_with(&user_profile))
-            })
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+        let appdata = resolve_user_sub_dir(args, "--appdata", "APPDATA", &user_profile, "Roaming");
+        let local_appdata = resolve_user_sub_dir(args, "--local-appdata", "LOCALAPPDATA", &user_profile, "Local");
 
         Ok(Self {
             user_profile,
@@ -217,6 +219,24 @@ impl UserPaths {
             local_appdata,
         })
     }
+}
+
+fn resolve_user_sub_dir(
+    args: &[String],
+    flag: &str,
+    env_key: &str,
+    user_profile: &Path,
+    appdata_sub: &str,
+) -> PathBuf {
+    arg_value(args, flag)
+        .filter(|p| is_non_system_profile_dir(p) || p.starts_with(user_profile))
+        .or_else(|| {
+            env::var_os(env_key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.starts_with(user_profile))
+        })
+        .unwrap_or_else(|| user_profile.join("AppData").join(appdata_sub))
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<PathBuf> {
@@ -266,6 +286,23 @@ pub fn verify_no_reparse_in_chain(path: &Path, stop_at: Option<&Path>) -> Result
     Ok(())
 }
 
+fn create_dirs_no_reparse(dir: &Path) -> Result<(), String> {
+    let mut acc = PathBuf::new();
+    for comp in dir.components() {
+        acc.push(comp.as_os_str());
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if acc.exists() {
+            verify_no_reparse_in_chain(&acc, None)?;
+        } else {
+            fs::create_dir(&acc)
+                .map_err(|e| format!("Failed creating directory {}: {e}", acc.display()))?;
+            verify_no_reparse_in_chain(&acc, None)?;
+        }
+    }
+    Ok(())
+}
 pub fn open_no_reparse_create_new(path: &Path) -> Result<File, std::io::Error> {
     OpenOptions::new()
         .write(true)
@@ -386,7 +423,7 @@ pub fn init_decoys_in_dir(paths: &UserPaths, data_dir: &Path) -> Result<InitRepo
     init_decoys_with_manifest(paths, &manifest_path)
 }
 
-/// Picks the earliest unused Chromium `Profile N` directory (`Profile 0`..`Profile 29`)
+/// Picks the earliest unused Chromium `Profile N` directory (`Profile 15`..`Profile 29`)
 /// so stealers enumerating profiles hit exact `Login Data`/`Cookies` traps without touching `Default`.
 pub fn select_non_colliding_chromium_profile(
     user_data_dir: &Path,
@@ -537,8 +574,7 @@ pub fn init_decoys_with_manifest(paths: &UserPaths, manifest_path: &Path) -> Res
             .ok_or_else(|| format!("Invalid decoy path without parent: {}", target.display()))?;
         let top_missing = find_top_missing_dir(parent);
         if let Some(ref top) = top_missing {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating directory {}: {e}", parent.display()))?;
+            create_dirs_no_reparse(parent)?;
             apply_ownership_and_times_for_tree_sid(
                 top,
                 parent,
@@ -633,10 +669,7 @@ fn uninstall_decoys_from_manifest(manifest_path: &Path) -> Result<UninstallRepor
         });
     }
 
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|e| format!("Failed reading {}: {e}", manifest_path.display()))?;
-    let manifest: DecoyManifest = serde_json::from_str(&raw)
-        .map_err(|e| format!("Failed parsing {}: {e}", manifest_path.display()))?;
+    let manifest = read_manifest_file(manifest_path)?;
     let allowed_roots = allowed_decoy_roots(&manifest);
 
     let mut removed_files = 0usize;
@@ -692,16 +725,18 @@ fn uninstall_decoys_from_manifest(manifest_path: &Path) -> Result<UninstallRepor
     })
 }
 
+fn read_manifest_file(manifest_path: &Path) -> Result<DecoyManifest, String> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| format!("Failed reading {}: {e}", manifest_path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("Failed parsing {}: {e}", manifest_path.display()))
+}
+
 pub fn load_manifest_from_dir(data_dir: &Path) -> Result<Option<DecoyManifest>, String> {
     let manifest_path = data_dir.join("manifest.json");
     if !manifest_path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("Failed reading {}: {e}", manifest_path.display()))?;
-    let manifest: DecoyManifest = serde_json::from_str(&raw)
-        .map_err(|e| format!("Failed parsing {}: {e}", manifest_path.display()))?;
-    Ok(Some(manifest))
+    read_manifest_file(&manifest_path).map(Some)
 }
 
 fn validate_custom_bait_name(name: &str) -> Result<&str, String> {
@@ -833,24 +868,32 @@ pub fn add_custom_bait(data_dir: &Path, filename: &str) -> Result<DecoyEntry, St
     Ok(entry)
 }
 
-pub fn replant_bait(data_dir: &Path, target_path: &str) -> Result<DecoyEntry, String> {
+fn load_validated_decoy_entry(
+    data_dir: &Path,
+    target_path: &str,
+) -> Result<(DecoyManifest, usize), String> {
     let manifest = load_manifest_from_dir(data_dir)?
         .ok_or_else(|| "manifest.json not found".to_string())?;
     let allowed_roots = allowed_decoy_roots(&manifest);
-    let entry = manifest
+    let idx = manifest
         .entries
-        .into_iter()
-        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
+        .iter()
+        .position(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
         .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
+    validate_managed_decoy_path(Path::new(&manifest.entries[idx].path), &allowed_roots)?;
+    Ok((manifest, idx))
+}
+
+pub fn replant_bait(data_dir: &Path, target_path: &str) -> Result<DecoyEntry, String> {
+    let (manifest, idx) = load_validated_decoy_entry(data_dir, target_path)?;
+    let entry = manifest.entries[idx].clone();
 
     let target = Path::new(&entry.path);
-    validate_managed_decoy_path(target, &allowed_roots)?;
     if !target.exists() {
         if let Some(parent) = target.parent() {
             let top_missing = find_top_missing_dir(parent);
             if let Some(ref top) = top_missing {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                create_dirs_no_reparse(parent)?;
                 let user_sid_guard = TokenUserSid::current()?;
                 apply_ownership_and_times_for_tree_sid(
                     top,
@@ -888,6 +931,10 @@ pub fn remove_bait(data_dir: &Path, target_path: &str) -> Result<(), String> {
 
     let entry = manifest.entries.remove(idx);
     if file_path.exists() {
+        let fh = crate::audit::open_pinned_no_reparse_handle(&file_path, 0x0002_0000)?;
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
         fs::remove_file(&file_path)
             .map_err(|e| format!("Failed removing {}: {e}", file_path.display()))?;
     }
@@ -901,17 +948,10 @@ pub fn remove_bait(data_dir: &Path, target_path: &str) -> Result<(), String> {
 
 pub fn preview_bait_content(data_dir: &Path, target_path: &str) -> Result<BaitPreview, String> {
     use std::io::Read;
-    let manifest = load_manifest_from_dir(data_dir)?
-        .ok_or_else(|| "manifest.json not found".to_string())?;
-    let allowed_roots = allowed_decoy_roots(&manifest);
-    let entry = manifest
-        .entries
-        .into_iter()
-        .find(|e| e.created && e.path.eq_ignore_ascii_case(target_path))
-        .ok_or_else(|| format!("Decoy not found or not managed by Win-Tripwire: {target_path}"))?;
+    let (manifest, idx) = load_validated_decoy_entry(data_dir, target_path)?;
+    let entry = manifest.entries[idx].clone();
 
     let target = Path::new(&entry.path);
-    validate_managed_decoy_path(target, &allowed_roots)?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -1171,24 +1211,25 @@ fn apply_ownership_and_times_for_tree_sid(
 }
 
 pub(crate) fn query_path_owner_sid_string(path: &Path) -> Option<String> {
-    if !path.exists() {
-        return None;
-    }
-    let mut wide = to_wide_nul(path);
+    const READ_CONTROL_MASK: u32 = 0x0002_0000;
+    let fh = crate::audit::open_pinned_no_reparse_handle(path, READ_CONTROL_MASK).ok()?;
     let mut owner_psid = PSID::default();
     let mut psd = PSECURITY_DESCRIPTOR::default();
     let err = unsafe {
-        GetNamedSecurityInfoW(
-            PCWSTR(wide.as_mut_ptr()),
+        GetSecurityInfo(
+            fh,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             Some(&mut owner_psid),
             None,
             None,
             None,
-            &mut psd,
+            Some(&mut psd),
         )
     };
+    unsafe {
+        let _ = CloseHandle(fh);
+    }
     if err.0 != 0 || owner_psid.0.is_null() {
         if !psd.0.is_null() {
             unsafe {
@@ -1216,14 +1257,8 @@ pub(crate) fn query_path_owner_sid_string(path: &Path) -> Option<String> {
     sid_str
 }
 
-fn open_dir_for_times(dir: &Path) -> Result<File, std::io::Error> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
-
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES.0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(dir)
+fn open_dir_for_times(dir: &Path) -> Result<File, String> {
+    crate::audit::open_pinned_no_reparse_file(dir, FILE_WRITE_ATTRIBUTES.0)
 }
 
 fn current_filetime_ticks() -> u64 {
@@ -1270,34 +1305,8 @@ fn set_handle_times(
     }
 }
 
-fn to_wide_nul(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
 fn set_owner_to_sid(path: &Path, sid: PSID) -> Result<(), String> {
-    let mut wide = to_wide_nul(path);
-    let err = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide.as_mut_ptr()),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            sid,
-            PSID::default(),
-            None,
-            None,
-        )
-    };
-    if err.0 != 0 {
-        return Err(format!(
-            "SetNamedSecurityInfoW owner failed for {} (win32 error {})",
-            path.display(),
-            err.0
-        ));
-    }
-    Ok(())
+    crate::audit::set_owner_to_sid_pinned(path, sid)
 }
 
 struct TokenUserSid {
@@ -2006,6 +2015,15 @@ mod tests {
         )
         .is_err());
         assert!(validate_managed_decoy_path(Path::new(r"\\evil\share\bait.txt"), &allowed).is_err());
+
+        // Cross-account UAC: active console user profile must win over admin USERPROFILE unless explicit --user-profile is passed.
+        let picked = resolve_user_profile_dir_with(
+            None,
+            Some(PathBuf::from(r"C:\Users\StandardUser")),
+            Some(PathBuf::from(r"C:\Users\ElevatedAdmin")),
+            None,
+        );
+        assert_eq!(picked, Some(PathBuf::from(r"C:\Users\StandardUser")));
 
         let _ = fs::remove_dir_all(&root);
     }

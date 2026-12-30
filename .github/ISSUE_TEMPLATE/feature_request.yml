@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a new defensive detector, UX improvement, or CLI feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What defensive or usability problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected Win32 sensor behavior, UI flow, or `wtw` CLI subcommand.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety & Scope Check
+      options:
+        - label: This feature is strictly defensive and non-destructive to real user data
+          required: true

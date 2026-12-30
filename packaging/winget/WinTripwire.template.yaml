@@ -1,0 +1,20 @@
+# Template only — replace placeholders before submitting to microsoft/winget-pkgs.
+# Requires a trusted Authenticode-signed public release artifact URL.
+PackageIdentifier: <Publisher>.WinTripwire
+PackageVersion: <VERSION>
+PackageLocale: en-US
+Publisher: <PUBLISHER_NAME>
+PackageName: Win-Tripwire
+License: MIT
+ShortDescription: Lightweight Windows-native anti-infostealer decoy tripwire using NTFS SACLs and Event 4663.
+InstallerType: nullsoft
+Scope: machine
+Architecture: x64
+Installers:
+  - Architecture: x64
+    InstallerUrl: <PUBLIC_HTTPS_URL_TO_Win-Tripwire-Setup.exe>
+    InstallerSha256: <UPPERCASE_SHA256_FROM_dist/SHA256SUMS.txt>
+    InstallerSwitches:
+      Silent: /S
+ManifestType: singleton
+ManifestVersion: 1.6.0
