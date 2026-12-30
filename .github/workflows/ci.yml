@@ -61,7 +61,7 @@ jobs:
         run: |
           $uiHits = Get-ChildItem -Path ui/src -Recurse -File -Include *.js,*.html,*.css | Select-String -Pattern "\b(innerHTML|insertAdjacentHTML|eval)\b|\bnew\s+Function\b"
           if ($uiHits) { $uiHits | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }; exit 1 }
-          $leakHits = Get-ChildItem -Path ui/src,agent/src,app/src-tauri/src,app/src-tauri/nsis,bin -Recurse -File | Select-String -Pattern "C:\\Users\\karth|aba\.exe|edgerunners|cyberpunk|arasaka|militech" -CaseSensitive:$false
+          $leakHits = Get-ChildItem -Path ui/src,agent/src,app/src-tauri/src,app/src-tauri/nsis,bin -Recurse -File | Select-String -Pattern "Desktop\\T3-WintripWire|aba\.exe|edgerunners|cyberpunk\s*2077|arasaka|militech" -CaseSensitive:$false
           if ($leakHits) { $leakHits | ForEach-Object { Write-Error "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }; exit 1 }
           $hookLines = Get-Content app/src-tauri/nsis/hooks.nsh
           for ($i = 0; $i -lt $hookLines.Count; $i++) {

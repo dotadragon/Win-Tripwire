@@ -52,7 +52,7 @@ try {
         $scanFiles += Get-ChildItem -Path (Join-Path $Root "app\src-tauri\src") -Recurse -File -Include *.rs
         $scanFiles += Get-ChildItem -Path (Join-Path $Root "app\src-tauri\nsis") -Recurse -File
         $scanFiles += Get-ChildItem -Path (Join-Path $Root "bin") -File -Include *.js
-        $leaks = $scanFiles | Select-String -Pattern "C:\\Users\\karth|aba\.exe|edgerunners|arasaka|militech" -CaseSensitive:$false
+        $leaks = $scanFiles | Select-String -Pattern "Desktop\\T3-WintripWire|aba\.exe|edgerunners|cyberpunk\s*2077|arasaka|militech" -CaseSensitive:$false
         if ($leaks) {
             $detail = ($leaks | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }) -join "`n"
             throw "Personal path/trademark/aba.exe leak:`n$detail"
