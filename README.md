@@ -28,9 +28,9 @@ Instead of competing as a kernel EDR or signature antivirus, Win-Tripwire plants
 
 End users **do not need Node.js, Rust, or developer tools**:
 
-1. Download **`Win-Tripwire-Setup.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/dotadragon/Win-Tripwire/releases).
+1. Download **`Win-Tripwire.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/dotadragon/Win-Tripwire/releases).
 2. Verify checksums & CI provenance (see section below).
-3. Run **`Win-Tripwire-Setup.exe`** and accept the Windows Administrator UAC prompt:
+3. Run **`Win-Tripwire.exe`** and accept the Windows Administrator UAC prompt:
    - Stops any prior `WinTripwire` service / `Win-Tripwire.exe` instance cleanly before upgrading files.
    - Installs `Win-Tripwire.exe`, `bin\tripwire-agent.exe`, and `bin\wtw.exe` into `C:\Program Files\Win-Tripwire\`.
    - Arms non-destructive inert decoys for the active interactive user, enables NTFS File System read auditing, starts the hardened `WinTripwire` service, registers `bin\` in `PATH`, and creates Start Menu shortcuts (`Win-Tripwire` & `WTW`).
@@ -46,11 +46,11 @@ Because indie open-source builds do not carry an EV Authenticode certificate, **
 
 ```powershell
 # 1. Verify exact SHA-256 checksums against SHA256SUMS.txt
-Get-FileHash .\Win-Tripwire-Setup.exe, .\Win-Tripwire.exe, .\tripwire-agent.exe, .\wtw.exe -Algorithm SHA256
+Get-FileHash .\Win-Tripwire.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 
 # 2. Verify GitHub Actions Build Provenance Attestations (GitHub CLI `gh`)
-gh attestation verify .\Win-Tripwire-Setup.exe --repo dotadragon/Win-Tripwire
+gh attestation verify .\Win-Tripwire.exe --repo dotadragon/Win-Tripwire
 gh attestation verify .\Win-Tripwire.exe       --repo dotadragon/Win-Tripwire
 gh attestation verify .\tripwire-agent.exe     --repo dotadragon/Win-Tripwire
 gh attestation verify .\wtw.exe                --repo dotadragon/Win-Tripwire
@@ -111,7 +111,7 @@ cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path agent/Cargo.toml
 cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
 
-npm run build:release    # Produces dist/Win-Tripwire-Setup.exe, dist/Win-Tripwire.exe & dist/SHA256SUMS.txt
+npm run build:release    # Produces dist/Win-Tripwire.exe & dist/SHA256SUMS.txt
 ```
 
 Dev CLI helper (`bin/cli.js`): `node .\bin\cli.js init`, `node .\bin\cli.js status`, `node .\bin\cli.js release`, `node .\bin\cli.js uninstall`.

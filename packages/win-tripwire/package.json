@@ -17,9 +17,9 @@
   },
   "files": [
     "bin/win-tripwire.cjs",
-    "artifacts/Win-Tripwire-Setup.exe",
+    "artifacts/Win-Tripwire.exe",
     "artifacts/SHA256SUMS.txt",
-    "artifacts/Win-Tripwire-Setup.exe.sig",
+    "artifacts/Win-Tripwire.exe.sig",
     "README.md",
     "LICENSE"
   ],

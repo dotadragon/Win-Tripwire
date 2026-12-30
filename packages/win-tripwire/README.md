@@ -16,6 +16,6 @@ npx win-tripwire --help
 
 ## Integrity & Authenticity Notice
 
-This package bundles `artifacts/Win-Tripwire-Setup.exe` and `artifacts/SHA256SUMS.txt` so the launcher can verify file integrity before execution.
+This package bundles `artifacts/Win-Tripwire.exe` and `artifacts/SHA256SUMS.txt` so the launcher can verify file integrity before execution.
 
 **Important:** A SHA-256 checksum shipped beside an installer checks integrity against accidental corruption, **not** independent publisher authenticity. Production releases should additionally carry a trusted Windows Authenticode signature verified by Windows UAC / SmartScreen.

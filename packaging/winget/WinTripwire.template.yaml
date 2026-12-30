@@ -12,7 +12,7 @@ Scope: machine
 Architecture: x64
 Installers:
   - Architecture: x64
-    InstallerUrl: <PUBLIC_HTTPS_URL_TO_Win-Tripwire-Setup.exe>
+    InstallerUrl: <PUBLIC_HTTPS_URL_TO_Win-Tripwire.exe>
     InstallerSha256: <UPPERCASE_SHA256_FROM_dist/SHA256SUMS.txt>
     InstallerSwitches:
       Silent: /S

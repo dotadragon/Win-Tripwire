@@ -171,11 +171,18 @@ function main() {
         `Expected deterministic NSIS installer "${expectedInstallerName}" not found in ${nsisDir}. Found: ${found.join(", ") || "none"}`
       );
     }
-    const setupDst = path.join(distDir, "Win-Tripwire-Setup.exe");
+    for (const stale of ["Win-Tripwire-Setup.exe", "Win-Tripwire-Setup.exe.sig", "Win-TripWire.exe"]) {
+      const stalePath = path.join(distDir, stale);
+      if (fs.existsSync(stalePath)) {
+        fs.unlinkSync(stalePath);
+      }
+    }
+
+    const setupDst = path.join(distDir, "Win-Tripwire.exe");
     fs.copyFileSync(setupSrc, setupDst);
 
     const sigSrc = `${setupSrc}.sig`;
-    const sigDst = path.join(distDir, "Win-Tripwire-Setup.exe.sig");
+    const sigDst = path.join(distDir, "Win-Tripwire.exe.sig");
     let hasSig = false;
     if (fs.existsSync(sigSrc)) {
       fs.copyFileSync(sigSrc, sigDst);
@@ -189,18 +196,9 @@ function main() {
       console.warn(`[WARN] Updater signature not generated (${sigSrc} missing).`);
     }
 
-    const builtExe = path.join(TAURI_DIR, "target", "release", "Win-TripWire.exe");
-    const distExe = path.join(distDir, "Win-TripWire.exe");
-    fs.copyFileSync(builtExe, distExe);
-    try {
-      fs.copyFileSync(builtExe, path.join(ROOT, "Win-TripWire.exe"));
-    } catch {
-    }
-
     const lines = [
-      `${sha256File(setupDst)}  Win-Tripwire-Setup.exe`,
-      ...(hasSig ? [`${sha256File(sigDst)}  Win-Tripwire-Setup.exe.sig`] : []),
-      `${sha256File(distExe)}  Win-TripWire.exe`,
+      `${sha256File(setupDst)}  Win-Tripwire.exe`,
+      ...(hasSig ? [`${sha256File(sigDst)}  Win-Tripwire.exe.sig`] : []),
     ];
     fs.writeFileSync(path.join(distDir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
 
@@ -210,7 +208,7 @@ function main() {
     }
 
     const mb = (fs.statSync(setupDst).size / (1024 * 1024)).toFixed(2);
-    console.log(`Built Win-Tripwire-Setup.exe (${mb} MB, sig=${hasSig ? "present" : "missing"}) -> ${setupDst}`);
+    console.log(`Built Win-Tripwire.exe (${mb} MB, sig=${hasSig ? "present" : "missing"}) -> ${setupDst}`);
     return;
   }
 

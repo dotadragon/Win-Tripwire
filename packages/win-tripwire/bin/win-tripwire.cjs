@@ -8,7 +8,7 @@ const path = require("node:path");
 
 const PKG_ROOT = path.resolve(__dirname, "..");
 const ARTIFACTS_DIR = path.join(PKG_ROOT, "artifacts");
-const INSTALLER_PATH = path.join(ARTIFACTS_DIR, "Win-Tripwire-Setup.exe");
+const INSTALLER_PATH = path.join(ARTIFACTS_DIR, "Win-Tripwire.exe");
 const CHECKSUMS_PATH = path.join(ARTIFACTS_DIR, "SHA256SUMS.txt");
 const DEFAULT_INSTALL_DIR = path.join(process.env.ProgramFiles || "C:\\Program Files", "Win-Tripwire");
 const DEFAULT_WTW_EXE = path.join(DEFAULT_INSTALL_DIR, "Win-Tripwire.exe");
@@ -98,19 +98,19 @@ function runInstall(opts) {
   }
 
   const sumsContent = fs.readFileSync(checksumsPath, "utf8");
-  const expected = parseExpectedHash(sumsContent, "Win-Tripwire-Setup.exe");
+  const expected = parseExpectedHash(sumsContent, "Win-Tripwire.exe");
   if (!expected) {
-    console.error("Checksum manifest does not contain an entry for Win-Tripwire-Setup.exe.");
+    console.error("Checksum manifest does not contain an entry for Win-Tripwire.exe.");
     return 3;
   }
 
   const actual = sha256File(installerPath);
   if (actual !== expected) {
-    console.error(`Integrity check FAILED for Win-Tripwire-Setup.exe.\n  expected: ${expected}\n  actual:   ${actual}`);
+    console.error(`Integrity check FAILED for Win-Tripwire.exe.\n  expected: ${expected}\n  actual:   ${actual}`);
     return 4;
   }
 
-  console.log("[OK] Verified SHA-256 integrity of bundled Win-Tripwire-Setup.exe.");
+  console.log("[OK] Verified SHA-256 integrity of bundled Win-Tripwire.exe.");
   console.log("Note: Local SHA-256 verifies file integrity, not independent publisher authenticity.");
   console.log(`Launching installer normally (UAC preserved): ${installerPath}`);
 

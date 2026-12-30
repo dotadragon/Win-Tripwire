@@ -15,7 +15,7 @@ body:
         - Windows Service / Agent (`tripwire-agent.exe`)
         - Desktop GUI (`Win-Tripwire.exe`)
         - Terminal CLI (`wtw.exe`)
-        - Installer / Uninstaller (`Win-Tripwire-Setup.exe`)
+        - Installer / Uninstaller (`Win-Tripwire.exe`)
         - Documentation / Accessibility
     validations:
       required: true
