@@ -3643,6 +3643,167 @@ fn apply_trusted_rule_update(
     }
 }
 
+fn kill_outcome_metadata(
+    report: &response::KillVerificationReport,
+) -> (&'static str, &'static str, &'static str, String) {
+    match report.state {
+        response::KillOutcomeState::VerifiedTerminated => (
+            "killed",
+            "killed",
+            "process_killed",
+            format!(
+                "Verified termination ({}/{} killed, exit={:?}, {}ms)",
+                report.killed_count,
+                report.total_targets,
+                report.root_exit_code,
+                report.kill_latency_ms
+            ),
+        ),
+        response::KillOutcomeState::ExitedBeforeKill => (
+            "exited_before_kill",
+            "exited",
+            "process_already_exited",
+            format!(
+                "Process already exited before kill (exit={:?})",
+                report.root_exit_code
+            ),
+        ),
+        response::KillOutcomeState::PartialKill => (
+            "partial_kill",
+            "partial",
+            "kill_partial",
+            format!(
+                "Partial kill: {}/{} terminated, {} surviving",
+                report.killed_count, report.total_targets, report.surviving_count
+            ),
+        ),
+        response::KillOutcomeState::KillFailed => (
+            "kill_failed",
+            "failed",
+            "kill_failed",
+            format!(
+                "Kill failed ({} surviving): {}",
+                report.surviving_count,
+                report
+                    .entries
+                    .iter()
+                    .find_map(|e| e.error.as_deref())
+                    .unwrap_or("unknown error")
+            ),
+        ),
+        response::KillOutcomeState::RespawnDetected => (
+            "respawn_detected",
+            "active",
+            "respawn_detected",
+            "Process respawn detected after kill".to_string(),
+        ),
+    }
+}
+
+fn snapshot_all_pids() -> std::collections::HashSet<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut pids = std::collections::HashSet::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return pids;
+    };
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut pe) }.is_ok() {
+        loop {
+            pids.insert(pe.th32ProcessID);
+            if unsafe { Process32NextW(snap, &mut pe) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    pids
+}
+
+fn find_respawned_pid_by_exe(
+    target_exe_norm: &str,
+    exclude_pids: &std::collections::HashSet<u32>,
+) -> Option<u32> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let self_pid = std::process::id();
+    for pid in snapshot_all_pids() {
+        if pid <= 4 || pid == self_pid || exclude_pids.contains(&pid) {
+            continue;
+        }
+        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            continue;
+        };
+        let exe = attribution::query_handle_exe_path(h);
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if exe.is_some_and(|p| p.trim().to_ascii_lowercase() == target_exe_norm) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn spawn_post_kill_respawn_watcher(
+    alerts_path: PathBuf,
+    data_dir: PathBuf,
+    alert_id: String,
+    killed_pid: u32,
+    killed_exe: String,
+    baseline_pids: std::collections::HashSet<u32>,
+    flight_recorder: Arc<Mutex<FlightRecorder>>,
+) {
+    if !killed_exe.contains('\\') && !killed_exe.contains('/') {
+        return;
+    }
+    let target_norm = killed_exe.trim().to_ascii_lowercase();
+    let _ = thread::spawn(move || {
+        let started = Instant::now();
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(400));
+            if let Some(new_pid) = find_respawned_pid_by_exe(&target_norm, &baseline_pids) {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                response::append_debug_log(
+                    &data_dir,
+                    &format!(
+                        "respawn_detected alert_id={alert_id} killed_pid={killed_pid} respawn_pid={new_pid} latency_ms={elapsed_ms} exe={killed_exe}"
+                    ),
+                );
+                if let Ok(mut fr) = flight_recorder.lock() {
+                    fr.record("respawn_detected", new_pid, &killed_exe, &alert_id);
+                }
+                let _ = response::update_alert_in_jsonl(
+                    &alerts_path,
+                    response::ALERTS_MAX_ARCHIVES,
+                    &alert_id,
+                    |r| {
+                        r.verdict = "respawn_detected".to_string();
+                        if let Some(ref mut rep) = r.kill_report {
+                            rep.state = response::KillOutcomeState::RespawnDetected;
+                            rep.respawn_pid = Some(new_pid);
+                            rep.respawn_latency_ms = Some(elapsed_ms);
+                        }
+                        r.timeline.push(TimelineStep {
+                            offset_ms: elapsed_ms,
+                            label: format!(
+                                "Respawn detected: PID {new_pid} relaunched after {elapsed_ms}ms"
+                            ),
+                        });
+                    },
+                );
+                break;
+            }
+        }
+    });
+}
+
 fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
     let data_dir = &ctx.data_dir;
     let sub_healthy = &ctx.sub_healthy;
@@ -4108,7 +4269,7 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 Ok(v) => v,
                 Err(error) => return IpcResponse::Error { ok: false, error },
             };
-            if rec.verdict == "killed" {
+            if rec.verdict == "killed" || rec.verdict == "exited_before_kill" {
                 return IpcResponse::BaitUpdated {
                     ok: true,
                     entry: None,
@@ -4120,76 +4281,179 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 .as_deref()
                 .unwrap_or(&rec.process.event_process_name);
             let kill_res = if rec.process.pid > 0 {
-                response::terminate_verified_process(
+                response::terminate_verified_process_detailed(
                     rec.process.pid,
                     rec.process.create_time_ticks,
                     rec.process.verified_exe_path.as_deref(),
                 )
             } else {
-                Ok(false)
+                Ok(response::KillVerificationReport {
+                    state: response::KillOutcomeState::ExitedBeforeKill,
+                    root_pid: 0,
+                    root_create_time_ticks: None,
+                    root_exe_path: rec.process.verified_exe_path.clone(),
+                    root_exit_code: None,
+                    kill_latency_ms: 0,
+                    total_targets: 0,
+                    killed_count: 0,
+                    surviving_count: 0,
+                    entries: Vec::new(),
+                    respawn_pid: None,
+                    respawn_latency_ms: None,
+                    verified_at_unix: now_unix_secs(),
+                })
             };
             match kill_res {
-                Ok(killed) => {
-                    let removed = if rec.network_cut {
+                Ok(report) => {
+                    let (new_verdict, freeze_state, flight_event, timeline_label) =
+                        kill_outcome_metadata(&report);
+                    let (removed, wfp_released_ok) = if rec.network_cut
+                        && report.surviving_count == 0
+                        && matches!(
+                            report.state,
+                            response::KillOutcomeState::VerifiedTerminated
+                                | response::KillOutcomeState::ExitedBeforeKill
+                        ) {
                         match response::release_wfp_for_incident(data_dir, &alert_id) {
-                            Ok(rel) => rel.deleted_filter_keys.len(),
+                            Ok(rel) => (rel.deleted_filter_keys.len(), true),
                             Err(e) => {
                                 response::append_debug_log(
                                     data_dir,
                                     &format!("kill_release_wfp_err alert_id={alert_id} err={e}"),
                                 );
-                                0
+                                (0, false)
                             }
                         }
                     } else {
-                        0
+                        (0, false)
                     };
                     let mut fstore = response::load_freeze_state(data_dir);
-                    fstore.mark_state(&alert_id, "killed");
+                    fstore.mark_state(&alert_id, freeze_state);
                     let _ = response::save_freeze_state(data_dir, &fstore);
                     response::append_debug_log(
                         data_dir,
                         &format!(
-                            "kill_process alert_id={alert_id} pid={} killed={killed} wfp_removed={removed}",
-                            rec.process.pid
+                            "kill_process alert_id={alert_id} pid={} state={:?} killed={} total={} surviving={} exit={:?} latency_ms={} wfp_removed={removed} wfp_released={wfp_released_ok}",
+                            rec.process.pid,
+                            report.state,
+                            report.killed_count,
+                            report.total_targets,
+                            report.surviving_count,
+                            report.root_exit_code,
+                            report.kill_latency_ms
                         ),
                     );
                     if let Ok(mut fr) = flight_recorder.lock() {
-                        fr.record(
-                            if killed { "process_killed" } else { "process_already_exited" },
-                            rec.process.pid,
-                            proc_exe,
-                            &alert_id,
-                        );
+                        fr.record(flight_event, rec.process.pid, proc_exe, &alert_id);
                     }
-                    match response::update_alert_in_jsonl(
+                    let update_res = response::update_alert_in_jsonl(
                         &alerts_path,
                         response::ALERTS_MAX_ARCHIVES,
                         &alert_id,
                         |r| {
-                            r.verdict = "killed".to_string();
-                            r.network_cut = false;
+                            r.verdict = new_verdict.to_string();
+                            r.kill_report = Some(report.clone());
+                            if wfp_released_ok {
+                                r.network_cut = false;
+                                r.wfp_filter_keys.clear();
+                            }
                             r.timeline.push(TimelineStep {
-                                offset_ms: 0,
-                                label: if killed {
-                                    "Process terminated by operator (TerminateProcess)".to_string()
-                                } else {
-                                    "Process already exited when Kill requested".to_string()
-                                },
+                                offset_ms: report.kill_latency_ms,
+                                label: timeline_label.clone(),
                             });
                         },
-                    ) {
-                        Ok(_) => IpcResponse::BaitUpdated {
+                    );
+                    if let Err(error) = update_res {
+                        return IpcResponse::Error { ok: false, error };
+                    }
+                    if report.state == response::KillOutcomeState::VerifiedTerminated {
+                        let mut baseline_pids = snapshot_all_pids();
+                        baseline_pids.insert(rec.process.pid);
+                        if let Some(watch_exe) = report
+                            .root_exe_path
+                            .clone()
+                            .or_else(|| rec.process.verified_exe_path.clone())
+                        {
+                            spawn_post_kill_respawn_watcher(
+                                alerts_path,
+                                data_dir.to_path_buf(),
+                                alert_id,
+                                rec.process.pid,
+                                watch_exe,
+                                baseline_pids,
+                                flight_recorder.clone(),
+                            );
+                        }
+                    }
+                    match report.state {
+                        response::KillOutcomeState::VerifiedTerminated
+                        | response::KillOutcomeState::ExitedBeforeKill => IpcResponse::BaitUpdated {
                             ok: true,
                             entry: None,
                         },
-                        Err(error) => IpcResponse::Error { ok: false, error },
+                        response::KillOutcomeState::PartialKill
+                        | response::KillOutcomeState::KillFailed
+                        | response::KillOutcomeState::RespawnDetected => IpcResponse::Error {
+                            ok: false,
+                            error: format!(
+                                "Kill incomplete (state={:?}, killed={}/{}, surviving={})",
+                                report.state,
+                                report.killed_count,
+                                report.total_targets,
+                                report.surviving_count
+                            ),
+                        },
                     }
                 }
                 Err(error) => {
                     if let Ok(mut fr) = flight_recorder.lock() {
                         fr.record("kill_failed", rec.process.pid, proc_exe, &error);
                     }
+                    response::append_debug_log(
+                        data_dir,
+                        &format!(
+                            "kill_process_error alert_id={alert_id} pid={} error={error}",
+                            rec.process.pid
+                        ),
+                    );
+                    let fail_report = response::KillVerificationReport {
+                        state: response::KillOutcomeState::KillFailed,
+                        root_pid: rec.process.pid,
+                        root_create_time_ticks: rec.process.create_time_ticks,
+                        root_exe_path: rec.process.verified_exe_path.clone(),
+                        root_exit_code: None,
+                        kill_latency_ms: 0,
+                        total_targets: 1,
+                        killed_count: 0,
+                        surviving_count: 1,
+                        entries: vec![response::ProcessKillEntry {
+                            pid: rec.process.pid,
+                            create_time_ticks: rec.process.create_time_ticks,
+                            exe_path: rec.process.verified_exe_path.clone(),
+                            is_root: true,
+                            state: "failed".to_string(),
+                            exit_code: None,
+                            error: Some(error.clone()),
+                        }],
+                        respawn_pid: None,
+                        respawn_latency_ms: None,
+                        verified_at_unix: now_unix_secs(),
+                    };
+                    let _ = response::update_alert_in_jsonl(
+                        &alerts_path,
+                        response::ALERTS_MAX_ARCHIVES,
+                        &alert_id,
+                        |r| {
+                            if r.verdict != "frozen" {
+                                r.verdict = "kill_failed".to_string();
+                            }
+                            r.kill_report = Some(fail_report.clone());
+                            r.timeline.push(TimelineStep {
+                                offset_ms: 0,
+                                label: format!("Kill failed: {error}"),
+                            });
+                        },
+                    );
                     IpcResponse::Error { ok: false, error }
                 }
             }
@@ -5970,8 +6234,14 @@ mod tests {
         }
     }
 
+    static LIVE_STATUS_CACHE_TEST_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+
     #[test]
     fn cached_live_status_returns_stale_immediately_without_blocking_ipc() {
+        let _cache_guard = LIVE_STATUS_CACHE_TEST_GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let lock = LIVE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
         let mut stale = compute_live_status_from_probe(HealthProbeInput {
             monitor_pid: Some(std::process::id()),
@@ -6053,6 +6323,10 @@ mod tests {
 
     #[test]
     fn cached_live_status_preserves_oplock_missing_paths() {
+        let _cache_guard = LIVE_STATUS_CACHE_TEST_GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let missing = vec![r"C:\Users\a\missing.ldb (CreateFileW failed)".to_string()];
         let lock = LIVE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
         let cached_val = compute_live_status_from_probe(HealthProbeInput {
@@ -6153,5 +6427,174 @@ mod tests {
         assert_eq!(actions[1].Type, SC_ACTION_RESTART);
         assert_eq!(actions[1].Delay, 15_000);
         assert_eq!(actions[2].Type, SC_ACTION_NONE);
+    }
+
+    #[test]
+    fn kill_outcome_metadata_never_maps_exited_or_partial_to_killed() {
+        let mk = |state: response::KillOutcomeState| response::KillVerificationReport {
+            state,
+            root_pid: 1234,
+            root_create_time_ticks: Some(100),
+            root_exe_path: Some(r"C:\temp\a.exe".to_string()),
+            root_exit_code: Some(1),
+            kill_latency_ms: 10,
+            total_targets: 2,
+            killed_count: 1,
+            surviving_count: 1,
+            entries: Vec::new(),
+            respawn_pid: None,
+            respawn_latency_ms: None,
+            verified_at_unix: 0,
+        };
+        assert_eq!(
+            kill_outcome_metadata(&mk(response::KillOutcomeState::VerifiedTerminated)).0,
+            "killed"
+        );
+        assert_eq!(
+            kill_outcome_metadata(&mk(response::KillOutcomeState::ExitedBeforeKill)).0,
+            "exited_before_kill"
+        );
+        assert_eq!(
+            kill_outcome_metadata(&mk(response::KillOutcomeState::PartialKill)).0,
+            "partial_kill"
+        );
+        assert_eq!(
+            kill_outcome_metadata(&mk(response::KillOutcomeState::KillFailed)).0,
+            "kill_failed"
+        );
+        assert_eq!(
+            kill_outcome_metadata(&mk(response::KillOutcomeState::RespawnDetected)).0,
+            "respawn_detected"
+        );
+    }
+
+    #[test]
+    fn find_respawned_pid_by_exe_excludes_baseline_and_self() {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let my_pid = std::process::id();
+        let temp_dir = std::env::temp_dir().join(format!("wtw_p4b_find_respawn_{my_pid}"));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let sim_exe = temp_dir.join(format!("wtw_find_respawn_sim_{my_pid}.exe"));
+        fs::copy(r"C:\Windows\System32\cmd.exe", &sim_exe).expect("copy cmd.exe");
+
+        let mut child = std::process::Command::new(&sim_exe)
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn isolated sim child");
+        let pid = child.id();
+        thread::sleep(Duration::from_millis(100));
+        let exe_norm = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .ok()
+                .and_then(|h| {
+                    let p = attribution::query_handle_exe_path(h);
+                    let _ = CloseHandle(h);
+                    p
+                })
+        }
+        .map(|s| s.trim().to_ascii_lowercase());
+
+        let (found_when_included, found_when_excluded) = if let Some(ref norm) = exe_norm {
+            let mut exclude = snapshot_all_pids();
+            exclude.remove(&pid);
+            let a = find_respawned_pid_by_exe(norm, &exclude);
+            exclude.insert(pid);
+            let b = find_respawned_pid_by_exe(norm, &exclude);
+            (a, b)
+        } else {
+            (None, None)
+        };
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(exe_norm.is_some(), "failed to query isolated child exe path");
+        assert_eq!(found_when_included, Some(pid));
+        assert_eq!(found_when_excluded, None);
+    }
+
+    #[test]
+    fn adversarial_respawn_watcher_updates_jsonl_on_relaunch() {
+        let my_pid = std::process::id();
+        let temp_dir = std::env::temp_dir().join(format!("wtw_p4_respawn_{my_pid}"));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let sim_exe = temp_dir.join(format!("wtw_respawn_sim_{my_pid}.exe"));
+        fs::copy(r"C:\Windows\System32\cmd.exe", &sim_exe).expect("copy cmd.exe");
+        let sim_exe_str = sim_exe.to_string_lossy().to_string();
+
+        let alerts_path = temp_dir.join("alerts.jsonl");
+        let alert = AlertRecord {
+            alert_id: "p4-respawn-test-1".to_string(),
+            verdict: "killed".to_string(),
+            kill_report: Some(response::KillVerificationReport {
+                state: response::KillOutcomeState::VerifiedTerminated,
+                root_pid: 999991,
+                root_create_time_ticks: None,
+                root_exe_path: Some(sim_exe_str.clone()),
+                root_exit_code: Some(1),
+                kill_latency_ms: 15,
+                total_targets: 1,
+                killed_count: 1,
+                surviving_count: 0,
+                entries: Vec::new(),
+                respawn_pid: None,
+                respawn_latency_ms: None,
+                verified_at_unix: now_unix_secs(),
+            }),
+            ..Default::default()
+        };
+        let line = serde_json::to_string(&alert).expect("serialize alert");
+        fs::write(&alerts_path, format!("{line}\n")).expect("write alerts.jsonl");
+
+        let baseline_pids = snapshot_all_pids();
+        let fr = Arc::new(Mutex::new(FlightRecorder::default()));
+        spawn_post_kill_respawn_watcher(
+            alerts_path.clone(),
+            temp_dir.clone(),
+            "p4-respawn-test-1".to_string(),
+            999991,
+            sim_exe_str,
+            baseline_pids,
+            fr,
+        );
+
+        thread::sleep(Duration::from_millis(250));
+        let mut child = std::process::Command::new(&sim_exe)
+            .args(["/C", "ping -n 15 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn simulated respawn exe");
+        let respawned_pid = child.id();
+
+        let deadline = Instant::now() + Duration::from_millis(3500);
+        let mut updated: Option<AlertRecord> = None;
+        while Instant::now() < deadline {
+            if let Ok(content) = fs::read_to_string(&alerts_path) {
+                if let Some(first_line) = content.lines().find(|l| !l.trim().is_empty()) {
+                    if let Ok(parsed) = serde_json::from_str::<AlertRecord>(first_line) {
+                        if parsed.verdict == "respawn_detected" {
+                            updated = Some(parsed);
+                            break;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        thread::sleep(Duration::from_millis(50));
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        let updated = updated.expect("expected alerts.jsonl verdict to transition to respawn_detected");
+        assert_eq!(updated.verdict, "respawn_detected");
+        let rep = updated.kill_report.expect("kill_report present");
+        assert_eq!(rep.state, response::KillOutcomeState::RespawnDetected);
+        assert_eq!(rep.respawn_pid, Some(respawned_pid));
+        assert!(rep.respawn_latency_ms.is_some());
     }
 }

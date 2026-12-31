@@ -567,30 +567,100 @@ function formatRiskScore(score) {
 function normalizeVerdict(verdict) {
   const raw = String(verdict || "").trim().toLowerCase();
   const isFrozen = raw === "frozen";
-  const isKilled = raw === "killed" || raw === "terminated";
+  const isKilled = raw === "killed" || raw === "terminated" || raw === "verified_terminated";
+  const isExitedBeforeKill = raw === "exited_before_kill";
+  const isPartialKill = raw === "partial_kill";
+  const isKillFailed = raw === "kill_failed";
+  const isRespawnDetected = raw === "respawn_detected";
   const isLetGo = raw === "let_go" || raw === "allowed" || raw === "allowed_once";
   const isTrusted = raw === "trusted";
   const isAlert = raw === "alert" || raw === "logged" || raw === "detected";
+  const isWarningOutcome = isPartialKill || isKillFailed || isRespawnDetected;
   const label = isFrozen
     ? "Frozen"
     : isKilled
-      ? "Killed"
-      : isLetGo
-        ? "Let go"
-        : isTrusted
-          ? "Trusted"
-          : isAlert
-            ? "Logged"
-            : "Unknown";
+      ? "Verified Killed"
+      : isExitedBeforeKill
+        ? "Exited Before Kill"
+        : isPartialKill
+          ? "Partial Kill"
+          : isKillFailed
+            ? "Kill Failed"
+            : isRespawnDetected
+              ? "Respawn Detected"
+              : isLetGo
+                ? "Let go"
+                : isTrusted
+                  ? "Trusted"
+                  : isAlert
+                    ? "Logged"
+                    : "Unknown";
+  const key = isFrozen
+    ? "frozen"
+    : isKilled
+      ? "killed"
+      : isExitedBeforeKill
+        ? "exited_before_kill"
+        : isPartialKill
+          ? "partial_kill"
+          : isKillFailed
+            ? "kill_failed"
+            : isRespawnDetected
+              ? "respawn_detected"
+              : isLetGo
+                ? "let_go"
+                : isTrusted
+                  ? "trusted"
+                  : isAlert
+                    ? "alert"
+                    : "unknown";
   return {
-    key: isFrozen ? "frozen" : isKilled ? "killed" : isLetGo ? "let_go" : isTrusted ? "trusted" : isAlert ? "alert" : "unknown",
+    key,
     label,
     isFrozen,
     isKilled,
+    isExitedBeforeKill,
+    isPartialKill,
+    isKillFailed,
+    isRespawnDetected,
+    isWarningOutcome,
     isLetGo,
     isTrusted,
-    isResolved: isKilled || isLetGo || isTrusted,
+    isResolved: isKilled || isExitedBeforeKill || isLetGo || isTrusted,
   };
+}
+
+function formatKillReportDetail(report) {
+  if (!report || typeof report !== "object") return "";
+  const st = String(report.state || "").toLowerCase();
+  const killed = Number(report.killed_count ?? 0);
+  const total = Number(report.total_targets ?? 0);
+  const surviving = Number(report.surviving_count ?? 0);
+  const exitText = report.root_exit_code !== null && report.root_exit_code !== undefined
+    ? `exit ${report.root_exit_code}`
+    : "exit n/a";
+  const latencyText = `${Number(report.kill_latency_ms ?? 0)}ms`;
+  const firstErr = Array.isArray(report.entries)
+    ? (report.entries.find((e) => e && e.error)?.error || "")
+    : "";
+  if (st === "verified_terminated") {
+    return `Verified dead (${killed}/${total} killed · ${exitText} · ${latencyText})`;
+  }
+  if (st === "exited_before_kill") {
+    return `Exited before kill (${exitText})`;
+  }
+  if (st === "partial_kill") {
+    return `Partial kill (${killed}/${total} killed, ${surviving} surviving${firstErr ? ` · ${firstErr}` : ""})`;
+  }
+  if (st === "kill_failed") {
+    return `Kill failed (${surviving} surviving${firstErr ? ` · ${firstErr}` : ""})`;
+  }
+  if (st === "respawn_detected") {
+    const rPid = report.respawn_pid ?? "?";
+    const rMs = Number(report.respawn_latency_ms ?? 0);
+    return `Respawn detected: PID ${rPid} relaunched after ${rMs}ms`;
+  }
+  return "";
 }
 
 function animateCounter(el, targetVal, suffix = "", durationMs = 260) {
@@ -1304,34 +1374,68 @@ function syncIncidentActionModalContent(alert) {
   const p = alert.process || {};
   const procPath = p.verified_exe_path || p.event_process_name || "Unknown process";
   const procName = procPath.split("\\").pop() || procPath;
-  const isFrozen = alert.verdict === "frozen";
-  const isKilled = alert.verdict === "killed";
-  const isLetGo = alert.verdict === "let_go";
-  const isTrusted = alert.verdict === "trusted" || Boolean(alert.trusted);
+  const vInfo = normalizeVerdict(alert.verdict);
+  const isFrozen = vInfo.isFrozen;
+  const isKilled = vInfo.isKilled;
+  const isExitedBeforeKill = vInfo.isExitedBeforeKill;
+  const isWarningOutcome = vInfo.isWarningOutcome;
+  const isLetGo = vInfo.isLetGo;
+  const isTrusted = vInfo.isTrusted || Boolean(alert.trusted);
   const netCut = Boolean(alert.network_cut);
   const sev = String(alert.threat?.severity || "alert").toUpperCase();
+  const killDetail = formatKillReportDetail(alert.kill_report);
 
   setText(els.incidentModalSeverity, `${sev} CONTAINMENT ALERT`);
   setText(
     els.incidentModalTitle,
     isKilled
-      ? `${procName} Terminated`
-      : isTrusted
-        ? `${procName} Trusted`
-        : isFrozen
-          ? `${procName} Frozen`
-          : `Decoy Triggered: ${procName}`
+      ? `${procName} Verified Terminated`
+      : isExitedBeforeKill
+        ? `${procName} Exited Before Kill`
+        : vInfo.isRespawnDetected
+          ? `${procName} Respawned`
+          : vInfo.isPartialKill
+            ? `${procName} Partial Kill`
+            : vInfo.isKillFailed
+              ? `${procName} Kill Failed`
+              : isTrusted
+                ? `${procName} Trusted`
+                : isFrozen
+                  ? `${procName} Frozen`
+                  : `Decoy Triggered: ${procName}`
   );
   setText(
     els.incidentModalFreezeBadge,
-    isKilled ? "KILLED" : isTrusted ? "TRUSTED" : isFrozen ? "FROZEN" : isLetGo ? "ALLOWED ONCE" : "ALERT"
+    isKilled
+      ? "VERIFIED KILLED"
+      : isExitedBeforeKill
+        ? "EXITED BEFORE KILL"
+        : vInfo.isRespawnDetected
+          ? "RESPAWN DETECTED"
+          : vInfo.isPartialKill
+            ? "PARTIAL KILL"
+            : vInfo.isKillFailed
+              ? "KILL FAILED"
+              : isTrusted
+                ? "TRUSTED"
+                : isFrozen
+                  ? "FROZEN"
+                  : isLetGo
+                    ? "ALLOWED ONCE"
+                    : "ALERT"
   );
   setClass(els.incidentModalFreezeBadge, "frozen", isFrozen);
   setClass(els.incidentModalFreezeBadge, "killed", isKilled);
   setClass(els.incidentModalFreezeBadge, "trusted", isTrusted || isLetGo);
+  setClass(els.incidentModalFreezeBadge, "warn-outcome", isWarningOutcome || isExitedBeforeKill);
   setText(els.incidentModalNetBadge, alert.network_cut === true ? "NETWORK CUT (WFP)" : alert.network_cut === false ? "NO BLOCK REPORTED" : "NETWORK UNKNOWN");
   setClass(els.incidentModalNetBadge, "netcut", netCut);
-  setText(els.incidentModalLatency, `Detected in ${formatLatencyMs(alert.detection_latency_ms)}`);
+  setText(
+    els.incidentModalLatency,
+    killDetail
+      ? `Detected in ${formatLatencyMs(alert.detection_latency_ms)} · ${killDetail}`
+      : `Detected in ${formatLatencyMs(alert.detection_latency_ms)}`
+  );
   setText(els.incidentModalProc, procName);
   setText(els.incidentModalPid, `PID ${p.pid || 0} · ${p.create_time_utc || "Start time not recorded"}`);
   const incidentModalSha = getProcessSha256(p);
@@ -1340,9 +1444,18 @@ function syncIncidentActionModalContent(alert) {
   setText(els.incidentModalExePath, procPath);
   setText(els.incidentModalBaitPath, alert.decoy_path || "—");
 
-  els.modalKillProcessBtn.disabled = state.modalBusy || isKilled;
-  setText(els.modalKillProcessBtn, isKilled ? "✓ Process Killed" : "Kill Process Tree");
-  els.modalKeepFrozenBtn.disabled = state.modalBusy || isKilled || isLetGo || isTrusted;
+  els.modalKillProcessBtn.disabled = state.modalBusy || isKilled || isExitedBeforeKill;
+  setText(
+    els.modalKillProcessBtn,
+    isKilled
+      ? "✓ Verified Terminated"
+      : isExitedBeforeKill
+        ? "Already Exited"
+        : isWarningOutcome
+          ? "Retry Kill Process Tree"
+          : "Kill Process Tree"
+  );
+  els.modalKeepFrozenBtn.disabled = state.modalBusy || isKilled || isExitedBeforeKill || isLetGo || isTrusted;
   setText(els.modalKeepFrozenBtn, isKilled ? "Process Terminated" : isFrozen ? "Keep Frozen" : "Freeze Process");
   els.modalToggleNetworkBtn.disabled = state.modalBusy;
   setText(els.modalToggleNetworkBtn, netCut ? "Release Network (WFP)" : "Cut Network (WFP)");
@@ -1391,48 +1504,67 @@ function openIncidentDetail(alert) {
   const isLetGo = vInfo.isLetGo;
   const isFrozen = vInfo.isFrozen;
   const isResolved = vInfo.isResolved;
+  const killDetail = formatKillReportDetail(alert.kill_report);
 
   const badgeText = isKilled
-    ? "Killed"
-    : isLetGo
-      ? "Let go"
-      : vInfo.isTrusted
-        ? "Trusted"
-        : isFrozen
-          ? (alert.network_cut ? "Frozen + Offline" : "Frozen")
-          : alert.network_cut
-            ? "Network Cut"
-            : alert.threat?.severity
-              ? `${vInfo.label} (${alert.threat.severity})`
-              : vInfo.label;
+    ? "Verified Killed"
+    : vInfo.isExitedBeforeKill
+      ? "Exited Before Kill"
+      : vInfo.isRespawnDetected
+        ? "Respawn Detected"
+        : vInfo.isPartialKill
+          ? "Partial Kill"
+          : vInfo.isKillFailed
+            ? "Kill Failed"
+            : isLetGo
+              ? "Let go"
+              : vInfo.isTrusted
+                ? "Trusted"
+                : isFrozen
+                  ? (alert.network_cut ? "Frozen + Offline" : "Frozen")
+                  : alert.network_cut
+                    ? "Network Cut"
+                    : alert.threat?.severity
+                      ? `${vInfo.label} (${alert.threat.severity})`
+                      : vInfo.label;
 
   els.incidentBadge.textContent = badgeText;
   els.incidentTitle.textContent = isKilled
-    ? "Process terminated."
-    : isLetGo
-      ? "Let go."
-      : vInfo.isTrusted
-        ? "Trusted."
-        : isFrozen
-          ? "Caught and frozen."
-          : "Logged.";
+    ? "Process verified terminated."
+    : vInfo.isExitedBeforeKill
+      ? "Exited before kill."
+      : vInfo.isRespawnDetected
+        ? "Respawn detected after kill."
+        : vInfo.isPartialKill
+          ? "Partial kill — process still active."
+          : vInfo.isKillFailed
+            ? "Kill failed — process still active."
+            : isLetGo
+              ? "Let go."
+              : vInfo.isTrusted
+                ? "Trusted."
+                : isFrozen
+                  ? "Caught and frozen."
+                  : "Logged.";
   els.incidentSummary.textContent = alert.summary || `${procName} touched ${alert.decoy_path}.`;
   els.incidentLatencyBadge.textContent = formatLatencySec(alert.detection_latency_ms);
 
-  els.incidentPeakEndNote.classList.toggle("hidden", !isResolved);
+  const showOutcomeNote = isResolved || vInfo.isWarningOutcome || Boolean(killDetail);
+  els.incidentPeakEndNote.classList.toggle("hidden", !showOutcomeNote);
 
-if (isResolved) {
-  els.incidentPeakEndTitle.textContent = "Recorded outcome";
+  if (showOutcomeNote) {
+    els.incidentPeakEndTitle.textContent = vInfo.isWarningOutcome ? "Action required — live verification" : "Verified outcome";
 
-  const networkState = alert.network_cut === true
-    ? "Network isolation is still reported."
-    : alert.network_cut === false
-      ? "No network isolation reported in this record."
-      : "Network isolation status not recorded.";
+    const networkState = alert.network_cut === true
+      ? "Network isolation is still active."
+      : alert.network_cut === false
+        ? "No network isolation active in this record."
+        : "Network isolation status not recorded.";
 
-  els.incidentPeakEndDetail.textContent =
-    `${procName}: ${vInfo.label}. ${networkState}`;
-}
+    els.incidentPeakEndDetail.textContent = killDetail
+      ? `${procName}: ${killDetail}. ${networkState}`
+      : `${procName}: ${vInfo.label}. ${networkState}`;
+  }
 
 els.incidentProcName.textContent = procName;
   if (riskLabel === "Not recorded") {
@@ -1922,7 +2054,8 @@ const lastCatchRaw = alerts.length ? alerts[alerts.length - 1].timestamp_utc : "
         const right = document.createElement("div");
         right.className = "hist-row-right";
         const badge = document.createElement("span");
-        badge.className = `hist-outcome-pill ${isFrozen ? "is-frost" : "is-gold"}`;
+        const pillClass = isAlert && vInfo.isWarningOutcome ? "is-danger" : (isFrozen ? "is-frost" : "is-gold");
+        badge.className = `hist-outcome-pill ${pillClass}`;
         badge.textContent = vInfo.label;
         const ts = document.createElement("span");
         ts.className = "mono hist-row-ts";
@@ -4043,12 +4176,14 @@ function openHistoryInspector(entry, sourceEl) {
 
   setText(els.histInspEventId, dayDate ? `${shortId} · ${dayDate}` : shortId);
   setText(els.histInspTitle, baitName);
+  const histKillDetail = isAlert ? formatKillReportDetail(d.kill_report) : "";
   setText(els.histInspOutcome, outcomeLabel);
   setClass(els.histInspOutcome, "is-frost", isAlert && vInfo.isFrozen);
+  setClass(els.histInspOutcome, "is-danger", isAlert && vInfo.isWarningOutcome);
   setText(
     els.histInspSummary,
     isAlert
-      ? "Recorded decoy access. Outcome reflects the state reported at detection time."
+      ? (histKillDetail ? `Recorded decoy access. ${histKillDetail}.` : "Recorded decoy access. Outcome reflects the latest verified state.")
       : `Recorded access exempted by trusted rule (${d.rule || "allowlist"}).`
   );
   setText(els.histInspApp, exeBase);

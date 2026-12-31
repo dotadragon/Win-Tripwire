@@ -3830,6 +3830,7 @@ input[type="url"] {
 .incident-state-badge.killed::before { content: "✕"; }
 .incident-state-badge.trusted::before { content: "✓"; }
 .incident-state-badge.netcut::before { content: "⊘"; }
+.incident-state-badge.warn-outcome::before { content: "!"; }
 
 .incident-state-badge.frozen {
   background: color-mix(in srgb, var(--warn) 18%, var(--surface));
@@ -3841,6 +3842,13 @@ input[type="url"] {
   background: color-mix(in srgb, var(--danger) 16%, var(--surface));
   border-color: color-mix(in srgb, var(--danger) 48%, transparent);
   color: color-mix(in srgb, var(--danger) 35%, var(--text));
+}
+
+.incident-state-badge.warn-outcome,
+.hist-outcome-pill.is-danger {
+  background: color-mix(in srgb, var(--danger) 20%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
 }
 
 .incident-state-badge.trusted {

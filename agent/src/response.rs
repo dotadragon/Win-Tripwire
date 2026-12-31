@@ -425,6 +425,8 @@ pub struct AlertRecord {
     pub network_cut_error: Option<String>,
     #[serde(default)]
     pub frozen_pids: Vec<u32>,
+    #[serde(default)]
+    pub kill_report: Option<KillVerificationReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2039,26 +2041,104 @@ pub fn resume_verified_process(pid: u32, expected_create_ticks: Option<u64>) -> 
 
 const PROCESS_STILL_ACTIVE: u32 = 259;
 
-fn is_handle_terminated_or_exiting(handle: HANDLE, wait_ms: u32) -> bool {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KillOutcomeState {
+    VerifiedTerminated,
+    PartialKill,
+    ExitedBeforeKill,
+    KillFailed,
+    RespawnDetected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessKillEntry {
+    pub pid: u32,
+    pub create_time_ticks: Option<u64>,
+    pub exe_path: Option<String>,
+    pub is_root: bool,
+    pub state: String,
+    pub exit_code: Option<u32>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KillVerificationReport {
+    pub state: KillOutcomeState,
+    pub root_pid: u32,
+    pub root_create_time_ticks: Option<u64>,
+    pub root_exe_path: Option<String>,
+    pub root_exit_code: Option<u32>,
+    pub kill_latency_ms: u64,
+    pub total_targets: usize,
+    pub killed_count: usize,
+    pub surviving_count: usize,
+    pub entries: Vec<ProcessKillEntry>,
+    pub respawn_pid: Option<u32>,
+    pub respawn_latency_ms: Option<u64>,
+    pub verified_at_unix: u64,
+}
+
+fn query_handle_exit_code(handle: HANDLE, wait_ms: u32) -> Option<u32> {
     let mut exit_code = PROCESS_STILL_ACTIVE;
     if unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok()
         && exit_code != PROCESS_STILL_ACTIVE
     {
-        return true;
+        return Some(exit_code);
     }
     if wait_ms > 0 {
         let wait = unsafe { WaitForSingleObject(handle, wait_ms) };
-        if wait == WAIT_OBJECT_0 {
-            return true;
-        }
         let mut after_wait = PROCESS_STILL_ACTIVE;
         if unsafe { GetExitCodeProcess(handle, &mut after_wait) }.is_ok()
             && after_wait != PROCESS_STILL_ACTIVE
         {
-            return true;
+            return Some(after_wait);
+        }
+        if wait == WAIT_OBJECT_0 {
+            return Some(0);
         }
     }
-    false
+    None
+}
+
+#[allow(dead_code)]
+fn is_handle_terminated_or_exiting(handle: HANDLE, wait_ms: u32) -> bool {
+    query_handle_exit_code(handle, wait_ms).is_some()
+}
+
+pub fn verify_pid_absent(pid: u32, expected_ct: Option<u64>) -> bool {
+    let Ok(h) = (unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }) else {
+        return true;
+    };
+    let ct = crate::attribution::query_handle_create_time(h);
+    let exited = query_handle_exit_code(h, 0).is_some();
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    exited || expected_ct.is_some_and(|exp| ct != Some(exp))
+}
+
+pub fn classify_kill_outcome(
+    root_dead: bool,
+    root_exited_before: bool,
+    killed_count: usize,
+    surviving_count: usize,
+) -> KillOutcomeState {
+    if root_exited_before && surviving_count == 0 && killed_count == 0 {
+        KillOutcomeState::ExitedBeforeKill
+    } else if root_dead && surviving_count == 0 {
+        KillOutcomeState::VerifiedTerminated
+    } else if (root_dead || killed_count > 0) && surviving_count > 0 {
+        KillOutcomeState::PartialKill
+    } else {
+        KillOutcomeState::KillFailed
+    }
 }
 
 fn open_process_best_effort(pid: u32) -> Result<Option<(HANDLE, bool)>, String> {
@@ -2085,7 +2165,7 @@ fn open_process_best_effort(pid: u32) -> Result<Option<(HANDLE, bool)>, String> 
                         pid,
                     )
                 } {
-                    let exiting = is_handle_terminated_or_exiting(probe, 500);
+                    let exiting = query_handle_exit_code(probe, 500).is_some();
                     unsafe {
                         let _ = CloseHandle(probe);
                     }
@@ -2099,20 +2179,44 @@ fn open_process_best_effort(pid: u32) -> Result<Option<(HANDLE, bool)>, String> 
     }
 }
 
-pub fn terminate_verified_process(
+pub fn terminate_verified_process_detailed(
     pid: u32,
     expected_create_ticks: Option<u64>,
     exe_path: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<KillVerificationReport, String> {
+    let started = std::time::Instant::now();
     if is_protected_process(pid, exe_path, std::process::id()) {
         return Err(format!("Refusing to terminate protected PID {pid}"));
     }
-    let tree = snapshot_process_tree_pids(pid);
     let Some((handle, can_resume)) = open_process_best_effort(pid)? else {
-        return Ok(false);
+        return Ok(KillVerificationReport {
+            state: KillOutcomeState::ExitedBeforeKill,
+            root_pid: pid,
+            root_create_time_ticks: expected_create_ticks,
+            root_exe_path: exe_path.map(str::to_string),
+            root_exit_code: None,
+            kill_latency_ms: started.elapsed().as_millis() as u64,
+            total_targets: 1,
+            killed_count: 0,
+            surviving_count: 0,
+            entries: vec![ProcessKillEntry {
+                pid,
+                create_time_ticks: expected_create_ticks,
+                exe_path: exe_path.map(str::to_string),
+                is_root: true,
+                state: "exited_before_kill".to_string(),
+                exit_code: None,
+                error: None,
+            }],
+            respawn_pid: None,
+            respawn_latency_ms: None,
+            verified_at_unix: now_unix_secs(),
+        });
     };
 
     let root_ct = crate::attribution::query_handle_create_time(handle);
+    let root_exe =
+        crate::attribution::query_handle_exe_path(handle).or_else(|| exe_path.map(str::to_string));
     if let Some(expected) = expected_create_ticks {
         if root_ct != Some(expected) {
             unsafe {
@@ -2124,61 +2228,308 @@ pub fn terminate_verified_process(
         }
     }
 
-    if is_handle_terminated_or_exiting(handle, 0) {
+    if let Some(code) = query_handle_exit_code(handle, 0) {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return Ok(false);
+        return Ok(KillVerificationReport {
+            state: KillOutcomeState::ExitedBeforeKill,
+            root_pid: pid,
+            root_create_time_ticks: root_ct,
+            root_exe_path: root_exe.clone(),
+            root_exit_code: Some(code),
+            kill_latency_ms: started.elapsed().as_millis() as u64,
+            total_targets: 1,
+            killed_count: 0,
+            surviving_count: 0,
+            entries: vec![ProcessKillEntry {
+                pid,
+                create_time_ticks: root_ct,
+                exe_path: root_exe,
+                is_root: true,
+                state: "exited_before_kill".to_string(),
+                exit_code: Some(code),
+                error: None,
+            }],
+            respawn_pid: None,
+            respawn_latency_ms: None,
+            verified_at_unix: now_unix_secs(),
+        });
     }
 
+    if can_resume {
+        let _ = unsafe { NtSuspendProcess(handle) };
+    }
+
+    let tree = snapshot_process_tree_pids(pid);
     let min_ct = expected_create_ticks.or(root_ct);
     let current_pid = std::process::id();
-    // Terminate children bottom-up before terminating root.
+    let mut entries = Vec::new();
+    let mut killed_count = 0usize;
+    let mut surviving_count = 0usize;
+
     for child_pid in tree.into_iter().skip(1).rev() {
-        if let Ok(Some((ch, child_can_resume))) = open_process_best_effort(child_pid) {
-            let child_exe = crate::attribution::query_handle_exe_path(ch);
-            let child_ct = crate::attribution::query_handle_create_time(ch);
-            let safe_ct = match min_ct {
-                Some(m) => child_ct.is_some_and(|ct| ct >= m),
-                None => child_ct.is_some(),
-            };
-            if safe_ct
-                && !is_protected_process(child_pid, child_exe.as_deref(), current_pid)
-                && unsafe { TerminateProcess(ch, 1) }.is_ok()
-                && child_can_resume
-            {
-                let _ = unsafe { NtResumeProcess(ch) };
+        match open_process_best_effort(child_pid) {
+            Err(e) => {
+                surviving_count += 1;
+                entries.push(ProcessKillEntry {
+                    pid: child_pid,
+                    create_time_ticks: None,
+                    exe_path: None,
+                    is_root: false,
+                    state: "failed".to_string(),
+                    exit_code: None,
+                    error: Some(e),
+                });
             }
-            unsafe {
-                let _ = CloseHandle(ch);
+            Ok(None) => {
+                entries.push(ProcessKillEntry {
+                    pid: child_pid,
+                    create_time_ticks: None,
+                    exe_path: None,
+                    is_root: false,
+                    state: "exited_before_kill".to_string(),
+                    exit_code: None,
+                    error: None,
+                });
+            }
+            Ok(Some((ch, child_can_resume))) => {
+                let child_exe = crate::attribution::query_handle_exe_path(ch);
+                let child_ct = crate::attribution::query_handle_create_time(ch);
+                let safe_ct = match min_ct {
+                    Some(m) => child_ct.is_some_and(|ct| ct >= m),
+                    None => child_ct.is_some(),
+                };
+                if !safe_ct {
+                    unsafe {
+                        let _ = CloseHandle(ch);
+                    }
+                    entries.push(ProcessKillEntry {
+                        pid: child_pid,
+                        create_time_ticks: child_ct,
+                        exe_path: child_exe,
+                        is_root: false,
+                        state: "identity_mismatch".to_string(),
+                        exit_code: None,
+                        error: None,
+                    });
+                } else if is_protected_process(child_pid, child_exe.as_deref(), current_pid) {
+                    unsafe {
+                        let _ = CloseHandle(ch);
+                    }
+                    entries.push(ProcessKillEntry {
+                        pid: child_pid,
+                        create_time_ticks: child_ct,
+                        exe_path: child_exe,
+                        is_root: false,
+                        state: "skipped_protected".to_string(),
+                        exit_code: None,
+                        error: None,
+                    });
+                } else {
+                    match unsafe { TerminateProcess(ch, 1) } {
+                        Ok(()) => {
+                            if child_can_resume {
+                                let _ = unsafe { NtResumeProcess(ch) };
+                            }
+                            let exit_code = query_handle_exit_code(ch, 1500);
+                            unsafe {
+                                let _ = CloseHandle(ch);
+                            }
+                            let absent = verify_pid_absent(child_pid, child_ct);
+                            if exit_code.is_some() && absent {
+                                killed_count += 1;
+                                entries.push(ProcessKillEntry {
+                                    pid: child_pid,
+                                    create_time_ticks: child_ct,
+                                    exe_path: child_exe,
+                                    is_root: false,
+                                    state: "verified_terminated".to_string(),
+                                    exit_code,
+                                    error: None,
+                                });
+                            } else {
+                                surviving_count += 1;
+                                entries.push(ProcessKillEntry {
+                                    pid: child_pid,
+                                    create_time_ticks: child_ct,
+                                    exe_path: child_exe,
+                                    is_root: false,
+                                    state: "still_active".to_string(),
+                                    exit_code,
+                                    error: Some("child still active after 1500ms wait".to_string()),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                                if let Some(c) = query_handle_exit_code(ch, 500) {
+                                    unsafe {
+                                        let _ = CloseHandle(ch);
+                                    }
+                                    entries.push(ProcessKillEntry {
+                                        pid: child_pid,
+                                        create_time_ticks: child_ct,
+                                        exe_path: child_exe,
+                                        is_root: false,
+                                        state: "exited_before_kill".to_string(),
+                                        exit_code: Some(c),
+                                        error: None,
+                                    });
+                                    continue;
+                                }
+                            }
+                            unsafe {
+                                let _ = CloseHandle(ch);
+                            }
+                            surviving_count += 1;
+                            entries.push(ProcessKillEntry {
+                                pid: child_pid,
+                                create_time_ticks: child_ct,
+                                exe_path: child_exe,
+                                is_root: false,
+                                state: "failed".to_string(),
+                                exit_code: None,
+                                error: Some(format!("TerminateProcess(child PID {child_pid}) failed: {e}")),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
 
-    let res = unsafe { TerminateProcess(handle, 1) };
-    let outcome = match res {
+    let mut root_dead = false;
+    let mut root_exited_before = false;
+    let mut root_exit_code = None;
+
+    match unsafe { TerminateProcess(handle, 1) } {
         Ok(()) => {
             if can_resume {
-                // Resume any suspended threads so kernel process rundown finishes cleanly on Win11.
                 let _ = unsafe { NtResumeProcess(handle) };
             }
-            let _ = unsafe { WaitForSingleObject(handle, 500) };
-            Ok(true)
-        }
-        Err(e) => {
-            if e.code() == ERROR_ACCESS_DENIED.to_hresult()
-                && is_handle_terminated_or_exiting(handle, 500)
-            {
-                Ok(false)
+            let exit_code = query_handle_exit_code(handle, 1500);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            let absent = verify_pid_absent(pid, root_ct);
+            if exit_code.is_some() && absent {
+                root_dead = true;
+                root_exit_code = exit_code;
+                killed_count += 1;
+                entries.push(ProcessKillEntry {
+                    pid,
+                    create_time_ticks: root_ct,
+                    exe_path: root_exe.clone(),
+                    is_root: true,
+                    state: "verified_terminated".to_string(),
+                    exit_code,
+                    error: None,
+                });
             } else {
-                Err(format!("TerminateProcess(PID {pid}) failed: {e}"))
+                surviving_count += 1;
+                entries.push(ProcessKillEntry {
+                    pid,
+                    create_time_ticks: root_ct,
+                    exe_path: root_exe.clone(),
+                    is_root: true,
+                    state: "still_active".to_string(),
+                    exit_code,
+                    error: Some("root process still active after 1500ms wait".to_string()),
+                });
             }
         }
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
+        Err(e) => {
+            if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                if let Some(c) = query_handle_exit_code(handle, 500) {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    root_dead = true;
+                    root_exited_before = true;
+                    root_exit_code = Some(c);
+                    entries.push(ProcessKillEntry {
+                        pid,
+                        create_time_ticks: root_ct,
+                        exe_path: root_exe.clone(),
+                        is_root: true,
+                        state: "exited_before_kill".to_string(),
+                        exit_code: Some(c),
+                        error: None,
+                    });
+                } else {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    surviving_count += 1;
+                    entries.push(ProcessKillEntry {
+                        pid,
+                        create_time_ticks: root_ct,
+                        exe_path: root_exe.clone(),
+                        is_root: true,
+                        state: "failed".to_string(),
+                        exit_code: None,
+                        error: Some(format!("TerminateProcess(PID {pid}) failed: {e}")),
+                    });
+                }
+            } else {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                surviving_count += 1;
+                entries.push(ProcessKillEntry {
+                    pid,
+                    create_time_ticks: root_ct,
+                    exe_path: root_exe.clone(),
+                    is_root: true,
+                    state: "failed".to_string(),
+                    exit_code: None,
+                    error: Some(format!("TerminateProcess(PID {pid}) failed: {e}")),
+                });
+            }
+        }
     }
-    outcome
+
+    let state = classify_kill_outcome(root_dead, root_exited_before, killed_count, surviving_count);
+    let total_targets = entries.len();
+    Ok(KillVerificationReport {
+        state,
+        root_pid: pid,
+        root_create_time_ticks: root_ct,
+        root_exe_path: root_exe,
+        root_exit_code,
+        kill_latency_ms: started.elapsed().as_millis() as u64,
+        total_targets,
+        killed_count,
+        surviving_count,
+        entries,
+        respawn_pid: None,
+        respawn_latency_ms: None,
+        verified_at_unix: now_unix_secs(),
+    })
+}
+
+pub fn terminate_verified_process(
+    pid: u32,
+    expected_create_ticks: Option<u64>,
+    exe_path: Option<&str>,
+) -> Result<bool, String> {
+    let report = terminate_verified_process_detailed(pid, expected_create_ticks, exe_path)?;
+    match report.state {
+        KillOutcomeState::VerifiedTerminated => Ok(true),
+        KillOutcomeState::ExitedBeforeKill => Ok(false),
+        _ => {
+            let first_err = report
+                .entries
+                .iter()
+                .find_map(|e| e.error.as_deref())
+                .unwrap_or("none");
+            Err(format!(
+                "Kill incomplete (state={:?}, killed={}, surviving={}, first_error={first_err})",
+                report.state, report.killed_count, report.surviving_count
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4883,5 +5234,151 @@ mod tests {
         assert!(report2.resume_errors.iter().any(|e| e.contains("Ambiguous freeze record")));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn classify_kill_outcome_covers_all_truthful_states() {
+        assert_eq!(
+            classify_kill_outcome(true, true, 0, 0),
+            KillOutcomeState::ExitedBeforeKill
+        );
+        assert_eq!(
+            classify_kill_outcome(true, false, 1, 0),
+            KillOutcomeState::VerifiedTerminated
+        );
+        assert_eq!(
+            classify_kill_outcome(true, false, 2, 0),
+            KillOutcomeState::VerifiedTerminated
+        );
+        assert_eq!(
+            classify_kill_outcome(true, false, 1, 1),
+            KillOutcomeState::PartialKill
+        );
+        assert_eq!(
+            classify_kill_outcome(false, false, 1, 1),
+            KillOutcomeState::PartialKill
+        );
+        assert_eq!(
+            classify_kill_outcome(false, false, 0, 1),
+            KillOutcomeState::KillFailed
+        );
+        assert_eq!(
+            classify_kill_outcome(false, false, 0, 0),
+            KillOutcomeState::KillFailed
+        );
+    }
+
+    #[test]
+    fn terminate_verified_process_detailed_confirms_exit_code_and_absence() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn benign cmd.exe child");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let ct = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .ok()
+                .and_then(|h| {
+                    let t = crate::attribution::query_handle_create_time(h);
+                    let _ = CloseHandle(h);
+                    t
+                })
+        };
+
+        let report = terminate_verified_process_detailed(pid, ct, None)
+            .expect("terminate_verified_process_detailed should succeed");
+        let _ = child.wait();
+
+        assert_eq!(report.state, KillOutcomeState::VerifiedTerminated);
+        assert_eq!(report.root_pid, pid);
+        assert!(report.root_exit_code.is_some());
+        assert!(report.killed_count >= 1);
+        assert_eq!(report.surviving_count, 0);
+        assert!(verify_pid_absent(pid, ct));
+    }
+
+    #[test]
+    fn terminate_verified_process_detailed_reports_exited_before_kill() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived cmd.exe child");
+        let pid = child.id();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let report = terminate_verified_process_detailed(pid, None, None)
+            .expect("terminate_verified_process_detailed should succeed on exited pid");
+
+        assert_eq!(report.state, KillOutcomeState::ExitedBeforeKill);
+        assert_eq!(report.root_pid, pid);
+        assert_eq!(report.killed_count, 0);
+        assert_eq!(report.surviving_count, 0);
+    }
+
+    #[test]
+    fn adversarial_terminate_verified_process_tree_kills_parent_and_children() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd.exe")
+            .raw_arg(r#"/C start "" /B ping -n 30 127.0.0.1 >nul & start "" /B ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul"#)
+            .spawn()
+            .expect("spawn parent cmd.exe with 2 child pings");
+        let parent_pid = child.id();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        let mut tree_pids = Vec::new();
+        while std::time::Instant::now() < deadline {
+            tree_pids = snapshot_process_tree_pids(parent_pid);
+            if tree_pids.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let parent_ct = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid)
+                .ok()
+                .and_then(|h| {
+                    let t = crate::attribution::query_handle_create_time(h);
+                    let _ = CloseHandle(h);
+                    t
+                })
+        };
+
+        let result = terminate_verified_process_detailed(parent_pid, parent_ct, None);
+        let _ = child.wait();
+
+        for &p in &tree_pids {
+            if !verify_pid_absent(p, None) {
+                if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, p) } {
+                    let _ = unsafe { TerminateProcess(h, 1) };
+                    unsafe {
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            tree_pids.len() >= 3,
+            "expected >=3 PIDs in process tree snapshot, got {:?}",
+            tree_pids
+        );
+        let report = result.expect("terminate_verified_process_detailed should succeed");
+        assert_eq!(report.state, KillOutcomeState::VerifiedTerminated);
+        assert!(
+            report.killed_count >= 3,
+            "expected >=3 killed in tree, got {}",
+            report.killed_count
+        );
+        assert_eq!(report.surviving_count, 0);
+        assert!(report.root_exit_code.is_some());
+        for p in tree_pids {
+            assert!(
+                verify_pid_absent(p, None),
+                "expected tree PID {p} to be absent after kill"
+            );
+        }
     }
 }
