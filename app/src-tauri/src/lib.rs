@@ -1821,6 +1821,7 @@ fn execute_ipc_sync(payload: Value) -> Result<Value, String> {
         "freeze_process",
         "cut_network",
         "ack_incident",
+        "test_webhook",
     ];
     if !read_ops.contains(&op.as_str()) && !write_ops.contains(&op.as_str()) {
         return Err(format!("Blocked unknown IPC op: {op}"));
@@ -1830,7 +1831,13 @@ fn execute_ipc_sync(payload: Value) -> Result<Value, String> {
             obj.insert("auth_token".to_string(), json!(tok));
         }
     }
-    let timeout_ms = if op == "safe_test" { 4500 } else { 2000 };
+    let timeout_ms = if op == "test_webhook" {
+        7000
+    } else if op == "safe_test" {
+        4500
+    } else {
+        2000
+    };
     let req_val = Value::Object(obj);
     match send_pipe_request(IPC_PIPE, Some(&req_val), timeout_ms) {
         Ok(resp) => {

@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "win-tripwire",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight Windows-native anti-infostealer decoy tripwire using NTFS SACLs and Security Event 4663",
   "os": [
     "win32"

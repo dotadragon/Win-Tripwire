@@ -1314,9 +1314,8 @@ impl WebhookWorker {
     }
 
     pub fn try_send(&self, url: &str, alert: &AlertRecord) {
-        // Metadata only — never read or transmit decoy file contents.
         if let Some(ref tx) = self.tx {
-            if let Ok(json) = serde_json::to_string(alert) {
+            if let Ok(json) = build_webhook_payload_json(url, alert) {
                 let _ = tx.try_send((url.to_string(), json));
             }
         }
@@ -1329,6 +1328,95 @@ impl Drop for WebhookWorker {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+pub fn is_discord_webhook_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://discord.com/api/webhooks/")
+        || lower.starts_with("https://discordapp.com/api/webhooks/")
+        || lower.starts_with("https://ptb.discord.com/api/webhooks/")
+        || lower.starts_with("https://canary.discord.com/api/webhooks/")
+}
+
+pub fn build_webhook_payload_json(url: &str, alert: &AlertRecord) -> Result<String, String> {
+    if !is_discord_webhook_url(url) {
+        return serde_json::to_string(alert).map_err(|e| e.to_string());
+    }
+    let proc_name = alert
+        .process
+        .verified_exe_path
+        .as_deref()
+        .unwrap_or(&alert.process.event_process_name);
+    let color: u32 = match alert.verdict.as_str() {
+        "killed" => 0x22C55Eu32,
+        "frozen" | "exited_before_kill" => 0xF59E0Bu32,
+        _ => 0xEF4444u32,
+    };
+    let mut fields = vec![
+        serde_json::json!({ "name": "Process", "value": proc_name, "inline": true }),
+        serde_json::json!({ "name": "PID", "value": alert.process.pid.to_string(), "inline": true }),
+        serde_json::json!({ "name": "Verdict", "value": alert.verdict, "inline": true }),
+        serde_json::json!({ "name": "Decoy", "value": alert.decoy_path, "inline": false }),
+        serde_json::json!({
+            "name": "Network Cut",
+            "value": if alert.network_cut { "Active (WFP)" } else { "No" },
+            "inline": true
+        }),
+    ];
+    if let Some(ref kr) = alert.kill_report {
+        fields.push(serde_json::json!({
+            "name": "Kill Verification",
+            "value": format!(
+                "{:?} ({}/{} killed, {} surviving, exit={:?}, {}ms)",
+                kr.state,
+                kr.killed_count,
+                kr.total_targets,
+                kr.surviving_count,
+                kr.root_exit_code,
+                kr.kill_latency_ms
+            ),
+            "inline": false
+        }));
+    }
+    let payload = serde_json::json!({
+        "username": "Win-Tripwire",
+        "embeds": [{
+            "title": format!("Win-Tripwire Alert: {}", alert.verdict),
+            "description": alert.summary,
+            "color": color,
+            "fields": fields,
+            "footer": { "text": format!("Win-Tripwire v{}", env!("CARGO_PKG_VERSION")) },
+            "timestamp": alert.timestamp_utc
+        }]
+    });
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
+
+pub fn build_test_webhook_payload_json(url: &str) -> String {
+    if is_discord_webhook_url(url) {
+        serde_json::json!({
+            "username": "Win-Tripwire",
+            "embeds": [{
+                "title": "Win-Tripwire Webhook Connected",
+                "description": "Live test notification from Win-Tripwire. Decoy triggers, containment actions, and verified kill outcomes will be delivered to this channel.",
+                "color": 0x22C55Eu32,
+                "fields": [
+                    { "name": "Version", "value": format!("v{}", env!("CARGO_PKG_VERSION")), "inline": true },
+                    { "name": "Status", "value": "Verified", "inline": true },
+                    { "name": "Payload Mode", "value": "Discord Embed", "inline": true }
+                ]
+            }]
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "event": "tripwire_webhook_test",
+            "version": env!("CARGO_PKG_VERSION"),
+            "status": "ok",
+            "message": "Win-Tripwire webhook test notification"
+        })
+        .to_string()
     }
 }
 
@@ -1439,18 +1527,47 @@ where
     res
 }
 
-fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<(), String> {
+fn post_webhook_winhttp(url: &str, body_json: &str) -> Result<u32, String> {
     let headers: Vec<u16> = "Content-Type: application/json\r\n"
         .encode_utf16()
         .collect();
-    with_winhttp_request(
+    let code = with_winhttp_request(
         url,
         w!("POST"),
         Some(&headers),
         Some(body_json.as_bytes()),
         (3000, 3000, 3000, 5000),
-        |_| Ok(()),
-    )
+        |req| {
+            let mut status_code: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some((&mut status_code as *mut u32).cast::<c_void>()),
+                    &mut size,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|e| format!("Webhook HTTP status query failed: {e}"))?;
+            }
+            Ok(status_code)
+        },
+    )?;
+    if (200..300).contains(&code) {
+        Ok(code)
+    } else {
+        Err(format!("Webhook endpoint returned HTTP {code}"))
+    }
+}
+
+pub fn send_test_webhook(raw_url: &str) -> Result<(u32, u64, bool), String> {
+    let url = validate_webhook_url(raw_url)?;
+    let is_discord = is_discord_webhook_url(&url);
+    let body = build_test_webhook_payload_json(&url);
+    let t0 = std::time::Instant::now();
+    let code = post_webhook_winhttp(&url, &body)?;
+    Ok((code, t0.elapsed().as_millis() as u64, is_discord))
 }
 
 pub fn probe_canary_url_get(raw: &str) -> Result<(u32, u64), String> {
@@ -5380,5 +5497,73 @@ mod tests {
                 "expected tree PID {p} to be absent after kill"
             );
         }
+    }
+
+    #[test]
+    fn discord_webhook_detection_and_embed_payload_format() {
+        assert!(is_discord_webhook_url("https://discord.com/api/webhooks/123/abc"));
+        assert!(is_discord_webhook_url("https://discordapp.com/api/webhooks/123/abc"));
+        assert!(is_discord_webhook_url("https://canary.discord.com/api/webhooks/123/abc"));
+        assert!(!is_discord_webhook_url("https://example.com/hook"));
+
+        let alert = AlertRecord {
+            alert_id: "wh-test-1".to_string(),
+            timestamp_utc: "2026-12-31T00:00:00Z".to_string(),
+            decoy_path: r"C:\Users\a\seed.txt".to_string(),
+            verdict: "killed".to_string(),
+            summary: "Test alert".to_string(),
+            ..Default::default()
+        };
+        let d_json = build_webhook_payload_json("https://discord.com/api/webhooks/1/x", &alert)
+            .expect("discord payload");
+        let d_val: serde_json::Value = serde_json::from_str(&d_json).expect("valid json");
+        assert_eq!(d_val["username"], "Win-Tripwire");
+        assert!(d_val["embeds"].is_array());
+
+        let r_json = build_webhook_payload_json("https://example.com/hook", &alert)
+            .expect("raw payload");
+        let r_val: serde_json::Value = serde_json::from_str(&r_json).expect("valid json");
+        assert_eq!(r_val["alert_id"], "wh-test-1");
+
+        let t_json = build_test_webhook_payload_json("https://discord.com/api/webhooks/1/x");
+        let t_val: serde_json::Value = serde_json::from_str(&t_json).expect("valid json");
+        assert!(t_val["embeds"].is_array());
+    }
+
+    #[test]
+    fn send_test_webhook_verifies_http_status_against_loopback_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener_ok = TcpListener::bind("127.0.0.1:0").expect("bind ok listener");
+        let addr_ok = listener_ok.local_addr().expect("ok addr");
+        let th_ok = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_ok.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let ok_res = send_test_webhook(&format!("http://{addr_ok}/hook"));
+        let _ = th_ok.join();
+        assert_eq!(ok_res.map(|(c, _, d)| (c, d)), Ok((204, false)));
+
+        let listener_err = TcpListener::bind("127.0.0.1:0").expect("bind err listener");
+        let addr_err = listener_err.local_addr().expect("err addr");
+        let th_err = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_err.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let err_res = send_test_webhook(&format!("http://{addr_err}/hook"));
+        let _ = th_err.join();
+        let err_msg = err_res.expect_err("expected HTTP 400 failure");
+        assert!(err_msg.contains("HTTP 400"), "unexpected error: {err_msg}");
     }
 }

@@ -65,7 +65,7 @@
 
       <div class="rail-footer">
         <span class="rail-ipc-badge mono" id="sidebarWsState" title="Monitoring service status">Checking</span>
-        <span class="rail-version mono" aria-label="Application version">v0.1.0</span>
+        <span class="rail-version mono" aria-label="Application version">v0.2.0</span>
       </div>
     </aside>
 
@@ -697,14 +697,18 @@
               <form class="glass-card panel settings-form" id="alertsForm">
                 <h2>Phone &amp; Webhook Alerts</h2>
                 <div class="field-group">
-                  <label for="webhookInput">Webhook URL (HTTPS or loopback)</label>
-                  <input id="webhookInput" type="url" placeholder="https://alerts.example.com/tripwire…" autocomplete="off" spellcheck="false" />
+                  <label for="webhookInput">Webhook URL (Discord, HTTPS, or loopback)</label>
+                  <input id="webhookInput" type="url" placeholder="https://discord.com/api/webhooks/…" autocomplete="off" spellcheck="false" />
                 </div>
                 <div class="field-group">
                   <label for="canaryInput">Canary Endpoint URL (validation only)</label>
                   <input id="canaryInput" type="url" placeholder="https://canary.example.com/token…" autocomplete="off" spellcheck="false" />
                 </div>
-                <button type="submit" class="btn-primary">Save alert endpoints</button>
+                <div class="drawer-actions">
+                  <button type="submit" class="btn-primary">Save alert endpoints</button>
+                  <button type="button" class="btn-secondary" id="testWebhookBtn">Test Discord / Webhook</button>
+                </div>
+                <p class="muted mono" id="testWebhookStatus"></p>
               </form>
 
               <div class="glass-card panel">
@@ -732,7 +736,7 @@
                 <div class="card-head">
                   <div>
                     <h2>App Updates</h2>
-                    <div class="update-version-hero mono" id="appCurrentVersion">v0.1.0</div>
+                    <div class="update-version-hero mono" id="appCurrentVersion">v0.2.0</div>
                     <p class="muted update-meta-line">Last checked <span class="mono" id="appLastChecked">Never</span></p>
                   </div>
                   <span class="status-tag update-status-pill" id="appUpdateStatusPill">Not checked</span>
@@ -791,7 +795,7 @@
             <div class="glass-card panel">
               <h2>Agent Build &amp; Integrity</h2>
               <dl class="kv-list">
-                <div><dt>Version</dt><dd class="mono">win-tripwire 0.1.0</dd></div>
+                <div><dt>Version</dt><dd class="mono">win-tripwire 0.2.0</dd></div>
                 <div><dt>Architecture</dt><dd class="mono">x86_64 Windows (Rust service + Condvar/EvtQuery 4663 + FSCTL_REQUEST_OPLOCK + Tauri v2)</dd></div>
               </dl>
             </div>

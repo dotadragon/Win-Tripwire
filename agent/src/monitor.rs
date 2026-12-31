@@ -286,6 +286,12 @@ enum IpcRequest {
         from_kind: String,
         to_kind: String,
     },
+    TestWebhook {
+        #[serde(default)]
+        auth_token: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3471,7 +3477,8 @@ fn authorize_ipc_request(
         | IpcRequest::FreezeProcess { auth_token, .. }
         | IpcRequest::CutNetwork { auth_token, .. }
         | IpcRequest::AckIncident { auth_token, .. }
-        | IpcRequest::ReportClipboardSwap { auth_token, .. } => auth_token.as_deref(),
+        | IpcRequest::ReportClipboardSwap { auth_token, .. }
+        | IpcRequest::TestWebhook { auth_token, .. } => auth_token.as_deref(),
         IpcRequest::GetStatus { auth_token } => {
             if is_pipe_client_sy_or_ba(pipe) {
                 return Ok(());
@@ -3517,6 +3524,7 @@ fn authorize_ipc_request(
         | IpcRequest::RemoveBait { .. }
         | IpcRequest::ReleaseNetwork { .. } => true,
         IpcRequest::SetConfig { .. } => is_config_downgrade(current_cfg, req),
+        IpcRequest::TestWebhook { .. } => false,
         _ => false,
     };
 
@@ -4108,6 +4116,70 @@ fn handle_ipc_request(req: IpcRequest, ctx: &IpcContext) -> IpcResponse {
                 ok: true,
                 status,
                 health_breakdown,
+            }
+        }
+        IpcRequest::TestWebhook {
+            auth_token: _,
+            url,
+        } => {
+            let target = url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    shared_config
+                        .read()
+                        .ok()
+                        .and_then(|g| g.webhook_url.clone())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            match target {
+                None => IpcResponse::SafeTest(SafeTestResult::simple(
+                    false,
+                    false,
+                    0,
+                    "No webhook URL provided. Paste a Discord or HTTPS webhook URL first."
+                        .to_string(),
+                )),
+                Some(target_url) => match response::send_test_webhook(&target_url) {
+                    Ok((code, ms, is_discord)) => {
+                        if let Ok(mut fr) = flight_recorder.lock() {
+                            fr.record(
+                                "webhook_test_ok",
+                                std::process::id(),
+                                &target_url,
+                                format!("HTTP {code} in {ms}ms"),
+                            );
+                        }
+                        IpcResponse::SafeTest(SafeTestResult::simple(
+                            true,
+                            false,
+                            ms,
+                            format!(
+                                "{} webhook test delivered: HTTP {code} in {ms} ms.",
+                                if is_discord { "Discord" } else { "HTTPS" }
+                            ),
+                        ))
+                    }
+                    Err(err) => {
+                        if let Ok(mut fr) = flight_recorder.lock() {
+                            fr.record(
+                                "webhook_test_err",
+                                std::process::id(),
+                                &target_url,
+                                &err,
+                            );
+                        }
+                        IpcResponse::SafeTest(SafeTestResult::simple(
+                            false,
+                            false,
+                            0,
+                            format!("Webhook test failed: {err}"),
+                        ))
+                    }
+                },
             }
         }
         IpcRequest::RefreshHealth => {

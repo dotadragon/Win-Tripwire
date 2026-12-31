@@ -3487,6 +3487,31 @@ function wireControls() {
     }
   });
 
+  const testWebhookBtn = document.getElementById("testWebhookBtn");
+  const testWebhookStatus = document.getElementById("testWebhookStatus");
+  if (testWebhookBtn) {
+    testWebhookBtn.addEventListener("click", async () => {
+      const urlVal = els.webhookInput.value.trim();
+      testWebhookBtn.disabled = true;
+      setText(testWebhookStatus, "Sending test webhook…");
+      try {
+        const res = await sendIpc({
+          op: "test_webhook",
+          url: urlVal || null,
+        });
+        const msg = res.detail || (res.ok ? "Test webhook delivered." : "Test webhook failed.");
+        setText(testWebhookStatus, msg);
+        showToast(msg, !res.ok);
+      } catch (err) {
+        const msg = err?.message || "Test webhook failed.";
+        setText(testWebhookStatus, msg);
+        showToast(msg, true);
+      } finally {
+        testWebhookBtn.disabled = false;
+      }
+    });
+  }
+
   for (const btn of document.querySelectorAll("[data-theme-card]")) {
     btn.addEventListener("click", () => {
       const theme = btn.dataset.themeCard;
