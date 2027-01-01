@@ -1,34 +1,49 @@
 {
-  "name": "win-tripwire",
-  "version": "0.2.0",
-  "description": "Explicit Windows installer launcher for Win-Tripwire desktop security application.",
-  "license": "MIT",
-  "os": [
-    "win32"
-  ],
-  "cpu": [
-    "x64"
-  ],
-  "engines": {
-    "node": ">=18.0.0"
-  },
-  "bin": {
-    "win-tripwire": "bin/win-tripwire.cjs"
-  },
-  "files": [
-    "bin/win-tripwire.cjs",
-    "artifacts/Win-Tripwire.exe",
-    "artifacts/SHA256SUMS.txt",
-    "artifacts/Win-Tripwire.exe.sig",
-    "README.md",
-    "LICENSE"
-  ],
-  "scripts": {},
-  "keywords": [
-    "windows",
-    "security",
-    "tripwire",
-    "installer",
-    "desktop"
-  ]
+    "name":  "win-tripwire",
+    "version":  "0.2.1",
+    "description":  "Explicit Windows installer launcher for Win-Tripwire desktop security application.",
+    "license":  "MIT",
+    "os":  [
+               "win32"
+           ],
+    "cpu":  [
+                "x64"
+            ],
+    "engines":  {
+                    "node":  "\u003e=18.0.0"
+                },
+    "bin":  {
+                "win-tripwire":  "bin/win-tripwire.cjs"
+            },
+    "files":  [
+                  "bin/win-tripwire.cjs",
+                  "artifacts/Win-Tripwire.exe",
+                  "artifacts/SHA256SUMS.txt",
+                  "artifacts/Win-Tripwire.exe.sig",
+                  "README.md",
+                  "LICENSE"
+              ],
+    "scripts":  {
+
+                },
+    "homepage":  "https://github.com/dotadragon/Win-Tripwire#readme",
+    "bugs":  {
+                 "url":  "https://github.com/dotadragon/Win-Tripwire/issues"
+             },
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/dotadragon/Win-Tripwire.git",
+                       "directory":  "packages/win-tripwire"
+                   },
+    "keywords":  [
+                     "windows",
+                     "security",
+                     "infostealer",
+                     "canary",
+                     "tripwire",
+                     "honeypot",
+                     "endpoint-security",
+                     "rust",
+                     "tauri"
+                 ]
 }
