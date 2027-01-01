@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/dotadragon/Win-Tripwire/actions/workflows/ci.yml/badge.svg)](https://github.com/dotadragon/Win-Tripwire/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/dotadragon/Win-Tripwire)](https://github.com/dotadragon/Win-Tripwire/releases)
+[![npm](https://img.shields.io/npm/v/win-tripwire.svg)](https://www.npmjs.com/package/win-tripwire)
 [![License: MIT](https://img.shields.io/badge/License-MIT-FFB020.svg)](LICENSE)
 ![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0C0C0E)
 ![Stack: Rust + Tauri v2](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-FCEE0A)
@@ -20,21 +21,33 @@ Instead of competing as a kernel EDR or signature antivirus, Win-Tripwire plants
 | **Read Auditing & Auto-Rearm** | Security Log `EvtSubscribe` (Event `4663` + Event `4719`) | Decoy read attribution + automatic re-arming on non-SYSTEM audit policy changes | Requires File System Success auditing enabled (configured automatically on install) |
 | **Active Containment** | `NtSuspendProcess` + WFP `ALE_AUTH_CONNECT` V4/V6 | Pauses process trees (`Balanced` / `Strict`) and cuts outbound C2/exfil connections | Does not block kernel rootkits/BYOVD drivers or injection inside already-trusted signed binaries |
 | **Clipboard & Miner Traps** | Session 1 Clipboard Listener + loopback Stratum socket | BTC/ETH/SOL/TRX/XMR clipboard-hijack swaps and unauthorized local cryptominer probes | Clipboard guard operates in interactive Session 1 (`Win-Tripwire.exe`) |
+| **Verified Tree Kill & Respawn Watch** | `NtSuspendProcess` + bottom-up termination + `GetExitCodeProcess` + 4s relaunch watcher | Proves parent + children actually exited (`PID + CreateTime`) and flags fast-exit or watchdog respawns | User-mode termination only; kernel-level or PPL-protected processes are detected/notified rather than killed |
+| **Discord & HTTPS Webhooks** | Native WinHTTP worker with HTTP `2xx` verification + live UI Test button | Sends color-coded Discord embeds (or raw JSON for custom HTTPS endpoints) with verified kill telemetry | Requires outbound HTTPS access; decoy file contents are never read or transmitted |
 | **Dual-Mode Console & CLI** | Tauri v2 (`Normal` Obsidian & `Cyberdeck` Neon HUD) + `wtw.exe` | Visual 3D bait perimeter map, live Safe Test proof, 1-click incident triage, terminal automation | Windows 10/11 x64 desktop & server endpoints |
 
 ---
 
-## Quick Start (One-Click Windows Installer)
+## Quick Start (Windows x64)
 
-End users **do not need Node.js, Rust, or developer tools**:
+### Option A: Direct Installer (No Node.js or Rust Required)
 
 1. Download **`Win-Tripwire.exe`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/dotadragon/Win-Tripwire/releases).
 2. Verify checksums & CI provenance (see section below).
 3. Run **`Win-Tripwire.exe`** and accept the Windows Administrator UAC prompt:
-   - Stops any prior `WinTripwire` service / `Win-Tripwire.exe` instance cleanly before upgrading files.
-   - Installs `Win-Tripwire.exe`, `bin\tripwire-agent.exe`, and `bin\wtw.exe` into `C:\Program Files\Win-Tripwire\`.
-   - Arms non-destructive inert decoys for the active interactive user, enables NTFS File System read auditing, starts the hardened `WinTripwire` service, registers `bin\` in `PATH`, and creates Start Menu shortcuts (`Win-Tripwire` & `WTW`).
-   - Optionally launches **Win-Tripwire** after setup finishes into the interactive **Welcome Tour** and `< 100 ms` live Safe Test.
+   - Cleanly stops any prior `WinTripwire` service / GUI instance before upgrading files.
+   - Installs the unified `Win-Tripwire.exe` runtime into `C:\Program Files\Win-Tripwire\`.
+   - Arms non-destructive inert decoys for the active interactive user, enables NTFS File System read auditing, starts the hardened `WinTripwire` service, and creates Start Menu shortcuts.
+   - Launches **Win-Tripwire** into the interactive **Welcome Tour** and `< 100 ms` live Safe Test.
+
+### Option B: npm / npx Launcher (Always Fetches Latest)
+
+```powershell
+npx win-tripwire
+# Or install globally once:
+npm i -g win-tripwire && win-tripwire install
+```
+
+> The npm package has **no** `postinstall` hook - it verifies the bundled `Win-Tripwire.exe` SHA-256 checksum and launches the installer with standard Windows UAC only when you run it.
 
 ---
 
@@ -51,9 +64,6 @@ Get-Content .\SHA256SUMS.txt
 
 # 2. Verify GitHub Actions Build Provenance Attestations (GitHub CLI `gh`)
 gh attestation verify .\Win-Tripwire.exe --repo dotadragon/Win-Tripwire
-gh attestation verify .\Win-Tripwire.exe       --repo dotadragon/Win-Tripwire
-gh attestation verify .\tripwire-agent.exe     --repo dotadragon/Win-Tripwire
-gh attestation verify .\wtw.exe                --repo dotadragon/Win-Tripwire
 ```
 
 Or compile everything directly from source (`Build from Source` below).
